@@ -4,73 +4,8 @@
  * Unmeasured or unavailable metrics are represented explicitly as null with status metadata.
  */
 
-import { buildGraphData } from './graphBuilder';
-
-// ── Score Calculators ───────────────────────────────────────────────────────
-
-function calcHealthScore(data) {
-  let score = 80; // baseline
-
-  // Stars signal community trust
-  if (data.stars > 10000) score += 7;
-  else if (data.stars > 1000) score += 4;
-  else if (data.stars > 100) score += 2;
-  else score -= 3;
-
-  // Recent activity (pushedAt within days)
-  const daysSincePush = (Date.now() - new Date(data.pushedAt)) / 86400000;
-  if (daysSincePush < 7)  score += 5;
-  else if (daysSincePush < 30) score += 2;
-  else if (daysSincePush > 365) score -= 8;
-
-  // Has description
-  if (data.description && data.description.length > 20) score += 2;
-
-  // Has license
-  if (data.license && data.license !== "None") score += 3;
-
-  // Has homepage
-  if (data.homepage) score += 1;
-
-  // Topics
-  if (data.topics.length > 3) score += 2;
-
-  // Open issues ratio
-  if (data.forks > 0) {
-    const issueRatio = data.openIssues / Math.max(data.forks, 1);
-    if (issueRatio > 5) score -= 5;
-    else if (issueRatio < 1) score += 2;
-  }
-
-  return Math.max(40, Math.min(99, score));
-}
-
-function calcRiskScore(data) {
-  let risk = 15; // baseline low
-
-  const daysSincePush = (Date.now() - new Date(data.pushedAt)) / 86400000;
-  if (daysSincePush > 730) risk += 30;
-  else if (daysSincePush > 365) risk += 18;
-  else if (daysSincePush > 90) risk += 8;
-
-  if (data.license === "None") risk += 10;
-  if (!data.description || data.description.length < 10) risk += 6;
-  if (data.openIssues > 500) risk += 8;
-  if (data.forks === 0 && data.stars < 10) risk += 5;
-  if (data.isFork) risk += 3;
-
-  return Math.max(5, Math.min(85, risk));
-}
-
-function calcOnboardingComplexity(data) {
-  // 1 (easy) → 5 (hard)
-  let c = 2;
-  if (data.techStack.length > 6) c += 1;
-  if (data.size > 50000) c += 1;
-  if (data.readmeText.length < 200) c += 1;
-  c = Math.min(5, Math.max(1, c));
-  return c;
-}
+import { buildGraphData } from './graphBuilder.js';
+import { computeScores } from './scoring.js';
 
 // ── Tech-stack enrichment ───────────────────────────────────────────────────
 const LANG_META = {
@@ -97,8 +32,9 @@ const LANG_META = {
   Svelte:     { category: "Framework",color: "#ff3e00" },
 };
 
-export function enrichTechStack(techStack) {
-  return techStack.slice(0, 12).map((t) => {
+export function enrichTechStack(techStack = []) {
+  const safeStack = Array.isArray(techStack) ? techStack : [];
+  return safeStack.slice(0, 12).map((t) => {
     const meta = LANG_META[t.name] || { category: "Other", color: "#F4C542" };
     return {
       ...t,
@@ -112,9 +48,10 @@ export function enrichTechStack(techStack) {
 
 // ── README → Smart Summary ───────────────────────────────────────────────────
 export function generateReadmeSummary(readmeText, data) {
+  const starsDisplay = typeof data.stars === "number" && Number.isFinite(data.stars) ? data.stars.toLocaleString() : "0";
   if (!readmeText || readmeText.length < 50) {
     return `${data.repoName} is a ${data.language || "multi-language"} repository ` +
-      `with ${data.stars.toLocaleString()} stars. No detailed README was found — ` +
+      `with ${starsDisplay} stars. No detailed README was found — ` +
       `consider adding documentation to improve developer onboarding.`;
   }
 
@@ -132,13 +69,14 @@ export function generateReadmeSummary(readmeText, data) {
   const trimmed = snippet.length > 280 ? snippet.slice(0, 277) + "…" : snippet;
 
   return trimmed ||
-    `${data.repoName} is an open-source ${data.language} project with strong community traction (${data.stars.toLocaleString()} ⭐).`;
+    `${data.repoName} is an open-source ${data.language} project with strong community traction (${starsDisplay} ⭐).`;
 }
 
 // ── Architecture Analysis ───────────────────────────────────────────────────
-export function analyzeArchitecture(fileTree, data) {
-  const paths = fileTree.map((f) => f.path || "");
-  const totalFiles = fileTree.filter((f) => f.type === "blob").length || 0;
+export function analyzeArchitecture(fileTree = [], data = {}, nowMs = Date.now()) {
+  const safeTree = Array.isArray(fileTree) ? fileTree : [];
+  const paths = safeTree.map((f) => f?.path || "");
+  const totalFiles = safeTree.filter((f) => f?.type === "blob").length || 0;
 
   // Detect patterns
   const hasTests   = paths.some((p) => /test|spec|__test__|jest/i.test(p));
@@ -188,9 +126,10 @@ export function analyzeArchitecture(fileTree, data) {
   if (!hasCI)    concerns.push("No CI/CD config found — manual deployments");
   if (!hasDocs)  concerns.push("Missing docs/ directory — onboarding friction");
   if (!hasDocker) concerns.push("No Docker config — environment inconsistency risk");
-  const daysSincePush = (Date.now() - new Date(data.pushedAt)) / 86400000;
-  if (daysSincePush > 180) concerns.push("Low recent activity — possible maintenance risk");
-  if (data.openIssues > 200) concerns.push(`${data.openIssues} open issues — backlog pressure`);
+  const pushedAtMs = typeof data.pushedAt === "string" ? Date.parse(data.pushedAt) : NaN;
+  const daysSincePush = Number.isFinite(pushedAtMs) ? (nowMs - pushedAtMs) / 86400000 : null;
+  if (daysSincePush !== null && daysSincePush > 180) concerns.push("Low recent activity — possible maintenance risk");
+  if (typeof data.openIssues === "number" && data.openIssues > 200) concerns.push(`${data.openIssues} open issues — backlog pressure`);
   if (concerns.length === 0) concerns.push("No major structural concerns identified");
 
   return {
@@ -209,9 +148,12 @@ export function analyzeArchitecture(fileTree, data) {
 }
 
 // ── Smart Suggestions ──────────────────────────────────────────────────────────
-export function generateSuggestions(data, arch) {
+export function generateSuggestions(data = {}, arch = {}, nowMs = Date.now()) {
   const suggestions = [];
-  const daysSincePush = (Date.now() - new Date(data.pushedAt)) / 86400000;
+  const pushedAtMs = typeof data.pushedAt === "string" ? Date.parse(data.pushedAt) : NaN;
+  const daysSincePush = Number.isFinite(pushedAtMs) ? (nowMs - pushedAtMs) / 86400000 : null;
+  const readmeLength = typeof data.readmeText === "string" ? data.readmeText.length : 0;
+  const topicCount = Array.isArray(data.topics) ? data.topics.length : 0;
 
   if (!arch.hasTests) {
     suggestions.push({
@@ -273,7 +215,7 @@ export function generateSuggestions(data, arch) {
     });
   }
 
-  if (daysSincePush > 180) {
+  if (daysSincePush !== null && daysSincePush > 180) {
     suggestions.push({
       priority: "MEDIUM",
       category: "Maintenance",
@@ -297,25 +239,25 @@ export function generateSuggestions(data, arch) {
     });
   }
 
-  if (data.readmeText.length < 500) {
+  if (readmeLength < 500) {
     suggestions.push({
       priority: "LOW",
       category: "Documentation",
       icon: "📝",
       title: "Expand the README",
-      description: `The README is quite short (${Math.round(data.readmeText.length / 100) * 100} chars). Add installation instructions, usage examples, a screenshot or demo GIF, and a contributing guide. First impressions matter for open-source adoption.`,
+      description: `The README is quite short (${Math.round(readmeLength / 100) * 100} chars). Add installation instructions, usage examples, a screenshot or demo GIF, and a contributing guide. First impressions matter for open-source adoption.`,
       effort: "Low",
       impact: "Medium",
     });
   }
 
-  if (data.topics.length < 3) {
+  if (topicCount < 3) {
     suggestions.push({
       priority: "LOW",
       category: "Discoverability",
       icon: "🔍",
       title: "Add repository topics",
-      description: `${data.repoName} has only ${data.topics.length} topic tag(s). Adding 5–10 relevant topics (e.g., your language, framework, domain) makes your repo discoverable in GitHub search and Explore.`,
+      description: `${data.repoName} has only ${topicCount} topic tag(s). Adding 5–10 relevant topics (e.g., your language, framework, domain) makes your repo discoverable in GitHub search and Explore.`,
       effort: "Low",
       impact: "Low",
     });
@@ -380,31 +322,44 @@ export function calcCodeMetrics(data, fileTree) {
 }
 
 // ── Master builder ──────────────────────────────────────────────────────────
-export function buildAnalysis(rawData) {
-  const arch = analyzeArchitecture(rawData.fileTree, rawData);
-  const onboardingComplexity = calcOnboardingComplexity(rawData);
+export function buildAnalysis(rawData = {}, options = {}) {
+  const nowMs =
+    typeof options?.nowMs === "number" && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
 
-  const healthScore       = calcHealthScore(rawData);
-  const riskScore         = calcRiskScore(rawData);
-  const maintainability   = null;
-  const securityScore     = null;
-  const performanceScore  = null;
+  const safeFileTree = Array.isArray(rawData.fileTree) ? rawData.fileTree : [];
+  const safeTechStack = Array.isArray(rawData.techStack) ? rawData.techStack : [];
+  const safeTopics = Array.isArray(rawData.topics) ? rawData.topics : [];
+  const safeReadmeText = typeof rawData.readmeText === "string" ? rawData.readmeText : "";
 
-  const techStack = enrichTechStack(rawData.techStack);
-  const readmeSummary = generateReadmeSummary(rawData.readmeText, rawData);
-  const smartSuggestions = generateSuggestions(rawData, arch);
+  const arch = analyzeArchitecture(safeFileTree, rawData, nowMs);
+  const scores = computeScores(rawData, arch, { nowMs });
+
+  const techStack = enrichTechStack(safeTechStack);
+  const readmeSummary = generateReadmeSummary(safeReadmeText, rawData);
+  const smartSuggestions = generateSuggestions(rawData, arch, nowMs);
   const vulnerabilities = [];
-  const commitActivity  = processCommitActivity(rawData.weeklyActivity);
-  const codeMetrics = calcCodeMetrics(rawData, rawData.fileTree);
+  const commitActivity = processCommitActivity(rawData.weeklyActivity);
+  const commitActivityStatus =
+    rawData.availability?.commitActivity === "available"
+      ? "available"
+      : commitActivity.length > 0
+        ? "available"
+        : "unavailable";
+  const codeMetrics = calcCodeMetrics(rawData, safeFileTree);
 
   // Format dates
-  const lastUpdated = new Date(rawData.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-  const createdYear = new Date(rawData.createdAt).getFullYear();
+  const updatedMs = typeof rawData.updatedAt === "string" ? Date.parse(rawData.updatedAt) : NaN;
+  const createdMs = typeof rawData.createdAt === "string" ? Date.parse(rawData.createdAt) : NaN;
+  const lastUpdated = Number.isFinite(updatedMs)
+    ? new Date(updatedMs).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })
+    : "Unknown";
+  const createdYear = Number.isFinite(createdMs) ? new Date(createdMs).getFullYear() : "Unknown";
 
   // Last commit display
-  const lastCommit = rawData.pushedAt
-    ? timeAgo(new Date(rawData.pushedAt))
-    : "Unknown";
+  const pushedMs = typeof rawData.pushedAt === "string" ? Date.parse(rawData.pushedAt) : NaN;
+  const lastCommit = Number.isFinite(pushedMs) ? timeAgo(pushedMs, nowMs) : "Unknown";
 
   return {
     // Identity
@@ -426,7 +381,7 @@ export function buildAnalysis(rawData) {
     contributors: rawData.totalContributors,
     language:     rawData.language,
     license:      rawData.license,
-    topics:       rawData.topics,
+    topics:       safeTopics,
     homepage:     rawData.homepage,
     size:         rawData.size,
     defaultBranch: rawData.defaultBranch,
@@ -435,19 +390,28 @@ export function buildAnalysis(rawData) {
     lastCommit,
     lastCommitSha: rawData.lastCommitSha,
 
-    // Scores
-    healthScore,
-    riskScore,
-    maintainabilityScore: maintainability,
-    securityScore,
-    performanceScore,
-    onboardingComplexity,
+    // Scores (v1.0 deterministic)
+    scoringVersion: scores.scoringVersion,
+    healthScore:    scores.health.score,
+    riskScore:      scores.risk.score,
+    riskLevel:      scores.risk.level,
+    maintainabilityScore: scores.maintainability.score,
+    securityScore:        scores.security.score,
+    performanceScore:     scores.performance.score,
+    onboardingComplexity: scores.onboardingComplexity,
     scoreStatus: {
-      health:          "measured",
-      risk:            "measured",
-      maintainability: "not_measured",
-      security:        "not_measured",
-      performance:     "not_measured",
+      health:          scores.health.status,
+      risk:            scores.risk.status,
+      maintainability: scores.maintainability.status,
+      security:        scores.security.status,
+      performance:     scores.performance.status,
+    },
+    scoreDetails: {
+      health:          scores.health,
+      risk:            scores.risk,
+      maintainability: scores.maintainability,
+      security:        scores.security,
+      performance:     scores.performance,
     },
 
     // Derived data
@@ -461,19 +425,24 @@ export function buildAnalysis(rawData) {
       message: "Dependency vulnerability scanning is not implemented yet.",
     },
     commitActivity,
-    commitActivityStatus: commitActivity.length > 0 ? "available" : "unavailable",
+    commitActivityStatus,
     codeMetrics,
 
     // Knowledge Graph — structural dependency map
-    knowledgeGraph: buildGraphData(rawData),
+    knowledgeGraph: buildGraphData({
+      ...rawData,
+      fileTree: safeFileTree,
+      techStack: safeTechStack,
+      topics: safeTopics,
+    }),
 
     // Meta
-    analyzedAt: new Date().toISOString(),
+    analyzedAt: new Date(nowMs).toISOString(),
   };
 }
 
-function timeAgo(date) {
-  const secs = (Date.now() - date) / 1000;
+function timeAgo(dateMs, nowMs = Date.now()) {
+  const secs = Math.max(0, (nowMs - dateMs) / 1000);
   if (secs < 3600)  return Math.floor(secs / 60) + " min ago";
   if (secs < 86400) return Math.floor(secs / 3600) + " hours ago";
   if (secs < 2592000) return Math.floor(secs / 86400) + " days ago";

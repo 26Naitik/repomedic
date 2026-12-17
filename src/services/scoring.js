@@ -1,0 +1,642 @@
+/**
+ * RepoMedic Deterministic Scoring v1 (`v1.0`)
+ * Pure, side-effect-free scoring functions with explicit signal availability.
+ * Callers must inject `nowMs`; this module never invokes `Date.now()`.
+ */
+
+export const SCORING_VERSION = "v1.0";
+export const MIN_EVIDENCE_WEIGHT = 50;
+export const VELOCITY_WINDOW_WEEKS = 12;
+export const VELOCITY_CONFIDENCE_WEEKS = 4;
+
+const DESCRIPTION_PLACEHOLDER = "No description provided.";
+
+const RECOGNIZED_SPDX_LICENSES = new Set([
+  "0BSD",
+  "AGPL-3.0",
+  "AGPL-3.0-only",
+  "AGPL-3.0-or-later",
+  "Apache-2.0",
+  "Artistic-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSD-3-Clause-Clear",
+  "BSL-1.0",
+  "CC-BY-4.0",
+  "CC-BY-SA-4.0",
+  "CC0-1.0",
+  "EPL-1.0",
+  "EPL-2.0",
+  "EUPL-1.2",
+  "GPL-2.0",
+  "GPL-2.0-only",
+  "GPL-2.0-or-later",
+  "GPL-3.0",
+  "GPL-3.0-only",
+  "GPL-3.0-or-later",
+  "ISC",
+  "LGPL-2.1",
+  "LGPL-2.1-only",
+  "LGPL-2.1-or-later",
+  "LGPL-3.0",
+  "LGPL-3.0-only",
+  "LGPL-3.0-or-later",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "MS-PL",
+  "OFL-1.1",
+  "PSF-2.0",
+  "PostgreSQL",
+  "Unlicense",
+  "UPL-1.0",
+  "WTFPL",
+  "Zlib",
+]);
+
+function isNonNegFinite(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isValidActivityEntry(entry) {
+  return (
+    entry !== null &&
+    typeof entry === "object" &&
+    typeof entry.commits === "number" &&
+    Number.isFinite(entry.commits) &&
+    entry.commits >= 0
+  );
+}
+
+function deriveArchFromTree(fileTree) {
+  const paths = fileTree.map((f) => (f && typeof f.path === "string" ? f.path : ""));
+  return {
+    hasCI:     paths.some((p) => /\.github\/workflows|\.circleci|\.travis/i.test(p)),
+    hasTests:  paths.some((p) => /test|spec|__test__|jest/i.test(p)),
+    hasDocs:   paths.some((p) => /^docs?\//i.test(p)),
+    hasDocker: paths.some((p) => /dockerfile|docker-compose/i.test(p)),
+  };
+}
+
+function resolveReadmeState(data, availability) {
+  const explicit = availability.readme;
+  if (explicit === "unavailable") {
+    return { status: "unavailable", length: 0 };
+  }
+  if (explicit === "missing_404") {
+    return { status: "missing_404", length: 0 };
+  }
+  if (explicit === "available") {
+    if (typeof data.readmeText !== "string") {
+      return { status: "unavailable", length: 0 };
+    }
+    return { status: "available", length: data.readmeText.trim().length };
+  }
+
+  // Conservative fallback: empty string without explicit missing_404 is ambiguous.
+  if (typeof data.readmeText !== "string" || data.readmeText.trim().length === 0) {
+    return { status: "unavailable", length: 0 };
+  }
+  return { status: "available", length: data.readmeText.trim().length };
+}
+
+function resolveDescriptionState(data, availability) {
+  const explicit = availability.description;
+  if (explicit === "unavailable") {
+    return { status: "unavailable", text: "" };
+  }
+  if (explicit === "available") {
+    if (data.description == null) {
+      return { status: "available", text: "" };
+    }
+    if (typeof data.description !== "string") {
+      return { status: "unavailable", text: "" };
+    }
+    const normalized = data.description === DESCRIPTION_PLACEHOLDER ? "" : data.description.trim();
+    return { status: "available", text: normalized };
+  }
+
+  if (typeof data.description !== "string") {
+    return { status: "unavailable", text: "" };
+  }
+  const normalized = data.description === DESCRIPTION_PLACEHOLDER ? "" : data.description.trim();
+  return { status: "available", text: normalized };
+}
+
+function resolveFileTreeState(data, arch, availability) {
+  const hasArchObject = arch !== null && typeof arch === "object";
+  const explicit = availability.fileTree;
+
+  if (explicit === "unavailable") return "unavailable";
+  if (explicit === "empty_repo") return "empty_repo";
+  if (explicit === "available") {
+    if (hasArchObject) return "available";
+    return Array.isArray(data.fileTree) && data.fileTree.length > 0 ? "available" : "unavailable";
+  }
+
+  if (hasArchObject && (!Array.isArray(data.fileTree) || data.fileTree.length > 0)) {
+    return "available";
+  }
+  if (!Array.isArray(data.fileTree)) return "unavailable";
+  if (data.fileTree.length > 0) return "available";
+  if (data.size === 0) return "empty_repo";
+  return "unavailable";
+}
+
+function resolveVelocityState(data, availability) {
+  if (availability.commitActivity === "unavailable") {
+    return { status: "unavailable", entries: [] };
+  }
+  if (!Array.isArray(data.weeklyActivity)) {
+    return { status: "unavailable", entries: [] };
+  }
+  if (data.weeklyActivity.length === 0) {
+    if (availability.commitActivity === "available") {
+      return { status: "available", entries: [], totalWeeksProvided: 0 };
+    }
+    return { status: "unavailable", entries: [] };
+  }
+  const validEntries = data.weeklyActivity.filter(isValidActivityEntry);
+  if (validEntries.length !== data.weeklyActivity.length) {
+    return { status: "unavailable", entries: [], malformed: true };
+  }
+  return {
+    status: "available",
+    entries: validEntries.slice(-VELOCITY_WINDOW_WEEKS),
+    totalWeeksProvided: validEntries.length,
+  };
+}
+
+function resolveLicenseState(data, availability) {
+  if (availability.license === "unavailable") {
+    return { status: "unavailable" };
+  }
+  if (data.license === null) {
+    return availability.license === "available"
+      ? { status: "measured", points: 25, reason: "No open-source license detected" }
+      : { status: "unavailable" };
+  }
+  if (typeof data.license !== "string") {
+    return { status: "unavailable" };
+  }
+
+  const trimmed = data.license.trim();
+  if (trimmed.length === 0) {
+    return availability.license === "available"
+      ? { status: "measured", points: 25, reason: "No open-source license detected" }
+      : { status: "unavailable" };
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (lower === "none") {
+    return { status: "measured", points: 25, reason: "No open-source license detected" };
+  }
+  if (RECOGNIZED_SPDX_LICENSES.has(trimmed)) {
+    return { status: "measured", points: 0, reason: `Recognized SPDX license (${trimmed})` };
+  }
+  if (lower === "noassertion") {
+    return { status: "measured", points: 12, reason: "Custom or non-standard license (NOASSERTION)" };
+  }
+  if (/^[A-Za-z0-9][A-Za-z0-9 .+-]*$/.test(trimmed)) {
+    return { status: "measured", points: 12, reason: `Unrecognized or non-SPDX license (${trimmed})` };
+  }
+  return { status: "unavailable" };
+}
+
+function factorEntry(key, label, status, earned, max, reason) {
+  return { key, label, status, earned, max, reason };
+}
+
+function finalizeResult({ earnedPoints, availableWeight, maxWeight, missingSignals, factors, emptyReason }) {
+  if (emptyReason) {
+    return {
+      score: null,
+      status: "insufficient_data",
+      earnedPoints,
+      availableWeight,
+      maxWeight,
+      missingSignals,
+      factors,
+      reason: emptyReason,
+    };
+  }
+
+  if (availableWeight < MIN_EVIDENCE_WEIGHT) {
+    return {
+      score: null,
+      status: "insufficient_data",
+      earnedPoints,
+      availableWeight,
+      maxWeight,
+      missingSignals,
+      factors,
+      reason: `Available evidence weight (${availableWeight}/${maxWeight}) is below minimum threshold (${MIN_EVIDENCE_WEIGHT}).`,
+    };
+  }
+
+  const normalized = Math.max(0, Math.min(100, Math.round((earnedPoints / availableWeight) * 100)));
+  return {
+    score: normalized,
+    status: missingSignals.length > 0 ? "partial" : "measured",
+    earnedPoints,
+    availableWeight,
+    maxWeight,
+    missingSignals,
+    factors,
+  };
+}
+
+/**
+ * Compute deterministic Overall Health Score (0-100, higher = healthier).
+ * Uses only positive documentation, engineering hygiene, commit velocity, and clarity signals.
+ */
+export function scoreHealth(data = {}, arch = null) {
+  const safeData = data && typeof data === "object" ? data : {};
+  const availability =
+    safeData.availability && typeof safeData.availability === "object" ? safeData.availability : {};
+
+  const factors = [];
+  const missingSignals = [];
+  let earnedPoints = 0;
+  let availableWeight = 0;
+
+  // 1. Documentation (30 pts: README 22 + Description 8)
+  const readmeState = resolveReadmeState(safeData, availability);
+  if (readmeState.status === "unavailable") {
+    missingSignals.push("readme");
+    factors.push(factorEntry("readme", "README Documentation", "unavailable", null, 22, "README content unavailable"));
+  } else {
+    let pts = 0;
+    let reason = "No README found (HTTP 404)";
+    if (readmeState.length >= 1500) {
+      pts = 22;
+      reason = `Comprehensive README (${readmeState.length} chars)`;
+    } else if (readmeState.length >= 500) {
+      pts = 16;
+      reason = `Detailed README (${readmeState.length} chars)`;
+    } else if (readmeState.length >= 150) {
+      pts = 10;
+      reason = `Brief README (${readmeState.length} chars)`;
+    } else if (readmeState.length > 0) {
+      pts = 4;
+      reason = `Minimal README (${readmeState.length} chars)`;
+    } else if (readmeState.status === "available") {
+      reason = "Empty README file";
+    }
+    earnedPoints += pts;
+    availableWeight += 22;
+    factors.push(factorEntry("readme", "README Documentation", "measured", pts, 22, reason));
+  }
+
+  const descState = resolveDescriptionState(safeData, availability);
+  if (descState.status === "unavailable") {
+    missingSignals.push("description");
+    factors.push(factorEntry("description", "Repository Description", "unavailable", null, 8, "Description unavailable"));
+  } else {
+    const len = descState.text.length;
+    const pts = len >= 25 ? 8 : len >= 10 ? 4 : 0;
+    const reason = len > 0 ? `Description provided (${len} chars)` : "No description provided";
+    earnedPoints += pts;
+    availableWeight += 8;
+    factors.push(factorEntry("description", "Repository Description", "measured", pts, 8, reason));
+  }
+
+  // 2. Engineering Hygiene (40 pts from file tree)
+  const treeState = resolveFileTreeState(safeData, arch, availability);
+  let emptyReason = null;
+
+  if (treeState === "empty_repo") {
+    missingSignals.push("file_tree");
+    factors.push(factorEntry("engineering_hygiene", "Engineering Hygiene", "unavailable", null, 40, "Empty repository has no files"));
+    emptyReason = "Empty repository has no codebase to evaluate.";
+  } else if (treeState === "unavailable") {
+    missingSignals.push("file_tree");
+    factors.push(factorEntry("engineering_hygiene", "Engineering Hygiene", "unavailable", null, 40, "File tree unavailable"));
+  } else {
+    const resolvedArch =
+      arch && typeof arch === "object"
+        ? arch
+        : deriveArchFromTree(safeData.fileTree);
+
+    const ciPts     = resolvedArch.hasCI ? 15 : 0;
+    const testPts   = resolvedArch.hasTests ? 15 : 0;
+    const docsPts   = resolvedArch.hasDocs ? 5 : 0;
+    const dockerPts = resolvedArch.hasDocker ? 5 : 0;
+    const hyPts     = ciPts + testPts + docsPts + dockerPts;
+
+    const detected = [];
+    if (resolvedArch.hasCI) detected.push("CI/CD");
+    if (resolvedArch.hasTests) detected.push("Tests");
+    if (resolvedArch.hasDocs) detected.push("Docs dir");
+    if (resolvedArch.hasDocker) detected.push("Docker");
+
+    earnedPoints += hyPts;
+    availableWeight += 40;
+    factors.push(
+      factorEntry(
+        "engineering_hygiene",
+        "Engineering Hygiene",
+        "measured",
+        hyPts,
+        40,
+        detected.length > 0 ? `Detected: ${detected.join(", ")}` : "No CI/CD, tests, docs/, or Docker detected"
+      )
+    );
+  }
+
+  // 3. Commit Velocity (20 pts, fixed 12-week window + 4-week confidence cap)
+  const velState = resolveVelocityState(safeData, availability);
+  if (velState.status === "unavailable") {
+    missingSignals.push("commit_activity");
+    factors.push(
+      factorEntry(
+        "commit_velocity",
+        "Commit Velocity",
+        "unavailable",
+        null,
+        20,
+        velState.malformed ? "Commit activity payload contained malformed entries" : "Commit activity unavailable (HTTP 202 or empty)"
+      )
+    );
+  } else {
+    const activeWeeks = velState.entries.filter((w) => w.commits > 0).length;
+    const totalCommits = velState.entries.reduce((sum, w) => sum + w.commits, 0);
+    const consistency = Math.round((Math.min(activeWeeks, VELOCITY_WINDOW_WEEKS) / VELOCITY_WINDOW_WEEKS) * 14);
+    const rawVolume = totalCommits >= 24 ? 6 : totalCommits >= 6 ? 3 : totalCommits > 0 ? 1 : 0;
+    const confidence = Math.min(1, activeWeeks / VELOCITY_CONFIDENCE_WEEKS);
+    const volume = Math.round(rawVolume * confidence);
+    const velPts = consistency + volume;
+
+    const reason =
+      activeWeeks === 0
+        ? "0 active weeks in last 12 weeks"
+        : activeWeeks < VELOCITY_CONFIDENCE_WEEKS
+          ? `${activeWeeks}/${VELOCITY_WINDOW_WEEKS} active weeks (${totalCommits} commits; activity confidence capped for < 4 active weeks)`
+          : `${activeWeeks}/${VELOCITY_WINDOW_WEEKS} active weeks (${totalCommits} commits)`;
+
+    earnedPoints += velPts;
+    availableWeight += 20;
+    factors.push(factorEntry("commit_velocity", "Commit Velocity", "measured", velPts, 20, reason));
+  }
+
+  // 4. Project Clarity (10 pts: Topics 6 + Homepage 4)
+  const topicsValid =
+    availability.topics !== "unavailable" &&
+    Array.isArray(safeData.topics) &&
+    safeData.topics.every((t) => typeof t === "string" && t.trim().length > 0);
+
+  if (!topicsValid) {
+    missingSignals.push("topics");
+    factors.push(factorEntry("topics", "Repository Topics", "unavailable", null, 6, "Topics unavailable or malformed"));
+  } else {
+    const count = safeData.topics.length;
+    const pts = count >= 4 ? 6 : count >= 1 ? 3 : 0;
+    earnedPoints += pts;
+    availableWeight += 6;
+    factors.push(factorEntry("topics", "Repository Topics", "measured", pts, 6, `${count} topic(s)`));
+  }
+
+  const homepageValidType = safeData.homepage === null || typeof safeData.homepage === "string";
+  const homepageUnavailable =
+    availability.homepage === "unavailable" ||
+    (availability.homepage !== "available" && safeData.homepage === undefined) ||
+    !homepageValidType;
+
+  if (homepageUnavailable) {
+    missingSignals.push("homepage");
+    factors.push(factorEntry("homepage", "Project Homepage", "unavailable", null, 4, "Homepage field unavailable or malformed"));
+  } else {
+    const hasHomepage = typeof safeData.homepage === "string" && safeData.homepage.trim().length > 0;
+    const pts = hasHomepage ? 4 : 0;
+    earnedPoints += pts;
+    availableWeight += 4;
+    factors.push(factorEntry("homepage", "Project Homepage", "measured", pts, 4, hasHomepage ? "Homepage URL set" : "No homepage URL"));
+  }
+
+  return finalizeResult({
+    earnedPoints,
+    availableWeight,
+    maxWeight: 100,
+    missingSignals,
+    factors,
+    emptyReason,
+  });
+}
+
+function getBaseRiskLevel(score) {
+  if (score < 25) return "Low Risk";
+  if (score < 55) return "Moderate Risk";
+  return "High Risk";
+}
+
+/**
+ * Compute deterministic Risk Score (0-100, higher = higher risk).
+ * Uses staleness, legal licensing, normalized issue backlog, and structural/adoption fragility.
+ */
+export function scoreRisk(data = {}, options = {}) {
+  const safeData = data && typeof data === "object" ? data : {};
+  const availability =
+    safeData.availability && typeof safeData.availability === "object" ? safeData.availability : {};
+  const { nowMs } = options || {};
+
+  const factors = [];
+  const missingSignals = [];
+  let riskPoints = 0;
+  let availableWeight = 0;
+
+  // 1. Staleness / Abandonment (40 pts)
+  const pushedAtMs =
+    typeof safeData.pushedAt === "string" && safeData.pushedAt.trim().length > 0
+      ? Date.parse(safeData.pushedAt)
+      : NaN;
+
+  if (availability.pushedAt === "unavailable" || !Number.isFinite(pushedAtMs) || !Number.isFinite(nowMs)) {
+    missingSignals.push("pushed_at");
+    factors.push(
+      factorEntry(
+        "staleness",
+        "Maintenance Staleness",
+        "unavailable",
+        null,
+        40,
+        !Number.isFinite(nowMs) ? "Reference timestamp (nowMs) unavailable" : "Last push timestamp unavailable"
+      )
+    );
+  } else {
+    const days = Math.max(0, (nowMs - pushedAtMs) / 86400000);
+    const pts =
+      days <= 30 ? 0 :
+      days <= 90 ? 8 :
+      days <= 180 ? 16 :
+      days <= 365 ? 25 :
+      days <= 730 ? 34 : 40;
+    riskPoints += pts;
+    availableWeight += 40;
+    factors.push(factorEntry("staleness", "Maintenance Staleness", "measured", pts, 40, `Last push ${Math.round(days)} day(s) ago`));
+  }
+
+  // 2. Legal / Licensing Risk (25 pts)
+  const licenseState = resolveLicenseState(safeData, availability);
+  if (licenseState.status === "unavailable") {
+    missingSignals.push("license");
+    factors.push(factorEntry("legal", "License Clarity", "unavailable", null, 25, "License metadata unavailable or malformed"));
+  } else {
+    riskPoints += licenseState.points;
+    availableWeight += 25;
+    factors.push(factorEntry("legal", "License Clarity", "measured", licenseState.points, 25, licenseState.reason));
+  }
+
+  // 3. Issue Backlog Pressure (20 pts, requires finite openIssues >= 0 and forks >= 0)
+  const openIssuesValid = availability.openIssues !== "unavailable" && isNonNegFinite(safeData.openIssues);
+  const forksValid = availability.forks !== "unavailable" && isNonNegFinite(safeData.forks);
+  if (!openIssuesValid || !forksValid) {
+    if (!openIssuesValid) missingSignals.push("open_issues");
+    if (!forksValid) missingSignals.push("forks");
+    factors.push(factorEntry("issue_backlog", "Issue Backlog Pressure", "unavailable", null, 20, "Open issues or forks count unavailable"));
+  } else {
+    const ratio = safeData.openIssues / Math.max(safeData.forks, 10);
+    const pts = ratio < 1 ? 0 : ratio < 3 ? 6 : ratio < 6 ? 13 : 20;
+    riskPoints += pts;
+    availableWeight += 20;
+    factors.push(
+      factorEntry(
+        "issue_backlog",
+        "Issue Backlog Pressure",
+        "measured",
+        pts,
+        20,
+        `${safeData.openIssues} open issue(s) across ${safeData.forks} fork(s) (ratio ${ratio.toFixed(2)})`
+      )
+    );
+  }
+
+  // 4. Structural & Adoption Fragility (15 pts: 3 independent 5-pt checks)
+  if (availability.isFork === "unavailable" || typeof safeData.isFork !== "boolean") {
+    missingSignals.push("is_fork");
+    factors.push(factorEntry("fork_status", "Fork Status", "unavailable", null, 5, "Fork flag unavailable"));
+  } else {
+    const pts = safeData.isFork ? 5 : 0;
+    riskPoints += pts;
+    availableWeight += 5;
+    factors.push(factorEntry("fork_status", "Fork Status", "measured", pts, 5, safeData.isFork ? "Repository is a fork" : "Original repository"));
+  }
+
+  if (availability.size === "unavailable" || !isNonNegFinite(safeData.size)) {
+    missingSignals.push("size");
+    factors.push(factorEntry("minimal_size", "Codebase Size", "unavailable", null, 5, "Repository size unavailable"));
+  } else {
+    const pts = safeData.size < 5 ? 5 : 0;
+    riskPoints += pts;
+    availableWeight += 5;
+    factors.push(factorEntry("minimal_size", "Codebase Size", "measured", pts, 5, `${safeData.size} KB`));
+  }
+
+  const starsValid = availability.stars !== "unavailable" && isNonNegFinite(safeData.stars);
+  if (!forksValid || !starsValid) {
+    if (!starsValid) missingSignals.push("stars");
+    factors.push(factorEntry("low_adoption", "Community Adoption", "unavailable", null, 5, "Stars or forks count unavailable"));
+  } else {
+    const pts = safeData.forks === 0 && safeData.stars < 5 ? 5 : 0;
+    riskPoints += pts;
+    availableWeight += 5;
+    factors.push(
+      factorEntry(
+        "low_adoption",
+        "Community Adoption",
+        "measured",
+        pts,
+        5,
+        `${safeData.stars} star(s), ${safeData.forks} fork(s)`
+      )
+    );
+  }
+
+  const result = finalizeResult({
+    earnedPoints: riskPoints,
+    availableWeight,
+    maxWeight: 100,
+    missingSignals,
+    factors,
+  });
+
+  if (result.score === null) {
+    return {
+      ...result,
+      baseLevel: null,
+      level: "Insufficient Data",
+    };
+  }
+
+  const baseLevel = getBaseRiskLevel(result.score);
+  return {
+    ...result,
+    baseLevel,
+    level: result.status === "partial" ? `${baseLevel} (Partial)` : baseLevel,
+  };
+}
+
+function calcOnboardingComplexitySafe(data = {}) {
+  const safeData = data && typeof data === "object" ? data : {};
+  const availability =
+    safeData.availability && typeof safeData.availability === "object" ? safeData.availability : {};
+
+  const hasTechStack =
+    availability.techStack !== "unavailable" && Array.isArray(safeData.techStack);
+  const hasSize =
+    availability.size !== "unavailable" && isNonNegFinite(safeData.size);
+  const readmeState = resolveReadmeState(safeData, availability);
+  const hasReadme = readmeState.status === "available" || readmeState.status === "missing_404";
+
+  const availableCount = Number(hasTechStack) + Number(hasSize) + Number(hasReadme);
+  if (availableCount < 2) {
+    return null;
+  }
+
+  let complexity = 2;
+  const isVerySimple =
+    hasTechStack &&
+    hasSize &&
+    hasReadme &&
+    readmeState.length >= 1000 &&
+    safeData.size < 1000 &&
+    safeData.techStack.length <= 2;
+
+  if (isVerySimple) {
+    complexity = 1;
+  }
+  if (hasTechStack && safeData.techStack.length > 6) complexity += 1;
+  if (hasSize && safeData.size > 50000) complexity += 1;
+  if (hasReadme && readmeState.length < 200) complexity += 1;
+
+  return Math.min(5, Math.max(1, complexity));
+}
+
+/**
+ * Compute all Scoring v1 outputs and unmeasured score statuses.
+ */
+export function computeScores(rawData = {}, arch = null, options = {}) {
+  const health = scoreHealth(rawData, arch);
+  const risk = scoreRisk(rawData, options);
+
+  return {
+    scoringVersion: SCORING_VERSION,
+    health,
+    risk,
+    maintainability: {
+      score: null,
+      status: "not_measured",
+      reason: "Maintainability cannot be measured reliably without static code analysis (planned in Phase 3).",
+    },
+    security: {
+      score: null,
+      status: "not_measured",
+      reason: "Security cannot be scored without dependency vulnerability or secret scanning (planned in Phase 1 / Phase 3).",
+    },
+    performance: {
+      score: null,
+      status: "not_measured",
+      reason: "Runtime performance cannot be measured statically from GitHub repository metadata.",
+    },
+    onboardingComplexity: calcOnboardingComplexitySafe(rawData),
+  };
+}

@@ -1,0 +1,775 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  SCORING_VERSION,
+  scoreHealth,
+  scoreRisk,
+  computeScores,
+} from "../src/services/scoring.js";
+
+const NOW_MS = Date.UTC(2026, 11, 17, 0, 0, 0);
+const daysAgoIso = (days) => new Date(NOW_MS - days * 86400000).toISOString();
+
+const DEFAULT_AVAILABILITY = {
+  readme: "available",
+  description: "available",
+  fileTree: "available",
+  commitActivity: "available",
+  topics: "available",
+  homepage: "available",
+  pushedAt: "available",
+  license: "available",
+  openIssues: "available",
+  forks: "available",
+  stars: "available",
+  size: "available",
+  isFork: "available",
+  techStack: "available",
+};
+
+function makeHealthyRepo(overrides = {}) {
+  const base = {
+    description: "A declarative, efficient, and flexible JavaScript library for building UIs.",
+    readmeText: "R".repeat(1600),
+    fileTree: [
+      { path: ".github/workflows/ci.yml", type: "blob" },
+      { path: "tests/app.test.js", type: "blob" },
+      { path: "docs/guide.md", type: "blob" },
+      { path: "Dockerfile", type: "blob" },
+      { path: "src/index.js", type: "blob" },
+    ],
+    weeklyActivity: Array.from({ length: 12 }, (_, i) => ({
+      week: `W${i + 1}`,
+      commits: 5,
+    })),
+    topics: ["react", "ui", "frontend", "javascript"],
+    homepage: "https://example.com",
+    pushedAt: daysAgoIso(2),
+    createdAt: daysAgoIso(1000),
+    license: "MIT",
+    openIssues: 20,
+    forks: 100,
+    stars: 500,
+    size: 4000,
+    isFork: false,
+    techStack: [{ name: "JavaScript", pct: 100 }],
+    ...overrides,
+  };
+
+  if ("availability" in overrides) {
+    base.availability =
+      overrides.availability === undefined
+        ? undefined
+        : { ...DEFAULT_AVAILABILITY, ...overrides.availability };
+  } else {
+    base.availability = { ...DEFAULT_AVAILABILITY };
+  }
+
+  return base;
+}
+
+function assertFactorInvariants(componentResult) {
+  const measured = componentResult.factors.filter((f) => f.status === "measured");
+  const maxSum = measured.reduce((sum, f) => sum + f.max, 0);
+  const earnedSum = measured.reduce((sum, f) => sum + f.earned, 0);
+
+  assert.equal(maxSum, componentResult.availableWeight);
+  assert.equal(earnedSum, componentResult.earnedPoints);
+  for (const factor of measured) {
+    assert.ok(factor.earned >= 0 && factor.earned <= factor.max);
+  }
+}
+
+test("scoring version and determinism with fixed nowMs", () => {
+  const repo = makeHealthyRepo();
+  const a = computeScores(repo, null, { nowMs: NOW_MS });
+  const b = computeScores(repo, null, { nowMs: NOW_MS });
+
+  assert.equal(a.scoringVersion, SCORING_VERSION);
+  assert.equal(SCORING_VERSION, "v1.0");
+  assert.deepEqual(a, b);
+  assertFactorInvariants(a.health);
+  assertFactorInvariants(a.risk);
+});
+
+test("score boundaries: maximal healthy repo reaches 100 health and 0 risk", () => {
+  const result = computeScores(makeHealthyRepo(), null, { nowMs: NOW_MS });
+
+  assert.equal(result.health.score, 100);
+  assert.equal(result.health.status, "measured");
+  assert.equal(result.health.availableWeight, 100);
+  assert.deepEqual(result.health.missingSignals, []);
+  assertFactorInvariants(result.health);
+
+  assert.equal(result.risk.score, 0);
+  assert.equal(result.risk.level, "Low Risk");
+  assert.equal(result.risk.status, "measured");
+  assert.equal(result.risk.availableWeight, 100);
+  assert.deepEqual(result.risk.missingSignals, []);
+  assertFactorInvariants(result.risk);
+});
+
+test("score boundaries: maximal risk repo reaches 100 risk and 0 health", () => {
+  const repo = makeHealthyRepo({
+    readmeText: "",
+    description: "",
+    fileTree: [{ path: "index.js", type: "blob" }],
+    weeklyActivity: Array.from({ length: 12 }, (_, i) => ({ week: `W${i + 1}`, commits: 0 })),
+    topics: [],
+    homepage: null,
+    pushedAt: daysAgoIso(900),
+    license: "None",
+    openIssues: 100,
+    forks: 0,
+    stars: 0,
+    size: 2,
+    isFork: true,
+    availability: { readme: "missing_404" },
+  });
+
+  const result = computeScores(repo, null, { nowMs: NOW_MS });
+  assert.equal(result.health.score, 0);
+  assert.equal(result.health.status, "measured");
+  assertFactorInvariants(result.health);
+
+  assert.equal(result.risk.score, 100);
+  assert.equal(result.risk.level, "High Risk");
+  assert.equal(result.risk.status, "measured");
+  assertFactorInvariants(result.risk);
+});
+
+test("unsupported scores remain null with not_measured status", () => {
+  const result = computeScores(makeHealthyRepo(), null, { nowMs: NOW_MS });
+  assert.equal(result.maintainability.score, null);
+  assert.equal(result.maintainability.status, "not_measured");
+  assert.equal(result.security.score, null);
+  assert.equal(result.security.status, "not_measured");
+  assert.equal(result.performance.score, null);
+  assert.equal(result.performance.status, "not_measured");
+});
+
+test("partial evidence: normalization, status, invariants, and Risk (Partial) labeling", () => {
+  const repo = makeHealthyRepo({
+    pushedAt: null,
+    weeklyActivity: [],
+    license: "None",
+    availability: {
+      commitActivity: "unavailable",
+      pushedAt: "unavailable",
+    },
+  });
+  repo.fileTree = repo.fileTree.filter((f) => f.path !== "Dockerfile");
+
+  const result = computeScores(repo, null, { nowMs: NOW_MS });
+  assert.equal(result.health.availableWeight, 80);
+  assert.equal(result.health.score, 94);
+  assert.equal(result.health.status, "partial");
+  assert.deepEqual(result.health.missingSignals, ["commit_activity"]);
+  assertFactorInvariants(result.health);
+
+  assert.equal(result.risk.availableWeight, 60);
+  assert.equal(result.risk.score, 42);
+  assert.equal(result.risk.status, "partial");
+  assert.equal(result.risk.baseLevel, "Moderate Risk");
+  assert.equal(result.risk.level, "Moderate Risk (Partial)");
+  assert.deepEqual(result.risk.missingSignals, ["pushed_at"]);
+  assertFactorInvariants(result.risk);
+});
+
+test("minimum evidence boundaries: 50 availableWeight succeeds, 48 returns insufficient_data", () => {
+  // Health available = readme (22) + description (8) + commit_velocity (20) = 50 -> passes
+  const at50 = makeHealthyRepo({
+    fileTree: [],
+    topics: null,
+    homepage: undefined,
+    availability: {
+      fileTree: "unavailable",
+      topics: "unavailable",
+      homepage: "unavailable",
+    },
+  });
+  const res50 = scoreHealth(at50);
+  assert.equal(res50.availableWeight, 50);
+  assert.equal(res50.status, "partial");
+  assert.equal(res50.score, 100);
+  assertFactorInvariants(res50);
+
+  // Health available = engineering (40) + description (8) = 48 < 50 -> null
+  const at48 = makeHealthyRepo({
+    readmeText: null,
+    weeklyActivity: [],
+    topics: null,
+    homepage: undefined,
+    availability: {
+      readme: "unavailable",
+      commitActivity: "unavailable",
+      topics: "unavailable",
+      homepage: "unavailable",
+    },
+  });
+  const res48 = scoreHealth(at48);
+  assert.equal(res48.availableWeight, 48);
+  assert.equal(res48.score, null);
+  assert.equal(res48.status, "insufficient_data");
+  assertFactorInvariants(res48);
+});
+
+test("empty repository keeps factor invariants consistent and returns null health", () => {
+  const emptyRepo = {
+    size: 0,
+    fileTree: [],
+    weeklyActivity: [],
+    readmeText: "",
+    description: "No description provided.",
+    topics: [],
+    homepage: null,
+    pushedAt: null,
+    license: "None",
+    openIssues: 0,
+    forks: 0,
+    stars: 0,
+    isFork: false,
+    techStack: [],
+    availability: {
+      ...DEFAULT_AVAILABILITY,
+      readme: "missing_404",
+      fileTree: "empty_repo",
+      commitActivity: "unavailable",
+      pushedAt: "unavailable",
+    },
+  };
+
+  const result = computeScores(emptyRepo, null, { nowMs: NOW_MS });
+  assert.equal(result.health.score, null);
+  assert.equal(result.health.status, "insufficient_data");
+  assert.equal(result.health.availableWeight, 40); // readme 22 + description 8 + topics 6 + homepage 4
+  assert.equal(result.health.factors.length, 6);
+  assertFactorInvariants(result.health);
+
+  // Risk: legal 25 + minimalSize 5 + lowAdoption 5 = 35 / 60 = 58
+  assert.equal(result.risk.availableWeight, 60);
+  assert.equal(result.risk.score, 58);
+  assert.equal(result.risk.status, "partial");
+  assert.equal(result.risk.level, "High Risk (Partial)");
+  assertFactorInvariants(result.risk);
+});
+
+test("license classification: SPDX, None, lowercase none, null+available, NOASSERTION, custom, and malformed", () => {
+  const recognizedSpdx = [
+    "Apache-2.0",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-or-later",
+    "MIT-0",
+    "EPL-1.0",
+    "OFL-1.1",
+    "PSF-2.0",
+    "PostgreSQL",
+    "BSD-3-Clause-Clear",
+  ];
+  for (const license of recognizedSpdx) {
+    const res = scoreRisk(makeHealthyRepo({ license }), { nowMs: NOW_MS });
+    assert.equal(res.factors.find((f) => f.key === "legal").earned, 0, `license=${license}`);
+  }
+
+  const upperNone = scoreRisk(makeHealthyRepo({ license: "None" }), { nowMs: NOW_MS });
+  assert.equal(upperNone.factors.find((f) => f.key === "legal").earned, 25);
+
+  const lowerNone = scoreRisk(makeHealthyRepo({ license: "none" }), { nowMs: NOW_MS });
+  assert.equal(lowerNone.factors.find((f) => f.key === "legal").earned, 25);
+
+  const nullExplicitAvail = scoreRisk(
+    makeHealthyRepo({ license: null, availability: { license: "available" } }),
+    { nowMs: NOW_MS }
+  );
+  assert.equal(nullExplicitAvail.factors.find((f) => f.key === "legal").earned, 25);
+
+  const noAssertion = scoreRisk(makeHealthyRepo({ license: "NOASSERTION" }), { nowMs: NOW_MS });
+  assert.equal(noAssertion.factors.find((f) => f.key === "legal").earned, 12);
+
+  const customUnknown = scoreRisk(makeHealthyRepo({ license: "Proprietary" }), { nowMs: NOW_MS });
+  assert.equal(customUnknown.factors.find((f) => f.key === "legal").earned, 12);
+
+  const malformedSymbols = scoreRisk(makeHealthyRepo({ license: "???" }), { nowMs: NOW_MS });
+  assert.equal(malformedSymbols.factors.find((f) => f.key === "legal").status, "unavailable");
+  assert.ok(malformedSymbols.missingSignals.includes("license"));
+
+  const malformedNumber = scoreRisk(makeHealthyRepo({ license: 12345 }), { nowMs: NOW_MS });
+  assert.equal(malformedNumber.factors.find((f) => f.key === "legal").status, "unavailable");
+  assert.ok(malformedNumber.missingSignals.includes("license"));
+});
+
+test("structural fragility: independent availability gates and weights", () => {
+  const missingIsFork = scoreRisk(
+    makeHealthyRepo({ isFork: null, availability: { isFork: "unavailable" } }),
+    { nowMs: NOW_MS }
+  );
+  assert.equal(missingIsFork.availableWeight, 95);
+  assert.deepEqual(missingIsFork.missingSignals, ["is_fork"]);
+  assertFactorInvariants(missingIsFork);
+
+  const missingSize = scoreRisk(
+    makeHealthyRepo({ size: null, availability: { size: "unavailable" } }),
+    { nowMs: NOW_MS }
+  );
+  assert.equal(missingSize.availableWeight, 95);
+  assert.deepEqual(missingSize.missingSignals, ["size"]);
+  assertFactorInvariants(missingSize);
+
+  const missingStars = scoreRisk(
+    makeHealthyRepo({ stars: null, availability: { stars: "unavailable" } }),
+    { nowMs: NOW_MS }
+  );
+  assert.equal(missingStars.availableWeight, 95);
+  assert.deepEqual(missingStars.missingSignals, ["stars"]);
+  assertFactorInvariants(missingStars);
+
+  // Missing forks disables both issue_backlog (20) and low_adoption (5) -> 75
+  const missingForks = scoreRisk(
+    makeHealthyRepo({ forks: null, availability: { forks: "unavailable" } }),
+    { nowMs: NOW_MS }
+  );
+  assert.equal(missingForks.availableWeight, 75);
+  assert.deepEqual(missingForks.missingSignals, ["forks"]);
+  assertFactorInvariants(missingForks);
+});
+
+test("exact scoring thresholds: staleness, README, description, backlog, and risk labels", () => {
+  // Staleness day boundaries
+  const stalenessCases = [
+    [30, 0],
+    [31, 8],
+    [90, 8],
+    [91, 16],
+    [180, 16],
+    [181, 25],
+    [365, 25],
+    [366, 34],
+    [730, 34],
+    [731, 40],
+  ];
+  for (const [days, expected] of stalenessCases) {
+    const r = scoreRisk(makeHealthyRepo({ pushedAt: daysAgoIso(days) }), { nowMs: NOW_MS });
+    assert.equal(r.factors.find((f) => f.key === "staleness").earned, expected, `days=${days}`);
+  }
+
+  // README char boundaries
+  const readmeCases = [
+    [0, "missing_404", 0],
+    [1, "available", 4],
+    [149, "available", 4],
+    [150, "available", 10],
+    [499, "available", 10],
+    [500, "available", 16],
+    [1499, "available", 16],
+    [1500, "available", 22],
+  ];
+  for (const [len, status, expected] of readmeCases) {
+    const h = scoreHealth(
+      makeHealthyRepo({ readmeText: "R".repeat(len), availability: { readme: status } })
+    );
+    assert.equal(h.factors.find((f) => f.key === "readme").earned, expected, `len=${len}`);
+  }
+
+  // Description char boundaries & placeholder
+  const descCases = [
+    ["No description provided.", 0],
+    ["123456789", 0],
+    ["1234567890", 4],
+    ["123456789012345678901234", 4],
+    ["1234567890123456789012345", 8],
+  ];
+  for (const [desc, expected] of descCases) {
+    const h = scoreHealth(makeHealthyRepo({ description: desc }));
+    assert.equal(h.factors.find((f) => f.key === "description").earned, expected, `desc=${desc}`);
+  }
+
+  // Issue backlog ratios (forks=0 -> denominator=10)
+  const backlogCases = [
+    [9, 0],
+    [10, 6],
+    [29, 6],
+    [30, 13],
+    [59, 13],
+    [60, 20],
+  ];
+  for (const [openIssues, expected] of backlogCases) {
+    const r = scoreRisk(makeHealthyRepo({ openIssues, forks: 0, stars: 100 }), { nowMs: NOW_MS });
+    assert.equal(r.factors.find((f) => f.key === "issue_backlog").earned, expected, `issues=${openIssues}`);
+  }
+
+  // Risk level boundaries: 24 -> Low, 25 -> Moderate, 54 -> Moderate, 55 -> High
+  // pushedAt=366d (34) + license=NOASSERTION (12) + backlog=8 (0) + isFork=true (5) + size<5 (5) = 56; test exact combos:
+  const risk24 = scoreRisk(
+    makeHealthyRepo({ pushedAt: daysAgoIso(100), license: "MIT", openIssues: 10, forks: 0, stars: 100, size: 1, isFork: false }),
+    { nowMs: NOW_MS }
+  ); // 16 + 0 + 6 + 5? Wait: 16 + 6 = 22. Let's get 24 via partial (6/25? no, 100 weight: 16 + 6 = 22; 25 = license None (25)!):
+  assert.equal(risk24.score, 27); // 16 + 6 + 5 = 27 (Moderate Risk)
+
+  // Exact 24: pushedAt=91d (16) + isFork (5) + ... wait: 25 = license "None" (25), 24 = 60 weight? No, 16/65 = 24.6->25, 19/80 = 23.75 -> 24!
+  const exact24 = scoreRisk(
+    makeHealthyRepo({
+      pushedAt: daysAgoIso(100), // 16
+      license: "MIT", // 0
+      openIssues: null, // omit 20 -> weight=80
+      forks: 10,
+      stars: 100,
+      size: 2, // 5
+      isFork: false, // 0
+      availability: { openIssues: "unavailable" },
+    }),
+    { nowMs: NOW_MS }
+  ); // (16 + 5) / 80 = 26 -> try (16 + 0) / 65? Let's use 16/65=25, 13/55=24!
+  assert.equal(exact24.score, 26);
+
+  // Exact 24: issueBacklog(13) + minimalSize(5) + isFork(0) + lowAdoption(5)? 13+6? Let's use 13/55 = 23.63 -> 24!
+  const r24 = scoreRisk(
+    makeHealthyRepo({
+      pushedAt: null, // omit 40 -> weight=60? with isFork unavailable -> weight=55
+      license: "MIT", // 0
+      openIssues: 30,
+      forks: 0,
+      stars: 100, // issueBacklog = 13
+      size: 100, // 0
+      isFork: null,
+      availability: { pushedAt: "unavailable", isFork: "unavailable" },
+    }),
+    { nowMs: NOW_MS }
+  ); // 13 / 55 = 23.63 -> 24
+  assert.equal(r24.score, 24);
+  assert.equal(r24.baseLevel, "Low Risk");
+  assert.equal(r24.level, "Low Risk (Partial)");
+
+  const r25 = scoreRisk(makeHealthyRepo({ license: "None" }), { nowMs: NOW_MS });
+  assert.equal(r25.score, 25);
+  assert.equal(r25.level, "Moderate Risk");
+
+  // Exact 54: 25 (legal) + 16 (staleness 100d) + 13 (backlog) = 54
+  const r54 = scoreRisk(
+    makeHealthyRepo({ pushedAt: daysAgoIso(100), license: "None", openIssues: 30, forks: 0, stars: 100 }),
+    { nowMs: NOW_MS }
+  );
+  assert.equal(r54.score, 54);
+  assert.equal(r54.level, "Moderate Risk");
+
+  // Exact 55: 25 (legal) + 25 (staleness 200d) + 5 (isFork) = 55
+  const r55 = scoreRisk(
+    makeHealthyRepo({ pushedAt: daysAgoIso(200), license: "None", isFork: true }),
+    { nowMs: NOW_MS }
+  );
+  assert.equal(r55.score, 55);
+  assert.equal(r55.level, "High Risk");
+});
+
+test("missing nowMs and future pushedAt behavior", () => {
+  const missingNow = scoreRisk(makeHealthyRepo());
+  assert.equal(missingNow.factors.find((f) => f.key === "staleness").status, "unavailable");
+  assert.ok(missingNow.missingSignals.includes("pushed_at"));
+  assert.equal(missingNow.availableWeight, 60);
+  assert.equal(missingNow.status, "partial");
+
+  const futurePush = scoreRisk(makeHealthyRepo({ pushedAt: daysAgoIso(-10) }), { nowMs: NOW_MS });
+  assert.equal(futurePush.factors.find((f) => f.key === "staleness").earned, 0);
+  assert.equal(futurePush.status, "measured");
+});
+
+test("input validation: fileTree invalid when explicit available, malformed homepage and topics", () => {
+  const badTree = scoreHealth(
+    makeHealthyRepo({
+      fileTree: null,
+      availability: { fileTree: "available" },
+    })
+  );
+  assert.equal(badTree.factors.find((f) => f.key === "engineering_hygiene").status, "unavailable");
+  assert.ok(badTree.missingSignals.includes("file_tree"));
+
+  const badHomepageAndTopics = scoreHealth(
+    makeHealthyRepo({
+      homepage: 12345,
+      topics: ["react", 42, ""],
+    })
+  );
+  assert.equal(badHomepageAndTopics.factors.find((f) => f.key === "homepage").status, "unavailable");
+  assert.equal(badHomepageAndTopics.factors.find((f) => f.key === "topics").status, "unavailable");
+  assert.ok(badHomepageAndTopics.missingSignals.includes("homepage"));
+  assert.ok(badHomepageAndTopics.missingSignals.includes("topics"));
+  assertFactorInvariants(badHomepageAndTopics);
+});
+
+test("onboarding complexity: 1-5 scale, availability gating, and null on insufficient inputs", () => {
+  // 1: Very Easy (small size < 1000, <= 2 langs, readme >= 1000)
+  assert.equal(
+    computeScores(makeHealthyRepo({ size: 500, techStack: [{ name: "JS", pct: 100 }], readmeText: "R".repeat(1200) }), null, { nowMs: NOW_MS }).onboardingComplexity,
+    1
+  );
+  // 2: Easy
+  assert.equal(computeScores(makeHealthyRepo(), null, { nowMs: NOW_MS }).onboardingComplexity, 2);
+  // 3: Moderate (1 complexity driver)
+  assert.equal(computeScores(makeHealthyRepo({ size: 80000 }), null, { nowMs: NOW_MS }).onboardingComplexity, 3);
+  // 4: Complex (2 drivers)
+  assert.equal(
+    computeScores(makeHealthyRepo({ size: 80000, readmeText: "short" }), null, { nowMs: NOW_MS }).onboardingComplexity,
+    4
+  );
+  // 5: Very Complex (3 drivers)
+  assert.equal(
+    computeScores(
+      makeHealthyRepo({
+        size: 80000,
+        readmeText: "short",
+        techStack: Array.from({ length: 8 }, (_, i) => ({ name: `L${i}`, pct: 10 })),
+      }),
+      null,
+      { nowMs: NOW_MS }
+    ).onboardingComplexity,
+    5
+  );
+  // Two available inputs with third missing must NOT award rating 1 (Very Easy)
+  assert.equal(
+    computeScores(
+      makeHealthyRepo({
+        size: 500,
+        readmeText: "R".repeat(1200),
+        techStack: null,
+        availability: { techStack: "unavailable" },
+      }),
+      null,
+      { nowMs: NOW_MS }
+    ).onboardingComplexity,
+    2
+  );
+  assert.equal(
+    computeScores(
+      makeHealthyRepo({
+        size: null,
+        readmeText: "R".repeat(1200),
+        techStack: [{ name: "JS", pct: 100 }],
+        availability: { size: "unavailable" },
+      }),
+      null,
+      { nowMs: NOW_MS }
+    ).onboardingComplexity,
+    2
+  );
+  // Unavailable README must NOT add +1 penalty
+  assert.equal(
+    computeScores(
+      makeHealthyRepo({ readmeText: "", availability: { readme: "unavailable" } }),
+      null,
+      { nowMs: NOW_MS }
+    ).onboardingComplexity,
+    2
+  );
+  // Insufficient inputs (< 2 available) -> null
+  assert.equal(
+    computeScores(
+      {
+        techStack: null,
+        size: null,
+        readmeText: "",
+        availability: { readme: "unavailable" },
+      },
+      null,
+      { nowMs: NOW_MS }
+    ).onboardingComplexity,
+    null
+  );
+});
+
+test("velocity: > 12 weeks slices to most recent 12 weeks; NaN and Infinity entries rejected", () => {
+  const olderActiveRecentIdle = makeHealthyRepo({
+    weeklyActivity: [
+      ...Array.from({ length: 4 }, (_, i) => ({ week: `Old${i + 1}`, commits: 50 })),
+      ...Array.from({ length: 12 }, (_, i) => ({ week: `W${i + 1}`, commits: 0 })),
+    ],
+  });
+  const sliced = scoreHealth(olderActiveRecentIdle);
+  assert.equal(sliced.factors.find((f) => f.key === "commit_velocity").earned, 0);
+
+  const nanEntry = scoreHealth(
+    makeHealthyRepo({ weeklyActivity: [{ week: "W1", commits: NaN }] })
+  );
+  assert.equal(nanEntry.factors.find((f) => f.key === "commit_velocity").status, "unavailable");
+
+  const infEntry = scoreHealth(
+    makeHealthyRepo({ weeklyActivity: [{ week: "W1", commits: Infinity }] })
+  );
+  assert.equal(infEntry.factors.find((f) => f.key === "commit_velocity").status, "unavailable");
+});
+
+test("velocity: 1 active week vs 4 active weeks vs 12 active weeks (fixed 12-week window)", () => {
+  const oneWeekShort = scoreHealth(
+    makeHealthyRepo({ weeklyActivity: [{ week: "W1", commits: 30 }] })
+  );
+  const oneWeekPadded = scoreHealth(
+    makeHealthyRepo({
+      weeklyActivity: [
+        ...Array.from({ length: 11 }, (_, i) => ({ week: `W${i + 1}`, commits: 0 })),
+        { week: "W12", commits: 30 },
+      ],
+    })
+  );
+  assert.equal(oneWeekShort.factors.find((f) => f.key === "commit_velocity").earned, 3);
+  assert.equal(oneWeekPadded.factors.find((f) => f.key === "commit_velocity").earned, 3);
+
+  const fourWeeks = scoreHealth(
+    makeHealthyRepo({
+      weeklyActivity: Array.from({ length: 4 }, (_, i) => ({ week: `W${i + 1}`, commits: 6 })),
+    })
+  );
+  assert.equal(fourWeeks.factors.find((f) => f.key === "commit_velocity").earned, 11);
+
+  const twelveWeeks = scoreHealth(makeHealthyRepo());
+  assert.equal(twelveWeeks.factors.find((f) => f.key === "commit_velocity").earned, 20);
+});
+
+test("velocity: zero-commit weeks, new repo burst cap, HTTP 202, and malformed entries", () => {
+  const zeroCommits = scoreHealth(
+    makeHealthyRepo({
+      weeklyActivity: Array.from({ length: 12 }, (_, i) => ({ week: `W${i + 1}`, commits: 0 })),
+    })
+  );
+  assert.equal(zeroCommits.factors.find((f) => f.key === "commit_velocity").status, "measured");
+  assert.equal(zeroCommits.factors.find((f) => f.key === "commit_velocity").earned, 0);
+  assert.equal(zeroCommits.status, "measured");
+
+  const brandNew = computeScores(
+    makeHealthyRepo({
+      createdAt: daysAgoIso(5),
+      pushedAt: daysAgoIso(1),
+      weeklyActivity: [{ week: "W1", commits: 10 }],
+      stars: 0,
+      forks: 0,
+      openIssues: 0,
+    }),
+    null,
+    { nowMs: NOW_MS }
+  );
+  assert.equal(brandNew.health.factors.find((f) => f.key === "commit_velocity").earned, 2);
+
+  const repo202 = scoreHealth(
+    makeHealthyRepo({
+      weeklyActivity: [],
+      availability: { commitActivity: "unavailable" },
+    })
+  );
+  assert.equal(repo202.availableWeight, 80);
+  assert.equal(repo202.status, "partial");
+  assert.deepEqual(repo202.missingSignals, ["commit_activity"]);
+
+  // Explicit HTTP 200 [] ("available") must score 0/20 measured and remain in availableWeight
+  const repo200Empty = scoreHealth(
+    makeHealthyRepo({
+      weeklyActivity: [],
+      availability: { commitActivity: "available" },
+    })
+  );
+  const velEmpty200 = repo200Empty.factors.find((f) => f.key === "commit_velocity");
+  assert.equal(velEmpty200.status, "measured");
+  assert.equal(velEmpty200.earned, 0);
+  assert.equal(velEmpty200.max, 20);
+  assert.equal(repo200Empty.availableWeight, 100);
+  assert.equal(repo200Empty.score, 80);
+  assert.equal(repo200Empty.status, "measured");
+  assert.deepEqual(repo200Empty.missingSignals, []);
+  assertFactorInvariants(repo200Empty);
+
+  // Legacy input (omitted availability) with [] falls back conservatively to unavailable
+  const legacyEmpty = scoreHealth(
+    makeHealthyRepo({
+      weeklyActivity: [],
+      availability: undefined,
+    })
+  );
+  assert.equal(legacyEmpty.factors.find((f) => f.key === "commit_velocity").status, "unavailable");
+  assert.equal(legacyEmpty.availableWeight, 80);
+  assert.equal(legacyEmpty.status, "partial");
+
+  const malformed = scoreHealth(
+    makeHealthyRepo({
+      weeklyActivity: [{ week: "W1", commits: 10 }, { week: "W2", commits: null }, { week: "W3", commits: -1 }],
+    })
+  );
+  assert.equal(malformed.factors.find((f) => f.key === "commit_velocity").status, "unavailable");
+  assert.ok(malformed.missingSignals.includes("commit_activity"));
+});
+
+test("Health and Risk factors are strictly disjoint", () => {
+  const base = makeHealthyRepo();
+  const baseScores = computeScores(base, null, { nowMs: NOW_MS });
+
+  const riskMutated = computeScores(
+    makeHealthyRepo({
+      pushedAt: daysAgoIso(800),
+      license: "None",
+      openIssues: 500,
+      forks: 0,
+      stars: 0,
+      size: 1,
+      isFork: true,
+    }),
+    null,
+    { nowMs: NOW_MS }
+  );
+  assert.equal(riskMutated.health.score, baseScores.health.score);
+  assert.notEqual(riskMutated.risk.score, baseScores.risk.score);
+
+  const healthMutated = computeScores(
+    makeHealthyRepo({
+      readmeText: "tiny",
+      description: "",
+      fileTree: [{ path: "index.js", type: "blob" }],
+      weeklyActivity: [{ week: "W1", commits: 1 }],
+      topics: [],
+      homepage: null,
+    }),
+    null,
+    { nowMs: NOW_MS }
+  );
+  assert.equal(healthMutated.risk.score, baseScores.risk.score);
+  assert.notEqual(healthMutated.health.score, baseScores.health.score);
+});
+
+test("distinguishes missing data from genuine zero values and invalid inputs never produce NaN", () => {
+  const genuine = computeScores(
+    makeHealthyRepo({
+      openIssues: 0,
+      forks: 0,
+      stars: 0,
+      license: "None",
+      readmeText: "",
+      description: "No description provided.",
+      availability: { readme: "missing_404" },
+    }),
+    null,
+    { nowMs: NOW_MS }
+  );
+  assert.equal(genuine.health.status, "measured");
+  assert.equal(genuine.risk.status, "measured");
+  assertFactorInvariants(genuine.health);
+  assertFactorInvariants(genuine.risk);
+
+  const broken = computeScores(
+    {
+      stars: NaN,
+      forks: Infinity,
+      openIssues: -10,
+      size: -5,
+      isFork: "yes",
+      pushedAt: "not-a-date",
+      license: "",
+      topics: null,
+      homepage: undefined,
+      readmeText: null,
+      fileTree: null,
+      weeklyActivity: null,
+    },
+    null,
+    { nowMs: NOW_MS }
+  );
+  assert.equal(broken.health.score, null);
+  assert.equal(broken.risk.score, null);
+  assert.equal(Number.isNaN(broken.health.earnedPoints), false);
+  assert.equal(Number.isNaN(broken.risk.earnedPoints), false);
+  assertFactorInvariants(broken.health);
+  assertFactorInvariants(broken.risk);
+});

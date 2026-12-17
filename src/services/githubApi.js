@@ -22,10 +22,18 @@ export function parseGitHubUrl(url) {
   }
 }
 
-/** Fetch JSON from GitHub API with proper headers and PAT token if available */
-async function ghFetch(path) {
-  const localToken = localStorage.getItem("repomedic_pat");
-  const envToken = import.meta.env.VITE_GITHUB_TOKEN;
+function isNonNegFinite(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Fetch JSON and HTTP status from GitHub API with PAT token if available */
+async function ghFetchDetailed(path) {
+  const localToken = typeof localStorage !== "undefined" ? localStorage.getItem("repomedic_pat") : null;
+  const envToken = import.meta?.env?.VITE_GITHUB_TOKEN;
   const token = localToken || envToken;
 
   const headers = {
@@ -42,7 +50,11 @@ async function ghFetch(path) {
     const err = await res.json().catch(() => ({}));
     throw new GHError(res.status, err.message || res.statusText, path);
   }
-  return res.json();
+  if (res.status === 202 || res.status === 204) {
+    return { status: res.status, data: null };
+  }
+  const data = await res.json();
+  return { status: res.status, data };
 }
 
 export class GHError extends Error {
@@ -59,31 +71,47 @@ export async function analyzeRepo(owner, repo) {
   // Fire all parallel requests
   const [info, languages, contributors, commits, activity, readmeRaw] =
     await Promise.allSettled([
-      ghFetch(`/repos/${owner}/${repo}`),
-      ghFetch(`/repos/${owner}/${repo}/languages`),
-      ghFetch(`/repos/${owner}/${repo}/contributors?per_page=5&anon=1`),
-      ghFetch(`/repos/${owner}/${repo}/commits?per_page=1`),
-      ghFetch(`/repos/${owner}/${repo}/stats/commit_activity`),
-      ghFetch(`/repos/${owner}/${repo}/readme`),
+      ghFetchDetailed(`/repos/${owner}/${repo}`),
+      ghFetchDetailed(`/repos/${owner}/${repo}/languages`),
+      ghFetchDetailed(`/repos/${owner}/${repo}/contributors?per_page=5&anon=1`),
+      ghFetchDetailed(`/repos/${owner}/${repo}/commits?per_page=1`),
+      ghFetchDetailed(`/repos/${owner}/${repo}/stats/commit_activity`),
+      ghFetchDetailed(`/repos/${owner}/${repo}/readme`),
     ]);
 
   // core info is mandatory — rethrow if it failed
   if (info.status === "rejected") throw info.reason;
+  if (info.value.status !== 200 || !isPlainObject(info.value.data)) {
+    throw new GHError(info.value.status, "Unexpected repository metadata response", `/repos/${owner}/${repo}`);
+  }
 
-  const data = info.value;
+  const data = info.value.data;
 
-  // README — decode base64 if present
+  // README — decode base64 if present and distinguish 404 vs failure
   let readmeText = "";
+  let readmeAvailability = "unavailable";
   if (readmeRaw.status === "fulfilled") {
-    try {
-      readmeText = atob(readmeRaw.value.content.replace(/\n/g, ""));
-    } catch {
-      readmeText = "";
+    const rawContent = readmeRaw.value.data?.content;
+    if (readmeRaw.value.status === 200 && typeof rawContent === "string") {
+      try {
+        readmeText = atob(rawContent.replace(/\n/g, ""));
+        readmeAvailability = "available";
+      } catch {
+        readmeText = "";
+        readmeAvailability = "unavailable";
+      }
     }
+  } else if (readmeRaw.reason instanceof GHError && readmeRaw.reason.status === 404) {
+    readmeText = "";
+    readmeAvailability = "missing_404";
   }
 
   // Languages map → array sorted by bytes
-  const langMap = languages.status === "fulfilled" ? languages.value : {};
+  const languagesAvailable =
+    languages.status === "fulfilled" &&
+    languages.value.status === 200 &&
+    isPlainObject(languages.value.data);
+  const langMap = languagesAvailable ? languages.value.data : {};
   const totalBytes = Object.values(langMap).reduce((a, b) => a + b, 0) || 1;
   const techStack = Object.entries(langMap)
     .sort((a, b) => b[1] - a[1])
@@ -95,34 +123,93 @@ export async function analyzeRepo(owner, repo) {
 
   // Contributors
   const contributorList =
-    contributors.status === "fulfilled" ? contributors.value : [];
+    contributors.status === "fulfilled" && Array.isArray(contributors.value.data)
+      ? contributors.value.data
+      : [];
   const totalContributors = data.subscribers_count ?? contributorList.length;
 
   // Last commit SHA short
   const lastCommitSha =
-    commits.status === "fulfilled" && commits.value[0]
-      ? commits.value[0].sha.slice(0, 7)
+    commits.status === "fulfilled" &&
+    Array.isArray(commits.value.data) &&
+    commits.value.data[0]?.sha
+      ? commits.value.data[0].sha.slice(0, 7)
       : null;
 
-  // Weekly commit activity (last 12 weeks)
+  // Weekly commit activity (last 12 weeks): HTTP 200 valid array (including []) = available; 202/204/error = unavailable
   let weeklyActivity = [];
-  if (activity.status === "fulfilled" && Array.isArray(activity.value)) {
-    weeklyActivity = activity.value.slice(-12).map((w, i) => ({
-      week: `W${i + 1}`,
-      commits: w.total,
-    }));
+  let commitActivityAvailability = "unavailable";
+  if (
+    activity.status === "fulfilled" &&
+    activity.value.status === 200 &&
+    Array.isArray(activity.value.data)
+  ) {
+    const validActivity = activity.value.data.every(
+      (w) => isPlainObject(w) && isNonNegFinite(w.total)
+    );
+    if (validActivity) {
+      commitActivityAvailability = "available";
+      weeklyActivity = activity.value.data.slice(-12).map((w, i) => ({
+        week: `W${i + 1}`,
+        commits: w.total,
+      }));
+    }
   }
 
-  // File tree (best-effort — large repos may 409/truncate)
-  let fileTree;
+  // File tree: distinguish 409/non-truncated empty tree from 404/403/5xx/network errors
+  let fileTree = [];
+  let fileTreeAvailability = "unavailable";
   try {
-    const tree = await ghFetch(
+    const treeRes = await ghFetchDetailed(
       `/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`
     );
-    fileTree = tree.tree || [];
-  } catch {
+    const treeData = treeRes.data;
+    if (treeRes.status === 200 && isPlainObject(treeData) && Array.isArray(treeData.tree)) {
+      fileTree = treeData.tree;
+      if (fileTree.length > 0) {
+        fileTreeAvailability = "available";
+      } else if (treeData.truncated === false) {
+        fileTreeAvailability = "empty_repo";
+      }
+    }
+  } catch (err) {
     fileTree = [];
+    if (err instanceof GHError && err.status === 409) {
+      fileTreeAvailability = "empty_repo";
+    } else {
+      fileTreeAvailability = "unavailable";
+    }
   }
+
+  const descriptionAvailable = data.description === null || typeof data.description === "string";
+  const licenseAvailable = data.license === null || isPlainObject(data.license);
+  const resolvedLicense =
+    data.license === null
+      ? "None"
+      : isPlainObject(data.license)
+        ? data.license.spdx_id || data.license.name || "NOASSERTION"
+        : null;
+  const topicsAvailable =
+    Array.isArray(data.topics) &&
+    data.topics.every((t) => typeof t === "string" && t.trim().length > 0);
+  const homepageAvailable = data.homepage === null || typeof data.homepage === "string";
+
+  const availability = {
+    readme:         readmeAvailability,
+    fileTree:       fileTreeAvailability,
+    commitActivity: commitActivityAvailability,
+    techStack:      languagesAvailable ? "available" : "unavailable",
+    description:    descriptionAvailable ? "available" : "unavailable",
+    license:        licenseAvailable ? "available" : "unavailable",
+    topics:         topicsAvailable ? "available" : "unavailable",
+    homepage:       homepageAvailable ? "available" : "unavailable",
+    stars:          isNonNegFinite(data.stargazers_count) ? "available" : "unavailable",
+    forks:          isNonNegFinite(data.forks_count) ? "available" : "unavailable",
+    openIssues:     isNonNegFinite(data.open_issues_count) ? "available" : "unavailable",
+    size:           isNonNegFinite(data.size) ? "available" : "unavailable",
+    isFork:         typeof data.fork === "boolean" ? "available" : "unavailable",
+    pushedAt:       typeof data.pushed_at === "string" && Number.isFinite(Date.parse(data.pushed_at)) ? "available" : "unavailable",
+  };
 
   return {
     // Core
@@ -130,13 +217,13 @@ export async function analyzeRepo(owner, repo) {
     repo,
     repoName: data.full_name,
     repoUrl:  data.html_url,
-    description: data.description || "No description provided.",
+    description: typeof data.description === "string" && data.description.trim() ? data.description : "No description provided.",
     stars:    data.stargazers_count,
     forks:    data.forks_count,
     openIssues: data.open_issues_count,
     watchers: data.watchers_count,
     language: data.language || "Unknown",
-    license:  data.license?.spdx_id || data.license?.name || "None",
+    license:  resolvedLicense,
     isPrivate: data.private,
     isFork:   data.fork,
     createdAt: data.created_at,
@@ -144,8 +231,8 @@ export async function analyzeRepo(owner, repo) {
     pushedAt:  data.pushed_at,
     defaultBranch: data.default_branch,
     size:     data.size, // KB
-    topics:   data.topics || [],
-    homepage: data.homepage || null,
+    topics:   topicsAvailable ? data.topics : [],
+    homepage: typeof data.homepage === "string" && data.homepage.trim() ? data.homepage : null,
 
     // Owner
     ownerLogin:  data.owner.login,
@@ -160,6 +247,7 @@ export async function analyzeRepo(owner, repo) {
     weeklyActivity,
     fileTree,
     readmeText,
+    availability,
 
     // Raw for extra use
     _raw: data,
