@@ -2,24 +2,50 @@ import { motion } from "framer-motion";
 import { BarChart2 } from "lucide-react";
 
 export default function CommitActivity({ commitActivity }) {
-  if (!commitActivity || commitActivity.length === 0) {
+  const safeActivity = Array.isArray(commitActivity) ? commitActivity : [];
+
+  if (safeActivity.length === 0) {
     return (
       <motion.div
         initial={{ opacity: 0, y: 20 }}
         animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.5, delay: 0.25 }}
         className="glass-card"
-        style={{ padding: "28px", marginBottom: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: 220 }}
+        style={{ padding: "28px", marginBottom: 24, display: "flex", flexDirection: "column", minHeight: 220 }}
       >
-        <BarChart2 size={32} color="var(--text-muted)" style={{ marginBottom: 12 }} />
-        <div style={{ fontSize: 14, color: "var(--text-muted)" }}>Commit activity not available</div>
-        <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>GitHub Stats API may still be computing…</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 24 }}>
+          <div style={{ width: 32, height: 32, borderRadius: 8, background: "rgba(255,255,255,0.05)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <BarChart2 size={16} color="var(--text-muted)" />
+          </div>
+          <h3 style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>Commit Activity</h3>
+          <span
+            className="badge"
+            style={{
+              marginLeft: "auto",
+              background: "rgba(255,255,255,0.05)",
+              color: "var(--text-muted)",
+              border: "1px solid rgba(255,255,255,0.1)",
+            }}
+          >
+            Unavailable
+          </span>
+        </div>
+        <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center", padding: "18px 12px" }}>
+          <BarChart2 size={36} color="var(--text-muted)" style={{ marginBottom: 12, opacity: 0.7 }} />
+          <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-primary)", marginBottom: 6 }}>
+            Commit activity unavailable
+          </div>
+          <div style={{ fontSize: 13, color: "var(--text-muted)", lineHeight: 1.55, maxWidth: 360 }}>
+            GitHub&apos;s commit stats API returned no data (it may still be computing for this repository). No estimated bars are shown.
+          </div>
+        </div>
       </motion.div>
     );
   }
 
-  const maxCommits = Math.max(...commitActivity.map(d => d.commits), 1);
-  const total = commitActivity.reduce((a, b) => a + b.commits, 0);
-  const avg   = Math.round(total / commitActivity.length);
+  const maxCommits = Math.max(...safeActivity.map(d => d.commits), 1);
+  const total = safeActivity.reduce((a, b) => a + b.commits, 0);
+  const avg   = Math.round(total / safeActivity.length);
   const peak  = maxCommits;
 
   return (
@@ -28,7 +54,7 @@ export default function CommitActivity({ commitActivity }) {
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.5, delay: 0.25 }}
       className="glass-card"
-      style={{ padding: "28px", marginBottom: 0 }}
+      style={{ padding: "28px", marginBottom: 24 }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 24 }}>
         <div style={{ width: 32, height: 32, borderRadius: 8, background: "rgba(244,197,66,0.12)", display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -40,9 +66,9 @@ export default function CommitActivity({ commitActivity }) {
 
       {/* Bar chart */}
       <div style={{ display: "flex", alignItems: "flex-end", gap: 6, height: 110, padding: "0 2px" }}>
-        {commitActivity.map((week, i) => {
+        {safeActivity.map((week, i) => {
           const heightPct = maxCommits > 0 ? (week.commits / maxCommits) * 100 : 0;
-          const isLatest  = i === commitActivity.length - 1;
+          const isLatest  = i === safeActivity.length - 1;
 
           return (
             <div key={week.week} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 6, height: "100%", justifyContent: "flex-end" }}

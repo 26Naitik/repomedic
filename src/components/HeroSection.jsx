@@ -83,7 +83,7 @@ export default function HeroSection({ onAnalyze }) {
           style={{ fontSize: "clamp(16px, 2vw, 19px)", color: "var(--text-secondary)", maxWidth: 600, margin: "0 auto 48px", lineHeight: 1.6 }}
         >
           Drop any public GitHub URL or type <code style={{ color: "var(--neon-purple)" }}>owner/repo</code>. Get an instant health report — risk scores,
-          vulnerabilities analysis, technology stack breakdown, and actionable diagnostics.
+          architecture &amp; activity signals, technology stack breakdown, and actionable diagnostics.
         </motion.p>
 
         {/* Input form */}

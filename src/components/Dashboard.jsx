@@ -67,7 +67,7 @@ export default function Dashboard({ data, onReset }) {
           </div>
         </motion.div>
 
-        {/* Real data badge */}
+        {/* Live GitHub metadata badge */}
         <motion.div
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
@@ -81,7 +81,7 @@ export default function Dashboard({ data, onReset }) {
           }}
         >
           <span style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--neon-green)", display: "inline-block" }} />
-          Live data from GitHub API · Smart diagnostics compiled
+          Live GitHub API metadata · Unmeasured diagnostics explicitly marked
         </motion.div>
 
         {/* Sections */}
@@ -91,7 +91,10 @@ export default function Dashboard({ data, onReset }) {
         {/* Two-col row */}
         <div className="grid-2" style={{ marginBottom: 24 }}>
           <CommitActivity commitActivity={data.commitActivity} />
-          <SecurityPanel vulnerabilities={data.vulnerabilities} />
+          <SecurityPanel
+            vulnerabilities={data.vulnerabilities}
+            scanStatus={data.vulnerabilityScan?.status}
+          />
         </div>
 
         <TechStack techStack={data.techStack} />

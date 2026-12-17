@@ -8,8 +8,10 @@ const SEVERITY_MAP = {
   LOW:      { color: "#C9A94A", bg: "rgba(201,169,74,0.08)",border: "rgba(201,169,74,0.2)",  label: "Low"      },
 };
 
-export default function SecurityPanel({ vulnerabilities }) {
-  const hasCritical = vulnerabilities.some(v => v.severity === "CRITICAL" || v.severity === "HIGH");
+export default function SecurityPanel({ vulnerabilities = [], scanStatus = "not_scanned" }) {
+  const safeVulns = Array.isArray(vulnerabilities) ? vulnerabilities : [];
+  const isScanned = scanStatus === "scanned";
+  const hasCritical = isScanned && safeVulns.some(v => v.severity === "CRITICAL" || v.severity === "HIGH");
 
   return (
     <motion.div
@@ -20,29 +22,57 @@ export default function SecurityPanel({ vulnerabilities }) {
       style={{ padding: "28px", marginBottom: 24 }}
     >
       {/* Header */}
-      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 24 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 24, flexWrap: "wrap" }}>
         <div style={{
           width: 32, height: 32, borderRadius: 8,
-          background: hasCritical ? "rgba(184,92,92,0.12)" : "rgba(142,160,109,0.1)",
+          background: !isScanned
+            ? "rgba(255,255,255,0.05)"
+            : hasCritical ? "rgba(184,92,92,0.12)" : "rgba(142,160,109,0.1)",
           display: "flex", alignItems: "center", justifyContent: "center",
         }}>
-          <Shield size={16} color={hasCritical ? "var(--neon-red)" : "var(--neon-green)"} />
+          <Shield size={16} color={!isScanned ? "var(--text-muted)" : hasCritical ? "var(--neon-red)" : "var(--neon-green)"} />
         </div>
-        <h3 style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>Security & Vulnerabilities</h3>
-        <span className={`badge ${hasCritical ? "badge-red" : "badge-green"}`} style={{ marginLeft: "auto" }}>
-          {vulnerabilities.length} CVE{vulnerabilities.length !== 1 ? "s" : ""} found
-        </span>
+        <h3 style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>
+          Dependency Vulnerabilities
+        </h3>
+        {!isScanned ? (
+          <span
+            className="badge"
+            style={{
+              marginLeft: "auto",
+              background: "rgba(255,255,255,0.05)",
+              color: "var(--text-muted)",
+              border: "1px solid rgba(255,255,255,0.1)",
+            }}
+          >
+            Not scanned yet
+          </span>
+        ) : (
+          <span className={`badge ${hasCritical ? "badge-red" : "badge-green"}`} style={{ marginLeft: "auto" }}>
+            {safeVulns.length} CVE{safeVulns.length !== 1 ? "s" : ""} found
+          </span>
+        )}
       </div>
 
-      {vulnerabilities.length === 0 ? (
+      {!isScanned ? (
+        <div style={{ textAlign: "center", padding: "36px 16px" }}>
+          <Shield size={44} color="var(--text-muted)" style={{ margin: "0 auto 12px", display: "block", opacity: 0.7 }} />
+          <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-primary)", marginBottom: 6 }}>
+            Dependency Vulnerabilities — Not scanned yet
+          </div>
+          <div style={{ fontSize: 13, color: "var(--text-muted)", lineHeight: 1.55, maxWidth: 380, margin: "0 auto" }}>
+            Lockfiles and vulnerability advisories are not scanned in this version. Real OSV.dev advisory checks are planned for Phase 1.
+          </div>
+        </div>
+      ) : safeVulns.length === 0 ? (
         <div style={{ textAlign: "center", padding: "40px 0" }}>
           <CheckCircle2 size={48} color="var(--neon-green)" style={{ margin: "0 auto 12px", display: "block" }} />
-          <div style={{ fontSize: 16, fontWeight: 600, color: "var(--neon-green)", marginBottom: 6 }}>No vulnerabilities detected</div>
-          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>All dependencies are up-to-date and secure.</div>
+          <div style={{ fontSize: 16, fontWeight: 600, color: "var(--neon-green)", marginBottom: 6 }}>No known vulnerabilities found</div>
+          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>No matching advisories were reported for the scanned dependencies.</div>
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {vulnerabilities.map((vuln, i) => {
+          {safeVulns.map((vuln, i) => {
             const scheme = SEVERITY_MAP[vuln.severity] || SEVERITY_MAP.LOW;
             return (
               <motion.div

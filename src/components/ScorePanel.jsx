@@ -20,10 +20,12 @@ function getRiskLabel(score) {
 
 // ── SVG Ring ─────────────────────────────────────────────────────────────────
 function ScoreRing({ score, label, subtitle, size = 118, strokeWidth = 8, delay = 0 }) {
+  const hasScore = typeof score === "number" && Number.isFinite(score);
   const r = (size - strokeWidth * 2) / 2;
   const circumference = 2 * Math.PI * r;
-  const offset = circumference - (score / 100) * circumference;
-  const color = getScoreColor(score);
+  const clampedScore = hasScore ? Math.max(0, Math.min(100, score)) : 0;
+  const offset = circumference - (clampedScore / 100) * circumference;
+  const color = hasScore ? getScoreColor(clampedScore) : "var(--text-muted)";
 
   return (
     <motion.div
@@ -34,31 +36,50 @@ function ScoreRing({ score, label, subtitle, size = 118, strokeWidth = 8, delay 
     >
       <div style={{ position: "relative", width: size, height: size }}>
         <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }}>
-          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth={strokeWidth} />
-          <motion.circle
-            cx={size / 2} cy={size / 2} r={r}
-            fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"
-            strokeDasharray={circumference}
-            initial={{ strokeDashoffset: circumference }}
-            animate={{ strokeDashoffset: offset }}
-            transition={{ delay: delay + 0.3, duration: 1.4, ease: "easeOut" }}
-            filter={`drop-shadow(0 0 8px ${color})`}
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={r}
+            fill="none"
+            stroke="rgba(255,255,255,0.06)"
+            strokeWidth={strokeWidth}
+            strokeDasharray={!hasScore ? "4 6" : undefined}
           />
+          {hasScore && (
+            <motion.circle
+              cx={size / 2} cy={size / 2} r={r}
+              fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"
+              strokeDasharray={circumference}
+              initial={{ strokeDashoffset: circumference }}
+              animate={{ strokeDashoffset: offset }}
+              transition={{ delay: delay + 0.3, duration: 1.4, ease: "easeOut" }}
+              filter={`drop-shadow(0 0 8px ${color})`}
+            />
+          )}
         </svg>
         <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>
           <motion.span
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             transition={{ delay: delay + 0.5 }}
-            style={{ fontFamily: "var(--font-head)", fontSize: 24, fontWeight: 800, color, lineHeight: 1, filter: `drop-shadow(0 0 6px ${color})` }}
+            style={{
+              fontFamily: "var(--font-head)",
+              fontSize: hasScore ? 24 : 18,
+              fontWeight: hasScore ? 800 : 600,
+              color,
+              lineHeight: 1,
+              filter: hasScore ? `drop-shadow(0 0 6px ${color})` : "none",
+            }}
           >
-            {score}
+            {hasScore ? clampedScore : "—"}
           </motion.span>
         </div>
       </div>
       <div style={{ textAlign: "center" }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-primary)" }}>{label}</div>
-        {subtitle && <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>{subtitle}</div>}
+        <div style={{ fontSize: 13, fontWeight: 600, color: hasScore ? "var(--text-primary)" : "var(--text-secondary)" }}>{label}</div>
+        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+          {hasScore ? subtitle : "Not measured yet"}
+        </div>
       </div>
     </motion.div>
   );
@@ -93,15 +114,17 @@ function ComplexityDots({ level }) {
 
 // ── Risk Gauge ───────────────────────────────────────────────────────────────
 function RiskGauge({ score }) {
-  const color = getRiskColor(score);
-  const label = getRiskLabel(score);
+  const hasScore = typeof score === "number" && Number.isFinite(score);
+  const clampedScore = hasScore ? Math.max(0, Math.min(100, score)) : 0;
+  const color = hasScore ? getRiskColor(clampedScore) : "var(--text-muted)";
+  const label = hasScore ? getRiskLabel(clampedScore) : "Unavailable";
 
   return (
     <motion.div
       initial={{ opacity: 0, y: 20 }}
       animate={{ opacity: 1, y: 0 }}
       className="glass-card"
-      style={{ padding: "28px 20px", display: "flex", flexDirection: "column", alignItems: "center", gap: 8, position: "relative", overflow: "hidden", borderColor: color + "33" }}
+      style={{ padding: "28px 20px", display: "flex", flexDirection: "column", alignItems: "center", gap: 8, position: "relative", overflow: "hidden", borderColor: hasScore ? color + "33" : undefined }}
     >
       <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: `linear-gradient(90deg, transparent, ${color}, transparent)` }} />
 
@@ -115,16 +138,18 @@ function RiskGauge({ score }) {
         animate={{ scale: 1, opacity: 1 }}
         transition={{ delay: 0.3, type: "spring", stiffness: 200 }}
         style={{
-          fontFamily: "var(--font-head)", fontSize: 64, fontWeight: 900, lineHeight: 1,
-          color, filter: `drop-shadow(0 0 16px ${color})`,
+          fontFamily: "var(--font-head)", fontSize: hasScore ? 64 : 42, fontWeight: 900, lineHeight: 1,
+          color, filter: hasScore ? `drop-shadow(0 0 16px ${color})` : "none",
         }}
       >
-        {score}
+        {hasScore ? clampedScore : "—"}
       </motion.div>
 
-      <div style={{ fontSize: 10, color: "var(--text-muted)", fontWeight: 500 }}>out of 100</div>
+      <div style={{ fontSize: 10, color: "var(--text-muted)", fontWeight: 500 }}>
+        {hasScore ? "out of 100" : "Not measured yet"}
+      </div>
 
-      <div style={{ padding: "5px 14px", borderRadius: 100, background: color + "18", border: `1px solid ${color}40`, fontSize: 12, fontWeight: 700, color }}>
+      <div style={{ padding: "5px 14px", borderRadius: 100, background: hasScore ? color + "18" : "rgba(255,255,255,0.05)", border: `1px solid ${hasScore ? color + "40" : "rgba(255,255,255,0.1)"}`, fontSize: 12, fontWeight: 700, color }}>
         {label}
       </div>
 
@@ -134,7 +159,7 @@ function RiskGauge({ score }) {
           <motion.div
             className="progress-fill"
             style={{ background: color, width: 0 }}
-            animate={{ width: `${score}%` }}
+            animate={{ width: `${clampedScore}%` }}
             transition={{ delay: 0.5, duration: 1.2, ease: "easeOut" }}
           />
         </div>
@@ -149,6 +174,12 @@ function RiskGauge({ score }) {
 
 // ── Main ScorePanel ──────────────────────────────────────────────────────────
 export default function ScorePanel({ data }) {
+  const codeMetrics = data.codeMetrics || {};
+  const totalFilesDisplay =
+    typeof codeMetrics.totalFiles === "number" && Number.isFinite(codeMetrics.totalFiles)
+      ? codeMetrics.totalFiles.toLocaleString()
+      : "Unavailable";
+
   return (
     <div className="score-grid">
       <RiskGauge score={data.riskScore} />
@@ -166,10 +197,10 @@ export default function ScorePanel({ data }) {
 
         {/* Score rings */}
         <div style={{ display: "flex", justifyContent: "space-around", flexWrap: "wrap", gap: 20, marginBottom: 32 }}>
-          <ScoreRing score={data.healthScore}          label="Overall Health"  subtitle="Composite"    delay={0.1} />
-          <ScoreRing score={data.maintainabilityScore} label="Maintainability" subtitle="Code quality"  delay={0.2} />
-          <ScoreRing score={data.securityScore}        label="Security"        subtitle="CVE analysis"  delay={0.3} />
-          <ScoreRing score={data.performanceScore}     label="Performance"     subtitle="Runtime perf"  delay={0.4} />
+          <ScoreRing score={data.healthScore}          label="Overall Health"  subtitle="GitHub signals" delay={0.1} />
+          <ScoreRing score={data.maintainabilityScore} label="Maintainability" subtitle="Not measured yet" delay={0.2} />
+          <ScoreRing score={data.securityScore}        label="Security"        subtitle="Not measured yet" delay={0.3} />
+          <ScoreRing score={data.performanceScore}     label="Performance"     subtitle="Not measured yet" delay={0.4} />
 
           {/* Onboarding complexity dots */}
           <motion.div
@@ -185,21 +216,29 @@ export default function ScorePanel({ data }) {
         {/* Code metric bars */}
         <div className="grid-2" style={{ gap: "14px 32px" }}>
           {[
-            { label: "Test Coverage",  value: data.codeMetrics.testCoverage,  max: 100, suffix: "%",    goodHigh: true  },
-            { label: "Code Duplication", value: data.codeMetrics.duplication, max: 20,  suffix: "%",    goodHigh: false },
-            { label: "Complexity",     value: data.codeMetrics.complexity,    max: 15,  suffix: " / 15",goodHigh: false },
-            { label: "Lint Errors",    value: data.codeMetrics.lintErrors,    max: 50,  suffix: "",     goodHigh: false },
+            { label: "Test Coverage",    value: codeMetrics.testCoverage, max: 100, suffix: "%",     goodHigh: true  },
+            { label: "Code Duplication", value: codeMetrics.duplication,  max: 20,  suffix: "%",     goodHigh: false },
+            { label: "Complexity",       value: codeMetrics.complexity,   max: 15,  suffix: " / 15", goodHigh: false },
+            { label: "Lint Errors",      value: codeMetrics.lintErrors,   max: 50,  suffix: "",      goodHigh: false },
           ].map(m => {
-            const pct = Math.min((m.value / m.max) * 100, 100);
-            const barColor = m.goodHigh
-              ? getScoreColor(pct)
-              : pct < 30 ? "var(--neon-green)" : pct < 60 ? "var(--neon-orange)" : "var(--neon-red)";
+            const hasValue = typeof m.value === "number" && Number.isFinite(m.value);
+            const pct = hasValue ? Math.min((m.value / m.max) * 100, 100) : 0;
+            const barColor = !hasValue
+              ? "transparent"
+              : m.goodHigh
+                ? getScoreColor(pct)
+                : pct < 30 ? "var(--neon-green)" : pct < 60 ? "var(--neon-orange)" : "var(--neon-red)";
             return (
               <div key={m.label}>
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
                   <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 500 }}>{m.label}</span>
-                  <span style={{ fontSize: 12, color: "var(--text-primary)", fontFamily: "var(--font-mono)", fontWeight: 600 }}>
-                    {m.value}{m.suffix}
+                  <span style={{
+                    fontSize: 12,
+                    color: hasValue ? "var(--text-primary)" : "var(--text-muted)",
+                    fontFamily: hasValue ? "var(--font-mono)" : "inherit",
+                    fontWeight: hasValue ? 600 : 500,
+                  }}>
+                    {hasValue ? `${m.value}${m.suffix}` : "Not measured yet"}
                   </span>
                 </div>
                 <div className="progress-track">
@@ -218,13 +257,21 @@ export default function ScorePanel({ data }) {
         {/* Code stats footer */}
         <div style={{ display: "flex", gap: 24, marginTop: 20, paddingTop: 16, borderTop: "1px solid rgba(255,255,255,0.05)", flexWrap: "wrap" }}>
           {[
-            { label: "Total Files",  value: data.codeMetrics.totalFiles.toLocaleString() },
-            { label: "Est. Lines",   value: data.codeMetrics.totalLines },
-            { label: "Tech Debt",    value: data.codeMetrics.techDebt },
-            { label: "Avg File",     value: data.codeMetrics.avgFileSize },
+            { label: "Total Files", value: totalFilesDisplay,                                       muted: totalFilesDisplay === "Unavailable" },
+            { label: "Est. Lines",  value: codeMetrics.totalLines ?? "Unavailable",                  muted: !codeMetrics.totalLines },
+            { label: "Tech Debt",   value: codeMetrics.techDebt ?? "Not measured yet",               muted: !codeMetrics.techDebt },
+            { label: "Avg File",    value: codeMetrics.avgFileSize ?? "Not measured yet",            muted: !codeMetrics.avgFileSize },
           ].map(s => (
             <div key={s.label}>
-              <div style={{ fontFamily: "var(--font-head)", fontSize: 17, fontWeight: 700, color: "var(--text-primary)" }}>{s.value}</div>
+              <div style={{
+                fontFamily: "var(--font-head)",
+                fontSize: s.muted ? 13 : 17,
+                fontWeight: s.muted ? 600 : 700,
+                color: s.muted ? "var(--text-muted)" : "var(--text-primary)",
+                lineHeight: "22px",
+              }}>
+                {s.value}
+              </div>
               <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>{s.label}</div>
             </div>
           ))}

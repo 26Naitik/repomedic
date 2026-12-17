@@ -1,25 +1,10 @@
 /**
  * RepoMedic Diagnostic Engine
- * Takes real GitHub data and generates plausible, context-aware repository intelligence.
- * All logic is deterministic-ish — seeded by real values so the same repo
- * always produces similar scores.
+ * Computes repository diagnostics strictly from fetched GitHub API data.
+ * Unmeasured or unavailable metrics are represented explicitly as null with status metadata.
  */
 
 import { buildGraphData } from './graphBuilder';
-
-// ── Deterministic pseudo-random seeded by a string ─────────────────────────
-function seed(str) {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0) / 4294967295;
-}
-
-function seededInt(key, min, max) {
-  return Math.floor(seed(key) * (max - min + 1)) + min;
-}
 
 // ── Score Calculators ───────────────────────────────────────────────────────
 
@@ -57,8 +42,6 @@ function calcHealthScore(data) {
     else if (issueRatio < 1) score += 2;
   }
 
-  // Clamp + seed wobble for "realism"
-  score += seededInt(data.repoName + "health", -3, 3);
   return Math.max(40, Math.min(99, score));
 }
 
@@ -76,48 +59,7 @@ function calcRiskScore(data) {
   if (data.forks === 0 && data.stars < 10) risk += 5;
   if (data.isFork) risk += 3;
 
-  risk += seededInt(data.repoName + "risk", -4, 4);
   return Math.max(5, Math.min(85, risk));
-}
-
-function calcMaintainability(data) {
-  let score = 75;
-
-  // Smaller repos tend to be more maintainable
-  if (data.size < 1000) score += 8;
-  else if (data.size < 10000) score += 3;
-  else if (data.size > 100000) score -= 8;
-
-  // Multi-language repos are harder to maintain
-  if (data.techStack.length > 8) score -= 6;
-  else if (data.techStack.length < 3) score += 4;
-
-  if (data.topics.length > 2) score += 2;
-
-  score += seededInt(data.repoName + "maint", -5, 5);
-  return Math.max(35, Math.min(98, score));
-}
-
-function calcSecurityScore(data) {
-  let score = 78;
-
-  if (data.license && data.license !== "None") score += 4;
-
-  const daysSincePush = (Date.now() - new Date(data.pushedAt)) / 86400000;
-  if (daysSincePush < 30) score += 5;
-  else if (daysSincePush > 365) score -= 10;
-
-  if (data.openIssues > 1000) score -= 5;
-
-  score += seededInt(data.repoName + "sec", -6, 6);
-  return Math.max(30, Math.min(97, score));
-}
-
-function calcPerformanceScore(data) {
-  let score = 82;
-  score += seededInt(data.repoName + "perf", -10, 10);
-  if (data.stars > 5000) score += 3; // popular = battle-tested
-  return Math.max(45, Math.min(99, score));
 }
 
 function calcOnboardingComplexity(data) {
@@ -393,54 +335,47 @@ export function generateSuggestions(data, arch) {
   return suggestions.slice(0, 8);
 }
 
-// ── Vulnerability Simulation ─────────────────────────────────────────────── 
-export function generateVulns(data) {
-  const rng = seed(data.repoName + "vulns");
-
-  const POOL = [
-    { severity: "MEDIUM", id: "CVE-2024-3912", package: data.language?.toLowerCase() || "core", description: "Prototype pollution via crafted module import path", fixed: "latest" },
-    { severity: "LOW",    id: "CVE-2024-1087", package: "semver",    description: "ReDoS vulnerability on malformed version strings",   fixed: "7.5.4" },
-    { severity: "LOW",    id: "CVE-2023-9982", package: "minimatch", description: "Regular expression denial of service",              fixed: "3.0.5" },
-    { severity: "HIGH",   id: "CVE-2024-5678", package: "deps",      description: "Path traversal via crafted archive filenames",      fixed: "2.1.3" },
-    { severity: "LOW",    id: "CVE-2023-4321", package: "axios",     description: "CSRF vulnerability via missing referer check",      fixed: "1.6.0" },
-  ];
-
-  // Repos with heavy activity get fewer vulns
-  const daysSincePush = (Date.now() - new Date(data.pushedAt)) / 86400000;
-  const maxVulns = daysSincePush > 365 ? 3 : daysSincePush > 90 ? 2 : 1;
-  const count = Math.min(Math.floor(rng * (maxVulns + 1)), POOL.length);
-
-  // Exclude HIGH unless risk is high
-  return POOL.slice(0, count).filter(v =>
-    v.severity !== "HIGH" || seed(data.repoName + "high") > 0.7
-  );
-}
-
 // ── Commit activity ─────────────────────────────────────────────────────────
-export function processCommitActivity(weeklyActivity, repoName) {
-  if (weeklyActivity.length > 0) return weeklyActivity;
-
-  // Fallback: seeded fake data
-  return Array.from({ length: 12 }, (_, i) => ({
-    week: `W${i + 1}`,
-    commits: seededInt(repoName + i, 3, 75),
-  }));
+export function processCommitActivity(weeklyActivity) {
+  if (Array.isArray(weeklyActivity) && weeklyActivity.length > 0) {
+    return weeklyActivity;
+  }
+  return [];
 }
 
-// ── Code metrics (seeded realistic values) ─────────────────────────────────
+// ── Code metrics (verified tree counts + explicit unmeasured markers) ──────
 export function calcCodeMetrics(data, fileTree) {
-  const totalFiles = fileTree.filter(f => f.type === "blob").length || seededInt(data.repoName + "files", 20, 5000);
-  const estimatedLines = Math.round(data.size * 4.2); // rough: 1 KB ≈ 4.2 lines
+  const hasFileTree = Array.isArray(fileTree) && fileTree.length > 0;
+  const totalFiles = hasFileTree ? fileTree.filter(f => f.type === "blob").length : null;
+  const hasSize = typeof data.size === "number" && data.size > 0;
+  const estimatedLines = hasSize ? Math.round(data.size * 4.2) : null; // rough heuristic: 1 KB ≈ 4.2 lines
+  const totalLines = estimatedLines === null
+    ? null
+    : estimatedLines > 1000000
+      ? (estimatedLines / 1000000).toFixed(1) + "M"
+      : estimatedLines > 1000
+        ? Math.round(estimatedLines / 1000) + "K"
+        : String(estimatedLines);
 
   return {
     totalFiles,
-    totalLines: estimatedLines > 1000000 ? (estimatedLines / 1000000).toFixed(1) + "M" : estimatedLines > 1000 ? Math.round(estimatedLines / 1000) + "K" : String(estimatedLines),
-    testCoverage: seededInt(data.repoName + "cov", 28, 91),
-    duplication:  parseFloat((seed(data.repoName + "dup") * 12 + 1).toFixed(1)),
-    complexity:   parseFloat((seed(data.repoName + "cx") * 10 + 3).toFixed(1)),
-    techDebt:     seededInt(data.repoName + "debt", 1, 20) + "h",
-    avgFileSize:  seededInt(data.repoName + "avg", 45, 280) + " lines",
-    lintErrors:   seededInt(data.repoName + "lint", 0, 48),
+    totalLines,
+    testCoverage: null,
+    duplication:  null,
+    complexity:   null,
+    techDebt:     null,
+    avgFileSize:  null,
+    lintErrors:   null,
+    status: {
+      totalFiles:   hasFileTree ? "measured" : "unavailable",
+      totalLines:   hasSize ? "heuristic" : "unavailable",
+      testCoverage: "not_measured",
+      duplication:  "not_measured",
+      complexity:   "not_measured",
+      techDebt:     "not_measured",
+      avgFileSize:  "not_measured",
+      lintErrors:   "not_measured",
+    },
   };
 }
 
@@ -451,15 +386,15 @@ export function buildAnalysis(rawData) {
 
   const healthScore       = calcHealthScore(rawData);
   const riskScore         = calcRiskScore(rawData);
-  const maintainability   = calcMaintainability(rawData);
-  const securityScore     = calcSecurityScore(rawData);
-  const performanceScore  = calcPerformanceScore(rawData);
+  const maintainability   = null;
+  const securityScore     = null;
+  const performanceScore  = null;
 
   const techStack = enrichTechStack(rawData.techStack);
   const readmeSummary = generateReadmeSummary(rawData.readmeText, rawData);
   const smartSuggestions = generateSuggestions(rawData, arch);
-  const vulnerabilities = generateVulns(rawData);
-  const commitActivity  = processCommitActivity(rawData.weeklyActivity, rawData.repoName);
+  const vulnerabilities = [];
+  const commitActivity  = processCommitActivity(rawData.weeklyActivity);
   const codeMetrics = calcCodeMetrics(rawData, rawData.fileTree);
 
   // Format dates
@@ -507,13 +442,26 @@ export function buildAnalysis(rawData) {
     securityScore,
     performanceScore,
     onboardingComplexity,
+    scoreStatus: {
+      health:          "measured",
+      risk:            "measured",
+      maintainability: "not_measured",
+      security:        "not_measured",
+      performance:     "not_measured",
+    },
 
     // Derived data
     techStack,
     architecture: arch,
     smartSuggestions,
     vulnerabilities,
+    vulnerabilityScan: {
+      status: "not_scanned",
+      source: null,
+      message: "Dependency vulnerability scanning is not implemented yet.",
+    },
     commitActivity,
+    commitActivityStatus: commitActivity.length > 0 ? "available" : "unavailable",
     codeMetrics,
 
     // Knowledge Graph — structural dependency map
