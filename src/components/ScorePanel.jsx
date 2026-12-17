@@ -1,4 +1,43 @@
-import { motion } from "framer-motion";
+import { useId, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import { ChevronDown, ChevronUp, Info } from "lucide-react";
+
+const STATUS_META = {
+  measured: {
+    label: "Measured",
+    color: "var(--neon-green)",
+    bg: "rgba(142,160,109,0.12)",
+    border: "rgba(142,160,109,0.28)",
+  },
+  partial: {
+    label: "Partial",
+    color: "var(--neon-orange)",
+    bg: "rgba(201,139,43,0.12)",
+    border: "rgba(201,139,43,0.28)",
+  },
+  insufficient_data: {
+    label: "Insufficient Data",
+    color: "var(--text-muted)",
+    bg: "rgba(255,255,255,0.05)",
+    border: "rgba(255,255,255,0.12)",
+  },
+  unavailable: {
+    label: "Unavailable",
+    color: "var(--text-muted)",
+    bg: "rgba(255,255,255,0.05)",
+    border: "rgba(255,255,255,0.1)",
+  },
+  not_measured: {
+    label: "Not measured yet",
+    color: "var(--text-muted)",
+    bg: "rgba(255,255,255,0.05)",
+    border: "rgba(255,255,255,0.1)",
+  },
+};
+
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
 
 function getScoreColor(score) {
   if (score >= 80) return "var(--neon-green)";
@@ -6,21 +45,73 @@ function getScoreColor(score) {
   return "var(--neon-red)";
 }
 
-function getRiskColor(score) {
-  if (score < 30) return "var(--neon-green)";
-  if (score < 60) return "var(--neon-orange)";
+function getRiskColor(score, baseLevel) {
+  if (baseLevel === "Low Risk") return "var(--neon-green)";
+  if (baseLevel === "Moderate Risk") return "var(--neon-orange)";
+  if (baseLevel === "High Risk") return "var(--neon-red)";
+  if (!isFiniteNumber(score)) return "var(--text-muted)";
+  if (score < 25) return "var(--neon-green)";
+  if (score < 55) return "var(--neon-orange)";
   return "var(--neon-red)";
 }
 
-function getRiskLabel(score) {
-  if (score < 30) return "Low Risk";
-  if (score < 60) return "Medium Risk";
-  return "High Risk";
+function getStatusMeta(status) {
+  return STATUS_META[status] || STATUS_META.not_measured;
+}
+
+function formatWeightSubtitle(status, details) {
+  const hasWeights =
+    details &&
+    isFiniteNumber(details.availableWeight) &&
+    isFiniteNumber(details.maxWeight);
+
+  if (status === "insufficient_data") {
+    return hasWeights
+      ? `Insufficient (${details.availableWeight}/${details.maxWeight} weight)`
+      : "Insufficient data";
+  }
+  if (status === "partial") {
+    return hasWeights
+      ? `Partial · ${details.availableWeight}/${details.maxWeight} weight`
+      : "Partial signals";
+  }
+  if (status === "measured") {
+    return hasWeights
+      ? `Measured · ${details.availableWeight}/${details.maxWeight} weight`
+      : "Measured · GitHub signals";
+  }
+  return "Not measured yet";
+}
+
+function StatusPill({ status, text }) {
+  const meta = getStatusMeta(status);
+  return (
+    <span
+      className="badge"
+      style={{
+        background: meta.bg,
+        color: meta.color,
+        border: `1px solid ${meta.border}`,
+        textTransform: "none",
+        letterSpacing: "0.02em",
+      }}
+    >
+      {text || meta.label}
+    </span>
+  );
 }
 
 // ── SVG Ring ─────────────────────────────────────────────────────────────────
-function ScoreRing({ score, label, subtitle, size = 118, strokeWidth = 8, delay = 0 }) {
-  const hasScore = typeof score === "number" && Number.isFinite(score);
+function ScoreRing({
+  score,
+  label,
+  subtitle,
+  emptyText = "Insufficient data",
+  size = 118,
+  strokeWidth = 8,
+  delay = 0,
+}) {
+  const hasScore = isFiniteNumber(score);
   const r = (size - strokeWidth * 2) / 2;
   const circumference = 2 * Math.PI * r;
   const clampedScore = hasScore ? Math.max(0, Math.min(100, score)) : 0;
@@ -34,8 +125,12 @@ function ScoreRing({ score, label, subtitle, size = 118, strokeWidth = 8, delay 
       transition={{ delay, duration: 0.5, type: "spring", stiffness: 200 }}
       style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}
     >
-      <div style={{ position: "relative", width: size, height: size }}>
-        <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }}>
+      <div
+        role="img"
+        aria-label={hasScore ? `${label}: ${clampedScore} out of 100` : `${label}: ${emptyText}`}
+        style={{ position: "relative", width: size, height: size }}
+      >
+        <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }} aria-hidden="true">
           <circle
             cx={size / 2}
             cy={size / 2}
@@ -47,8 +142,13 @@ function ScoreRing({ score, label, subtitle, size = 118, strokeWidth = 8, delay 
           />
           {hasScore && (
             <motion.circle
-              cx={size / 2} cy={size / 2} r={r}
-              fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"
+              cx={size / 2}
+              cy={size / 2}
+              r={r}
+              fill="none"
+              stroke={color}
+              strokeWidth={strokeWidth}
+              strokeLinecap="round"
               strokeDasharray={circumference}
               initial={{ strokeDashoffset: circumference }}
               animate={{ strokeDashoffset: offset }}
@@ -57,7 +157,16 @@ function ScoreRing({ score, label, subtitle, size = 118, strokeWidth = 8, delay 
             />
           )}
         </svg>
-        <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
           <motion.span
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -76,9 +185,17 @@ function ScoreRing({ score, label, subtitle, size = 118, strokeWidth = 8, delay 
         </div>
       </div>
       <div style={{ textAlign: "center" }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: hasScore ? "var(--text-primary)" : "var(--text-secondary)" }}>{label}</div>
+        <div
+          style={{
+            fontSize: 13,
+            fontWeight: 600,
+            color: hasScore ? "var(--text-primary)" : "var(--text-secondary)",
+          }}
+        >
+          {label}
+        </div>
         <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-          {hasScore ? subtitle : "Not measured yet"}
+          {hasScore ? subtitle : emptyText}
         </div>
       </div>
     </motion.div>
@@ -88,48 +205,115 @@ function ScoreRing({ score, label, subtitle, size = 118, strokeWidth = 8, delay 
 // ── Onboarding Complexity ────────────────────────────────────────────────────
 function ComplexityDots({ level }) {
   const labels = ["", "Very Easy", "Easy", "Moderate", "Complex", "Very Complex"];
-  const colors = ["", "var(--neon-green)", "var(--neon-green)", "var(--neon-orange)", "var(--neon-orange)", "var(--neon-red)"];
+  const colors = [
+    "",
+    "var(--neon-green)",
+    "var(--neon-green)",
+    "var(--neon-orange)",
+    "var(--neon-orange)",
+    "var(--neon-red)",
+  ];
+  const isValid = typeof level === "number" && Number.isInteger(level) && level >= 1 && level <= 5;
+  const displayLabel = isValid ? labels[level] : "Unavailable";
+  const displayColor = isValid ? colors[level] : "var(--text-muted)";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
+    <div
+      role="img"
+      aria-label={isValid ? `Onboarding Complexity: ${displayLabel} (${level} of 5)` : "Onboarding Complexity: Unavailable"}
+      style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}
+    >
       <div style={{ display: "flex", gap: 5 }}>
-        {[1, 2, 3, 4, 5].map(i => (
-          <motion.div key={i}
+        {[1, 2, 3, 4, 5].map((i) => (
+          <motion.div
+            key={i}
             initial={{ scale: 0 }}
             animate={{ scale: 1 }}
             transition={{ delay: i * 0.1 + 0.3 }}
             style={{
-              width: 10, height: 10, borderRadius: "50%",
-              background: i <= level ? colors[level] : "rgba(255,255,255,0.1)",
-              boxShadow: i <= level ? `0 0 6px ${colors[level]}` : "none",
+              width: 10,
+              height: 10,
+              borderRadius: "50%",
+              background: isValid && i <= level ? displayColor : "rgba(255,255,255,0.1)",
+              boxShadow: isValid && i <= level ? `0 0 6px ${displayColor}` : "none",
             }}
           />
         ))}
       </div>
-      <div style={{ fontSize: 13, fontWeight: 600, color: colors[level] }}>{labels[level]}</div>
+      <div style={{ fontSize: 13, fontWeight: 600, color: displayColor }}>{displayLabel}</div>
       <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Onboarding Complexity</div>
+      {!isValid && (
+        <div style={{ fontSize: 10, color: "var(--text-muted)" }}>Needs ≥ 2 repo signals</div>
+      )}
     </div>
   );
 }
 
 // ── Risk Gauge ───────────────────────────────────────────────────────────────
-function RiskGauge({ score }) {
-  const hasScore = typeof score === "number" && Number.isFinite(score);
+function RiskGauge({ score, riskLevel, riskStatus, riskDetails }) {
+  const hasScore = isFiniteNumber(score);
   const clampedScore = hasScore ? Math.max(0, Math.min(100, score)) : 0;
-  const color = hasScore ? getRiskColor(clampedScore) : "var(--text-muted)";
-  const label = hasScore ? getRiskLabel(clampedScore) : "Unavailable";
+  const resolvedStatus =
+    riskStatus || riskDetails?.status || (hasScore ? "measured" : "insufficient_data");
+  const baseLevel = riskDetails?.baseLevel ?? null;
+  const color = hasScore ? getRiskColor(clampedScore, baseLevel) : "var(--text-muted)";
+
+  const fallbackLabel = hasScore
+    ? clampedScore < 25
+      ? "Low Risk"
+      : clampedScore < 55
+        ? "Moderate Risk"
+        : "High Risk"
+    : "Insufficient Data";
+
+  const label =
+    typeof riskLevel === "string" && riskLevel.trim().length > 0 ? riskLevel : fallbackLabel;
+
+  const hasWeights =
+    riskDetails &&
+    isFiniteNumber(riskDetails.availableWeight) &&
+    isFiniteNumber(riskDetails.maxWeight);
 
   return (
     <motion.div
       initial={{ opacity: 0, y: 20 }}
       animate={{ opacity: 1, y: 0 }}
       className="glass-card"
-      style={{ padding: "28px 20px", display: "flex", flexDirection: "column", alignItems: "center", gap: 8, position: "relative", overflow: "hidden", borderColor: hasScore ? color + "33" : undefined }}
+      style={{
+        padding: "28px 20px",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        gap: 8,
+        position: "relative",
+        overflow: "hidden",
+        borderColor: hasScore ? `${color}33` : undefined,
+      }}
     >
-      <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: `linear-gradient(90deg, transparent, ${color}, transparent)` }} />
+      <div
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          height: 3,
+          background: `linear-gradient(90deg, transparent, ${color}, transparent)`,
+        }}
+      />
 
-      <div style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 700, letterSpacing: "0.1em", textTransform: "uppercase" }}>
-        Risk Score
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", justifyContent: "center" }}>
+        <div
+          style={{
+            fontSize: 11,
+            color: "var(--text-muted)",
+            fontWeight: 700,
+            letterSpacing: "0.1em",
+            textTransform: "uppercase",
+          }}
+        >
+          Risk Score
+        </div>
+        <StatusPill status={resolvedStatus} />
       </div>
 
       {/* Big number highlight */}
@@ -138,20 +322,55 @@ function RiskGauge({ score }) {
         animate={{ scale: 1, opacity: 1 }}
         transition={{ delay: 0.3, type: "spring", stiffness: 200 }}
         style={{
-          fontFamily: "var(--font-head)", fontSize: hasScore ? 64 : 42, fontWeight: 900, lineHeight: 1,
-          color, filter: hasScore ? `drop-shadow(0 0 16px ${color})` : "none",
+          fontFamily: "var(--font-head)",
+          fontSize: hasScore ? 64 : 42,
+          fontWeight: 900,
+          lineHeight: 1,
+          color,
+          filter: hasScore ? `drop-shadow(0 0 16px ${color})` : "none",
         }}
       >
         {hasScore ? clampedScore : "—"}
       </motion.div>
 
       <div style={{ fontSize: 10, color: "var(--text-muted)", fontWeight: 500 }}>
-        {hasScore ? "out of 100" : "Not measured yet"}
+        {hasScore ? "out of 100" : "Insufficient evidence"}
       </div>
 
-      <div style={{ padding: "5px 14px", borderRadius: 100, background: hasScore ? color + "18" : "rgba(255,255,255,0.05)", border: `1px solid ${hasScore ? color + "40" : "rgba(255,255,255,0.1)"}`, fontSize: 12, fontWeight: 700, color }}>
+      <div
+        style={{
+          padding: "5px 14px",
+          borderRadius: 100,
+          background: hasScore ? `${color}18` : "rgba(255,255,255,0.05)",
+          border: `1px solid ${hasScore ? `${color}40` : "rgba(255,255,255,0.1)"}`,
+          fontSize: 12,
+          fontWeight: 700,
+          color,
+          textAlign: "center",
+        }}
+      >
         {label}
       </div>
+
+      {hasWeights && (resolvedStatus === "partial" || resolvedStatus === "insufficient_data") && (
+        <div style={{ fontSize: 11, color: "var(--text-secondary)", textAlign: "center" }}>
+          {riskDetails.availableWeight}/{riskDetails.maxWeight} signal weight
+        </div>
+      )}
+
+      {!hasScore && riskDetails?.reason && (
+        <div
+          style={{
+            fontSize: 11,
+            color: "var(--text-muted)",
+            textAlign: "center",
+            lineHeight: 1.45,
+            marginTop: 2,
+          }}
+        >
+          {riskDetails.reason}
+        </div>
+      )}
 
       {/* Mini bar */}
       <div style={{ width: "100%", marginTop: 8 }}>
@@ -164,119 +383,582 @@ function RiskGauge({ score }) {
           />
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", marginTop: 5 }}>
-          <span style={{ fontSize: 10, color: "var(--text-muted)" }}>Stable</span>
-          <span style={{ fontSize: 10, color: "var(--text-muted)" }}>Critical</span>
+          <span style={{ fontSize: 10, color: "var(--text-muted)" }}>Low (&lt;25)</span>
+          <span style={{ fontSize: 10, color: "var(--text-muted)" }}>High (≥55)</span>
         </div>
       </div>
     </motion.div>
   );
 }
 
-// ── Main ScorePanel ──────────────────────────────────────────────────────────
-export default function ScorePanel({ data }) {
-  const codeMetrics = data.codeMetrics || {};
-  const totalFilesDisplay =
-    typeof codeMetrics.totalFiles === "number" && Number.isFinite(codeMetrics.totalFiles)
-      ? codeMetrics.totalFiles.toLocaleString()
-      : "Unavailable";
+// ── Unmeasured Diagnostics Summary ───────────────────────────────────────────
+function UnmeasuredDiagnostics({ scoreDetails }) {
+  const items = [
+    {
+      key: "maintainability",
+      label: "Maintainability",
+      fallbackReason: "Requires static code analysis (planned in Phase 3).",
+    },
+    {
+      key: "security",
+      label: "Security",
+      fallbackReason: "Requires vulnerability & secret scanning (planned in Phase 1 / 3).",
+    },
+    {
+      key: "performance",
+      label: "Performance",
+      fallbackReason: "Runtime performance cannot be measured from repository metadata.",
+    },
+  ];
 
   return (
-    <div className="score-grid">
-      <RiskGauge score={data.riskScore} />
-
-      <motion.div
-        initial={{ opacity: 0, x: 20 }}
-        animate={{ opacity: 1, x: 0 }}
-        transition={{ duration: 0.5, delay: 0.1 }}
-        className="glass-card"
-        style={{ padding: "28px" }}
+    <div
+      style={{
+        flex: "1 1 210px",
+        minWidth: 0,
+        padding: "14px 16px",
+        borderRadius: "var(--radius-md)",
+        background: "rgba(255,255,255,0.02)",
+        border: "1px solid rgba(255,255,255,0.06)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 10,
+      }}
+    >
+      <div
+        style={{
+          fontSize: 11,
+          fontWeight: 700,
+          letterSpacing: "0.06em",
+          textTransform: "uppercase",
+          color: "var(--text-muted)",
+        }}
       >
-        <h3 style={{ fontFamily: "var(--font-head)", fontSize: 13, fontWeight: 700, color: "var(--text-secondary)", marginBottom: 24, textTransform: "uppercase", letterSpacing: "0.07em" }}>
-          Health Metrics
-        </h3>
+        Unmeasured Diagnostics
+      </div>
 
-        {/* Score rings */}
-        <div style={{ display: "flex", justifyContent: "space-around", flexWrap: "wrap", gap: 20, marginBottom: 32 }}>
-          <ScoreRing score={data.healthScore}          label="Overall Health"  subtitle="GitHub signals" delay={0.1} />
-          <ScoreRing score={data.maintainabilityScore} label="Maintainability" subtitle="Not measured yet" delay={0.2} />
-          <ScoreRing score={data.securityScore}        label="Security"        subtitle="Not measured yet" delay={0.3} />
-          <ScoreRing score={data.performanceScore}     label="Performance"     subtitle="Not measured yet" delay={0.4} />
-
-          {/* Onboarding complexity dots */}
-          <motion.div
-            initial={{ opacity: 0, scale: 0.85 }}
-            animate={{ opacity: 1, scale: 1 }}
-            transition={{ delay: 0.5 }}
-            style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}
+      {items.map((item) => {
+        const detail = scoreDetails?.[item.key];
+        const reason = detail?.reason || item.fallbackReason;
+        const status = detail?.status || "not_measured";
+        return (
+          <div
+            key={item.key}
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 3,
+              paddingTop: 6,
+              borderTop: "1px solid rgba(255,255,255,0.04)",
+            }}
           >
-            <ComplexityDots level={data.onboardingComplexity} />
-          </motion.div>
-        </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                {item.label}
+              </span>
+              <StatusPill status={status} />
+            </div>
+            <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4 }}>{reason}</div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
-        {/* Code metric bars */}
-        <div className="grid-2" style={{ gap: "14px 32px" }}>
-          {[
-            { label: "Test Coverage",    value: codeMetrics.testCoverage, max: 100, suffix: "%",     goodHigh: true  },
-            { label: "Code Duplication", value: codeMetrics.duplication,  max: 20,  suffix: "%",     goodHigh: false },
-            { label: "Complexity",       value: codeMetrics.complexity,   max: 15,  suffix: " / 15", goodHigh: false },
-            { label: "Lint Errors",      value: codeMetrics.lintErrors,   max: 50,  suffix: "",      goodHigh: false },
-          ].map(m => {
-            const hasValue = typeof m.value === "number" && Number.isFinite(m.value);
-            const pct = hasValue ? Math.min((m.value / m.max) * 100, 100) : 0;
-            const barColor = !hasValue
-              ? "transparent"
-              : m.goodHigh
-                ? getScoreColor(pct)
-                : pct < 30 ? "var(--neon-green)" : pct < 60 ? "var(--neon-orange)" : "var(--neon-red)";
-            return (
-              <div key={m.label}>
-                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
-                  <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 500 }}>{m.label}</span>
-                  <span style={{
-                    fontSize: 12,
-                    color: hasValue ? "var(--text-primary)" : "var(--text-muted)",
-                    fontFamily: hasValue ? "var(--font-mono)" : "inherit",
-                    fontWeight: hasValue ? 600 : 500,
-                  }}>
-                    {hasValue ? `${m.value}${m.suffix}` : "Not measured yet"}
-                  </span>
+// ── Factor Breakdown ─────────────────────────────────────────────────────────
+function FactorRow({ factor, isRisk }) {
+  const isMeasured = factor.status === "measured" && isFiniteNumber(factor.earned);
+  const max = isFiniteNumber(factor.max) && factor.max > 0 ? factor.max : 1;
+  const pct = isMeasured ? Math.min(100, Math.max(0, (factor.earned / max) * 100)) : 0;
+
+  let barColor = "transparent";
+  if (isMeasured) {
+    if (isRisk) {
+      barColor =
+        pct === 0
+          ? "var(--neon-green)"
+          : pct < 50
+            ? "var(--neon-orange)"
+            : "var(--neon-red)";
+    } else {
+      barColor =
+        pct >= 70
+          ? "var(--neon-green)"
+          : pct >= 35
+            ? "var(--neon-orange)"
+            : "var(--neon-red)";
+    }
+  }
+
+  const pointsText = isMeasured
+    ? isRisk
+      ? `+${factor.earned} / ${factor.max} risk pts`
+      : `${factor.earned} / ${factor.max} pts`
+    : `— / ${factor.max} ${isRisk ? "risk pts" : "pts"}`;
+
+  return (
+    <div
+      style={{
+        minWidth: 0,
+        padding: "11px 12px",
+        borderRadius: "var(--radius-md)",
+        background: "rgba(255,255,255,0.02)",
+        border: "1px solid rgba(255,255,255,0.05)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 6,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
+            {factor.label}
+          </span>
+          <StatusPill status={isMeasured ? "measured" : "unavailable"} />
+        </div>
+        <span
+          style={{
+            fontFamily: "var(--font-mono)",
+            fontSize: 11.5,
+            fontWeight: 600,
+            color: isMeasured ? "var(--text-primary)" : "var(--text-muted)",
+          }}
+        >
+          {pointsText}
+        </span>
+      </div>
+
+      <div className="progress-track" style={{ height: 4 }}>
+        <div
+          className="progress-fill"
+          style={{
+            width: isMeasured && pct === 0 && isRisk ? "100%" : `${pct}%`,
+            background: barColor,
+            opacity: isMeasured && pct === 0 && isRisk ? 0.35 : 1,
+          }}
+        />
+      </div>
+
+      <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45, overflowWrap: "anywhere" }}>
+        {factor.reason}
+      </div>
+    </div>
+  );
+}
+
+function FactorColumn({ title, polarityNote, details, score, isRisk }) {
+  const factors = Array.isArray(details?.factors) ? details.factors : [];
+  const hasWeights =
+    details && isFiniteNumber(details.availableWeight) && isFiniteNumber(details.maxWeight);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "baseline",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <div>
+          <div style={{ fontFamily: "var(--font-head)", fontSize: 14, fontWeight: 700 }}>
+            {title}
+          </div>
+          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+            {polarityNote}
+          </div>
+        </div>
+        {hasWeights && (
+          <div
+            style={{
+              fontFamily: "var(--font-mono)",
+              fontSize: 11,
+              color: "var(--text-muted)",
+            }}
+          >
+            {isFiniteNumber(score) ? `${score}/100` : "—"} ·{" "}
+            {isFiniteNumber(details.earnedPoints) ? details.earnedPoints : "—"}/
+            {details.availableWeight} weight
+          </div>
+        )}
+      </div>
+
+      {factors.length > 0 ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {factors.map((factor) => (
+            <FactorRow key={factor.key} factor={factor} isRisk={isRisk} />
+          ))}
+        </div>
+      ) : (
+        <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "12px 0" }}>
+          Factor breakdown unavailable for this snapshot.
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Main ScorePanel ──────────────────────────────────────────────────────────
+export default function ScorePanel({ data }) {
+  const [showBreakdown, setShowBreakdown] = useState(false);
+  const breakdownId = useId();
+
+  const safeData = data && typeof data === "object" ? data : {};
+  const codeMetrics = safeData.codeMetrics || {};
+  const scoreDetails = safeData.scoreDetails || {};
+  const scoreStatus = safeData.scoreStatus || {};
+
+  const healthDetails = scoreDetails.health || null;
+  const riskDetails = scoreDetails.risk || null;
+
+  const healthStatus =
+    scoreStatus.health ||
+    healthDetails?.status ||
+    (isFiniteNumber(safeData.healthScore) ? "measured" : "insufficient_data");
+  const riskStatus =
+    scoreStatus.risk ||
+    riskDetails?.status ||
+    (isFiniteNumber(safeData.riskScore) ? "measured" : "insufficient_data");
+
+  const scoringVersion = safeData.scoringVersion || "v1.0";
+  const isAnyPartial = healthStatus === "partial" || riskStatus === "partial";
+
+  const totalFilesDisplay = isFiniteNumber(codeMetrics.totalFiles)
+    ? codeMetrics.totalFiles.toLocaleString()
+    : "Unavailable";
+
+  const healthSummary =
+    healthDetails && isFiniteNumber(healthDetails.earnedPoints) && isFiniteNumber(healthDetails.availableWeight)
+      ? `Health ${healthDetails.earnedPoints}/${healthDetails.availableWeight}`
+      : "Health —";
+  const riskSummary =
+    riskDetails && isFiniteNumber(riskDetails.earnedPoints) && isFiniteNumber(riskDetails.availableWeight)
+      ? `Risk ${riskDetails.earnedPoints}/${riskDetails.availableWeight}`
+      : "Risk —";
+
+  return (
+    <div style={{ marginBottom: 24, minWidth: 0 }}>
+      <div className="score-grid" style={{ marginBottom: 16 }}>
+        <RiskGauge
+          score={safeData.riskScore}
+          riskLevel={safeData.riskLevel}
+          riskStatus={riskStatus}
+          riskDetails={riskDetails}
+        />
+
+        <motion.div
+          initial={{ opacity: 0, x: 20 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.5, delay: 0.1 }}
+          className="glass-card"
+          style={{ padding: "24px", minWidth: 0 }}
+        >
+          {/* Card Header */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+              marginBottom: 24,
+            }}
+          >
+            <h3
+              style={{
+                fontFamily: "var(--font-head)",
+                fontSize: 13,
+                fontWeight: 700,
+                color: "var(--text-secondary)",
+                textTransform: "uppercase",
+                letterSpacing: "0.07em",
+              }}
+            >
+              Health Metrics
+            </h3>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <StatusPill status={healthStatus} />
+              <span
+                className="badge"
+                style={{
+                  background: "rgba(244,197,66,0.08)",
+                  color: "var(--neon-purple)",
+                  border: "1px solid rgba(244,197,66,0.2)",
+                  fontFamily: "var(--font-mono)",
+                  textTransform: "none",
+                }}
+              >
+                Scoring {scoringVersion}
+              </span>
+            </div>
+          </div>
+
+          {/* Primary Health Ring + Complexity + Unmeasured Summary */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 24,
+              marginBottom: 28,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-around",
+                flexWrap: "wrap",
+                gap: 24,
+                flex: "1 1 220px",
+                minWidth: 0,
+              }}
+            >
+              <ScoreRing
+                score={safeData.healthScore}
+                label="Overall Health"
+                subtitle={formatWeightSubtitle(healthStatus, healthDetails)}
+                emptyText="Insufficient data"
+                delay={0.1}
+              />
+
+              <motion.div
+                initial={{ opacity: 0, scale: 0.85 }}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={{ delay: 0.35 }}
+                style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}
+              >
+                <ComplexityDots level={safeData.onboardingComplexity} />
+              </motion.div>
+            </div>
+
+            <UnmeasuredDiagnostics scoreDetails={scoreDetails} />
+          </div>
+
+          {healthStatus === "insufficient_data" && healthDetails?.reason && (
+            <div
+              style={{
+                padding: "10px 14px",
+                borderRadius: "var(--radius-md)",
+                background: "rgba(255,255,255,0.03)",
+                border: "1px solid rgba(255,255,255,0.08)",
+                fontSize: 12,
+                color: "var(--text-secondary)",
+                marginBottom: 20,
+              }}
+            >
+              {healthDetails.reason}
+            </div>
+          )}
+
+          {/* Code metric bars */}
+          <div className="grid-2" style={{ gap: "14px 32px" }}>
+            {[
+              { label: "Test Coverage", value: codeMetrics.testCoverage, max: 100, suffix: "%", goodHigh: true },
+              { label: "Code Duplication", value: codeMetrics.duplication, max: 20, suffix: "%", goodHigh: false },
+              { label: "Complexity", value: codeMetrics.complexity, max: 15, suffix: " / 15", goodHigh: false },
+              { label: "Lint Errors", value: codeMetrics.lintErrors, max: 50, suffix: "", goodHigh: false },
+            ].map((m) => {
+              const hasValue = isFiniteNumber(m.value);
+              const pct = hasValue ? Math.min((m.value / m.max) * 100, 100) : 0;
+              const barColor = !hasValue
+                ? "transparent"
+                : m.goodHigh
+                  ? getScoreColor(pct)
+                  : pct < 30
+                    ? "var(--neon-green)"
+                    : pct < 60
+                      ? "var(--neon-orange)"
+                      : "var(--neon-red)";
+              return (
+                <div key={m.label}>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                    <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 500 }}>
+                      {m.label}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 12,
+                        color: hasValue ? "var(--text-primary)" : "var(--text-muted)",
+                        fontFamily: hasValue ? "var(--font-mono)" : "inherit",
+                        fontWeight: hasValue ? 600 : 500,
+                      }}
+                    >
+                      {hasValue ? `${m.value}${m.suffix}` : "Not measured yet"}
+                    </span>
+                  </div>
+                  <div className="progress-track">
+                    <motion.div
+                      className="progress-fill"
+                      style={{ background: barColor, width: 0 }}
+                      animate={{ width: `${pct}%` }}
+                      transition={{ delay: 0.7, duration: 1.2, ease: "easeOut" }}
+                    />
+                  </div>
                 </div>
-                <div className="progress-track">
-                  <motion.div
-                    className="progress-fill"
-                    style={{ background: barColor, width: 0 }}
-                    animate={{ width: `${pct}%` }}
-                    transition={{ delay: 0.7, duration: 1.2, ease: "easeOut" }}
+              );
+            })}
+          </div>
+
+          {/* Code stats footer */}
+          <div
+            style={{
+              display: "flex",
+              gap: 24,
+              marginTop: 20,
+              paddingTop: 16,
+              borderTop: "1px solid rgba(255,255,255,0.05)",
+              flexWrap: "wrap",
+            }}
+          >
+            {[
+              { label: "Total Files", value: totalFilesDisplay, muted: totalFilesDisplay === "Unavailable" },
+              { label: "Est. Lines", value: codeMetrics.totalLines ?? "Unavailable", muted: !codeMetrics.totalLines },
+              { label: "Tech Debt", value: codeMetrics.techDebt ?? "Not measured yet", muted: !codeMetrics.techDebt },
+              { label: "Avg File", value: codeMetrics.avgFileSize ?? "Not measured yet", muted: !codeMetrics.avgFileSize },
+            ].map((s) => (
+              <div key={s.label}>
+                <div
+                  style={{
+                    fontFamily: "var(--font-head)",
+                    fontSize: s.muted ? 13 : 17,
+                    fontWeight: s.muted ? 600 : 700,
+                    color: s.muted ? "var(--text-muted)" : "var(--text-primary)",
+                    lineHeight: "22px",
+                  }}
+                >
+                  {s.value}
+                </div>
+                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>{s.label}</div>
+              </div>
+            ))}
+          </div>
+        </motion.div>
+      </div>
+
+      {/* Collapsible Factor Breakdown */}
+      <div className="glass-card" style={{ overflow: "hidden", minWidth: 0 }}>
+        <button
+          type="button"
+          aria-expanded={showBreakdown}
+          aria-controls={breakdownId}
+          onClick={() => setShowBreakdown((prev) => !prev)}
+          style={{
+            width: "100%",
+            background: "transparent",
+            border: "none",
+            padding: "16px 20px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+            cursor: "pointer",
+            color: "var(--text-primary)",
+            textAlign: "left",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", minWidth: 0 }}>
+            <Info size={16} color="var(--neon-purple)" aria-hidden="true" />
+            <span style={{ fontFamily: "var(--font-head)", fontSize: 14, fontWeight: 700 }}>
+              How this is calculated
+            </span>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              {healthSummary} · {riskSummary} · {scoringVersion}
+            </span>
+          </div>
+
+          <div
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 12,
+              fontWeight: 600,
+              color: "var(--text-secondary)",
+            }}
+          >
+            {showBreakdown ? "Hide breakdown" : "Show breakdown"}
+            {showBreakdown ? (
+              <ChevronUp size={15} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={15} aria-hidden="true" />
+            )}
+          </div>
+        </button>
+
+        <AnimatePresence initial={false}>
+          {showBreakdown && (
+            <motion.div
+              key="score-breakdown"
+              id={breakdownId}
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: "auto" }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.25 }}
+              style={{ overflow: "hidden" }}
+            >
+              <div
+                style={{
+                  padding: "18px 20px 20px",
+                  borderTop: "1px solid rgba(255,255,255,0.06)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 18,
+                  minWidth: 0,
+                }}
+              >
+                {isAnyPartial && (
+                  <div
+                    style={{
+                      padding: "10px 14px",
+                      borderRadius: "var(--radius-md)",
+                      background: "rgba(201,139,43,0.08)",
+                      border: "1px solid rgba(201,139,43,0.25)",
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    <strong style={{ color: "var(--neon-orange)" }}>Partial signals:</strong>{" "}
+                    Unavailable GitHub signals are excluded from the denominator rather than counted as zero
+                    (score = round(earned / available weight × 100)).
+                  </div>
+                )}
+
+                <div className="grid-2" style={{ gap: 24 }}>
+                  <FactorColumn
+                    title="Health Score Factors"
+                    polarityNote="Higher points = healthier repository"
+                    details={healthDetails}
+                    score={safeData.healthScore}
+                    isRisk={false}
+                  />
+                  <FactorColumn
+                    title="Risk Score Factors"
+                    polarityNote="Lower risk points = safer repository"
+                    details={riskDetails}
+                    score={safeData.riskScore}
+                    isRisk={true}
                   />
                 </div>
               </div>
-            );
-          })}
-        </div>
-
-        {/* Code stats footer */}
-        <div style={{ display: "flex", gap: 24, marginTop: 20, paddingTop: 16, borderTop: "1px solid rgba(255,255,255,0.05)", flexWrap: "wrap" }}>
-          {[
-            { label: "Total Files", value: totalFilesDisplay,                                       muted: totalFilesDisplay === "Unavailable" },
-            { label: "Est. Lines",  value: codeMetrics.totalLines ?? "Unavailable",                  muted: !codeMetrics.totalLines },
-            { label: "Tech Debt",   value: codeMetrics.techDebt ?? "Not measured yet",               muted: !codeMetrics.techDebt },
-            { label: "Avg File",    value: codeMetrics.avgFileSize ?? "Not measured yet",            muted: !codeMetrics.avgFileSize },
-          ].map(s => (
-            <div key={s.label}>
-              <div style={{
-                fontFamily: "var(--font-head)",
-                fontSize: s.muted ? 13 : 17,
-                fontWeight: s.muted ? 600 : 700,
-                color: s.muted ? "var(--text-muted)" : "var(--text-primary)",
-                lineHeight: "22px",
-              }}>
-                {s.value}
-              </div>
-              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>{s.label}</div>
-            </div>
-          ))}
-        </div>
-      </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
     </div>
   );
 }

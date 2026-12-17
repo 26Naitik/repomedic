@@ -343,7 +343,11 @@ body {
 }
 
 @media (max-width: 640px) {
-  .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+  .grid-2, .grid-3, .grid-4 { grid-template-columns: minmax(0, 1fr); }
+}
+
+.grid-2 > *, .grid-3 > *, .grid-4 > *, .score-grid > * {
+  min-width: 0;
 }
 
 /* ── Typography ───────────────────────────────── */
@@ -395,7 +399,7 @@ code, pre, .mono { font-family: var(--font-mono); }
 }
 @media (max-width: 960px) {
   .score-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
