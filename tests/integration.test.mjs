@@ -1,16 +1,30 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { analyzeRepo } from "../src/services/githubApi.js";
-import { buildAnalysis } from "../src/services/repoInsights.js";
+import {
+  analyzeRepo,
+  fetchCommitActivity,
+  classifyGitHubError,
+  GHError,
+} from "../src/services/githubApi.js";
+import { analyzeArchitecture, buildAnalysis } from "../src/services/repoInsights.js";
+import { detectRepoHygiene } from "../src/services/scoring.js";
 
 const NOW_MS = Date.UTC(2026, 11, 17, 12, 0, 0);
 const daysAgoIso = (days) => new Date(NOW_MS - days * 86400000).toISOString();
 
-function jsonResponse(status, body) {
+function jsonResponse(status, body, headerMap = {}) {
+  const normalized = new Map(
+    Object.entries(headerMap).map(([k, v]) => [k.toLowerCase(), String(v)])
+  );
   return {
     ok: status >= 200 && status < 300,
     status,
     statusText: `HTTP ${status}`,
+    headers: {
+      get(name) {
+        return normalized.get(String(name).toLowerCase()) ?? null;
+      },
+    },
     async json() {
       if (status === 204) {
         throw new SyntaxError("Unexpected end of JSON input");
@@ -309,4 +323,303 @@ test("buildAnalysis propagates partial and empty_repo states end-to-end", async 
   assert.equal(emptyAnalysis.riskScore, 58);
   assert.equal(emptyAnalysis.scoreStatus.risk, "partial");
   assert.equal(emptyAnalysis.riskLevel, "High Risk (Partial)");
+});
+
+test("GitHub HTTP error classification and conflicting rate-limit precedence", async () => {
+  const resetEpochSec = String(Math.floor((NOW_MS + 1800000) / 1000));
+
+  const cases = [
+    {
+      name: "401 unauthorized",
+      res: jsonResponse(401, { message: "Bad credentials" }),
+      expectedCode: "unauthorized",
+    },
+    {
+      name: "404 not_found",
+      res: jsonResponse(404, { message: "Not Found" }),
+      expectedCode: "not_found",
+    },
+    {
+      name: "503 server_error",
+      res: jsonResponse(503, { message: "Service Unavailable" }),
+      expectedCode: "server_error",
+    },
+    {
+      name: "403 primary rate limit via remaining=0 and generic message",
+      res: jsonResponse(403, { message: "Forbidden" }, {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-limit": "60",
+        "x-ratelimit-reset": resetEpochSec,
+      }),
+      expectedCode: "rate_limit",
+    },
+    {
+      name: "403 + remaining: 0 + retry-after without secondary message classifies as rate_limit and preserves both wait timers",
+      res: jsonResponse(403, { message: "API rate limit exceeded" }, {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": resetEpochSec,
+        "retry-after": "60",
+      }),
+      expectedCode: "rate_limit",
+      checkRateLimit: (rl) => {
+        assert.equal(rl.remaining, 0);
+        assert.equal(rl.retryAfterSeconds, 60);
+        assert.equal(rl.resetAtMs, Number(resetEpochSec) * 1000);
+      },
+    },
+    {
+      name: "403 + remaining: 0 + explicit secondary-limit message classifies as secondary_rate_limit",
+      res: jsonResponse(403, { message: "You have exceeded a secondary rate limit. Please wait a few minutes." }, {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": resetEpochSec,
+        "retry-after": "120",
+      }),
+      expectedCode: "secondary_rate_limit",
+      checkRateLimit: (rl) => {
+        assert.equal(rl.remaining, 0);
+        assert.equal(rl.retryAfterSeconds, 120);
+        assert.equal(rl.resetAtMs, Number(resetEpochSec) * 1000);
+      },
+    },
+    {
+      name: "403 + remaining > 0 + retry-after without secondary message classifies as forbidden while preserving retryAfterSeconds",
+      res: jsonResponse(403, { message: "Forbidden" }, {
+        "x-ratelimit-remaining": "55",
+        "retry-after": "30",
+      }),
+      expectedCode: "forbidden",
+      checkRateLimit: (rl) => {
+        assert.equal(rl.remaining, 55);
+        assert.equal(rl.retryAfterSeconds, 30);
+      },
+    },
+    {
+      name: "429 + remaining: 0 + no recognizable error message classifies as primary rate_limit and preserves resetAtMs",
+      res: jsonResponse(429, { message: "Too Many Requests" }, {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": resetEpochSec,
+      }),
+      expectedCode: "rate_limit",
+      checkRateLimit: (rl) => {
+        assert.equal(rl.remaining, 0);
+        assert.equal(rl.resetAtMs, Number(resetEpochSec) * 1000);
+      },
+    },
+    {
+      name: "429 + remaining: 55 + no recognizable error message classifies as generic rate_limit_unknown (not secondary)",
+      res: jsonResponse(429, { message: "Too Many Requests" }, {
+        "x-ratelimit-remaining": "55",
+        "retry-after": "45",
+      }),
+      expectedCode: "rate_limit_unknown",
+      checkRateLimit: (rl) => {
+        assert.equal(rl.remaining, 55);
+        assert.equal(rl.retryAfterSeconds, 45);
+      },
+    },
+    {
+      name: "429 + remaining: 0 + explicit primary rate-limit message classifies as rate_limit",
+      res: jsonResponse(429, { message: "API rate limit exceeded for 1.2.3.4" }, {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": resetEpochSec,
+      }),
+      expectedCode: "rate_limit",
+      checkRateLimit: (rl) => {
+        assert.equal(rl.remaining, 0);
+        assert.equal(rl.resetAtMs, Number(resetEpochSec) * 1000);
+      },
+    },
+    {
+      name: "429 + explicit secondary-limit message classifies as secondary_rate_limit",
+      res: jsonResponse(429, { message: "You have exceeded a secondary rate limit." }, {
+        "x-ratelimit-remaining": "55",
+        "retry-after": "45",
+      }),
+      expectedCode: "secondary_rate_limit",
+      checkRateLimit: (rl) => {
+        assert.equal(rl.remaining, 55);
+        assert.equal(rl.retryAfterSeconds, 45);
+      },
+    },
+    {
+      name: "403 with remaining=55 and secondary rate-limit message (no retry-after)",
+      res: jsonResponse(403, { message: "You have exceeded a secondary rate limit." }, {
+        "x-ratelimit-remaining": "55",
+      }),
+      expectedCode: "secondary_rate_limit",
+    },
+    {
+      name: "403 + remaining: 55 + primary-limit wording without secondary wording classifies as rate_limit_unknown",
+      res: jsonResponse(403, { message: "API rate limit exceeded" }, {
+        "x-ratelimit-remaining": "55",
+        "retry-after": "20",
+      }),
+      expectedCode: "rate_limit_unknown",
+      checkRateLimit: (rl) => {
+        assert.equal(rl.remaining, 55);
+        assert.equal(rl.retryAfterSeconds, 20);
+      },
+    },
+    {
+      name: "403 with remaining=55 and integration denial -> forbidden",
+      res: jsonResponse(403, { message: "Resource not accessible by integration" }, {
+        "x-ratelimit-remaining": "55",
+      }),
+      expectedCode: "forbidden",
+    },
+    {
+      name: "403 headerless fallback with primary wording -> rate_limit",
+      res: jsonResponse(403, { message: "API rate limit exceeded for 1.2.3.4" }),
+      expectedCode: "rate_limit",
+    },
+    {
+      name: "403 headerless with generic block message -> forbidden",
+      res: jsonResponse(403, { message: "Repository access blocked" }),
+      expectedCode: "forbidden",
+    },
+  ];
+
+  for (const tc of cases) {
+    await assert.rejects(
+      () => withMockedFetch(() => tc.res, () => analyzeRepo("acme", "widget")),
+      (err) => {
+        assert.ok(err instanceof GHError, tc.name);
+        assert.equal(err.code, tc.expectedCode, tc.name);
+        if (tc.checkRateLimit) tc.checkRateLimit(err.rateLimit);
+        return true;
+      }
+    );
+  }
+
+  assert.equal(classifyGitHubError(422, "Validation Failed", {}), "http_error");
+});
+
+test("HTTP 202 commit activity performs 0 auto-retries and manual fetchCommitActivity performs 1 request", async () => {
+  let activityCalls = 0;
+  const router = makeStandardRouter();
+
+  const raw = await withMockedFetch(
+    (url) => {
+      if (url.endsWith("/stats/commit_activity")) {
+        activityCalls += 1;
+        return jsonResponse(202, null);
+      }
+      return router(url);
+    },
+    () => analyzeRepo("acme", "widget")
+  );
+
+  assert.equal(activityCalls, 1);
+  assert.equal(raw.commitActivityStatus, "unavailable");
+  assert.equal(raw.commitActivityDetail, "computing_202");
+  assert.equal(raw.availability.commitActivity, "unavailable");
+
+  const initialAnalysis = buildAnalysis(raw, { nowMs: NOW_MS });
+  assert.equal(initialAnalysis.commitActivityStatus, "unavailable");
+  assert.equal(initialAnalysis.commitActivityDetail, "computing_202");
+  assert.equal(initialAnalysis.scoreStatus.health, "partial");
+
+  // Manual retry makes exactly 1 request and upgrades analysis on HTTP 200
+  let retryCalls = 0;
+  const retryRes = await withMockedFetch(
+    (url) => {
+      assert.ok(url.endsWith("/stats/commit_activity"));
+      retryCalls += 1;
+      return jsonResponse(200, Array.from({ length: 12 }, (_, i) => ({ week: i + 1, total: 4 })));
+    },
+    () => fetchCommitActivity("acme", "widget")
+  );
+
+  assert.equal(retryCalls, 1);
+  assert.equal(retryRes.commitActivityStatus, "available");
+  assert.equal(retryRes.commitActivityDetail, "available");
+  assert.equal(retryRes.commitActivityAvailability, "available");
+
+  const mergedRaw = {
+    ...raw,
+    weeklyActivity: retryRes.weeklyActivity,
+    commitActivityStatus: retryRes.commitActivityStatus,
+    commitActivityDetail: retryRes.commitActivityDetail,
+    availability: { ...raw.availability, commitActivity: retryRes.commitActivityAvailability },
+  };
+  const refreshedAnalysis = buildAnalysis(mergedRaw, { nowMs: NOW_MS });
+  assert.equal(refreshedAnalysis.commitActivityStatus, "available");
+  assert.equal(refreshedAnalysis.commitActivityDetail, "available");
+  assert.equal(refreshedAnalysis.scoreStatus.health, "measured");
+
+  // Valid empty HTTP 200 [] keeps commitActivityStatus === "available"
+  const emptyOkRaw = await withMockedFetch(
+    makeStandardRouter({ activity: jsonResponse(200, []) }),
+    () => analyzeRepo("acme", "widget")
+  );
+  const emptyOkAnalysis = buildAnalysis(emptyOkRaw, { nowMs: NOW_MS });
+  assert.equal(emptyOkAnalysis.commitActivityStatus, "available");
+  assert.equal(emptyOkAnalysis.commitActivityDetail, "available");
+  assert.equal(emptyOkAnalysis.scoreStatus.health, "measured");
+});
+
+test("Git tree state distinguishes complete, truncated, and unavailable across API and buildAnalysis", async () => {
+  const completeRaw = await withMockedFetch(makeStandardRouter(), () => analyzeRepo("acme", "widget"));
+  assert.equal(completeRaw.fileTreeState, "complete");
+  assert.equal(completeRaw.fileTreeTruncated, false);
+  const completeAnalysis = buildAnalysis(completeRaw, { nowMs: NOW_MS });
+  assert.equal(completeAnalysis.fileTreeState, "complete");
+  assert.equal(completeAnalysis.codeMetrics.status.totalFiles, "complete");
+  assert.equal(completeAnalysis.codeMetrics.totalFiles, 4);
+
+  const truncatedRaw = await withMockedFetch(
+    makeStandardRouter({
+      tree: jsonResponse(200, {
+        truncated: true,
+        tree: [
+          { path: "src/a.js", type: "blob" },
+          { path: "src/b.js", type: "blob" },
+        ],
+      }),
+    }),
+    () => analyzeRepo("acme", "widget")
+  );
+  assert.equal(truncatedRaw.fileTreeState, "truncated");
+  assert.equal(truncatedRaw.fileTreeTruncated, true);
+  const truncatedAnalysis = buildAnalysis(truncatedRaw, { nowMs: NOW_MS });
+  assert.equal(truncatedAnalysis.fileTreeState, "truncated");
+  assert.equal(truncatedAnalysis.fileTreeTruncated, true);
+  assert.equal(truncatedAnalysis.codeMetrics.status.totalFiles, "truncated");
+  assert.equal(truncatedAnalysis.codeMetrics.totalFilesTruncated, true);
+  assert.equal(truncatedAnalysis.architecture.isTruncated, true);
+
+  const unavailableRaw = await withMockedFetch(
+    makeStandardRouter({ tree: jsonResponse(500, { message: "Server error" }) }),
+    () => analyzeRepo("acme", "widget")
+  );
+  assert.equal(unavailableRaw.fileTreeState, "unavailable");
+  assert.notEqual(unavailableRaw.fileTreeState, "complete");
+  const unavailableAnalysis = buildAnalysis(unavailableRaw, { nowMs: NOW_MS });
+  assert.equal(unavailableAnalysis.fileTreeState, "unavailable");
+  assert.equal(unavailableAnalysis.codeMetrics.status.totalFiles, "unavailable");
+  assert.equal(unavailableAnalysis.codeMetrics.totalFiles, null);
+});
+
+test("analyzeArchitecture and detectRepoHygiene stay strictly in parity", () => {
+  const sampleTree = [
+    { path: "./latest/index.js", type: "blob" },
+    { path: "src\\spectrum.js", type: "blob" },
+    { path: "README.test.md", type: "blob" },
+    { path: "vitest.config.ts", type: "blob" },
+    { path: "tests/README.md", type: "blob" },
+    { path: "tests/fixtures/sample.json", type: "blob" },
+    { path: ".github\\workflows\\ci.yaml", type: "blob" },
+  ];
+
+  const hygiene = detectRepoHygiene(sampleTree);
+  const arch = analyzeArchitecture(sampleTree, { fileTreeState: "complete" }, NOW_MS);
+
+  assert.equal(arch.hasTests, hygiene.hasTests);
+  assert.equal(arch.hasTestConfig, hygiene.hasTestConfig);
+  assert.equal(arch.hasCI, hygiene.hasCI);
+  assert.equal(arch.hasDocs, hygiene.hasDocs);
+  assert.equal(arch.hasDocker, hygiene.hasDocker);
+  assert.equal(arch.hasTests, false);
+  assert.equal(arch.hasTestConfig, true);
+  assert.equal(arch.hasCI, true);
 });

@@ -5,6 +5,7 @@ import {
   scoreHealth,
   scoreRisk,
   computeScores,
+  detectRepoHygiene,
 } from "../src/services/scoring.js";
 
 const NOW_MS = Date.UTC(2026, 11, 17, 0, 0, 0);
@@ -772,4 +773,84 @@ test("distinguishes missing data from genuine zero values and invalid inputs nev
   assert.equal(Number.isNaN(broken.risk.earnedPoints), false);
   assertFactorInvariants(broken.health);
   assertFactorInvariants(broken.risk);
+});
+
+test("detectRepoHygiene rejects false positives and non-code test-like filenames", () => {
+  const falsePositives = [
+    { path: "latest/index.js", type: "blob" },
+    { path: "src/spectrum.js", type: "blob" },
+    { path: "contest.js", type: "blob" },
+    { path: "attest.md", type: "blob" },
+    { path: "src/inspect.js", type: "blob" },
+    { path: "README.test.md", type: "blob" },
+    { path: "fixtures.spec.json", type: "blob" },
+    { path: "config.test.yaml", type: "blob" },
+    { path: "tests/README.md", type: "blob" },
+    { path: "tests/fixtures/sample.json", type: "blob" },
+    { path: "tests/fixtures/mockData.js", type: "blob" },
+    { path: "docs/dockerfile-guide.md", type: "blob" },
+    { path: "foo.github/workflows/bar.yml", type: "blob" },
+    { path: ".github/workflows/readme.txt", type: "blob" },
+    { path: "tests", type: "tree" },
+  ];
+
+  const hygiene = detectRepoHygiene(falsePositives);
+  assert.equal(hygiene.hasTests, false);
+  assert.equal(hygiene.hasTestConfig, false);
+  assert.equal(hygiene.hasCI, false);
+  assert.equal(hygiene.hasDocker, false);
+  assert.equal(hygiene.hasDocs, true);
+
+  const scored = scoreHealth(makeHealthyRepo({ fileTree: falsePositives }));
+  const factor = scored.factors.find((f) => f.key === "engineering_hygiene");
+  assert.equal(factor.earned, 5); // Only docs/ earns 5 pts
+});
+
+test("detectRepoHygiene distinguishes test runner configs from actual test files and respects documented dir rule", () => {
+  const configAndDocsOnly = [
+    { path: "vitest.config.ts", type: "blob" },
+    { path: "jest.config.js", type: "blob" },
+    { path: "playwright.config.ts", type: "blob" },
+    { path: "pytest.ini", type: "blob" },
+    { path: "tests/jest.config.js", type: "blob" },
+    { path: "tests/README.md", type: "blob" },
+    { path: "tests/fixtures/sample.json", type: "blob" },
+  ];
+
+  const configOnlyHygiene = detectRepoHygiene(configAndDocsOnly);
+  assert.equal(configOnlyHygiene.hasTestConfig, true);
+  assert.equal(configOnlyHygiene.hasTests, false);
+
+  const configOnlyScore = scoreHealth(makeHealthyRepo({ fileTree: configAndDocsOnly }));
+  const configFactor = configOnlyScore.factors.find((f) => f.key === "engineering_hygiene");
+  assert.equal(configFactor.earned, 0);
+  assert.match(configFactor.reason, /test config only/i);
+
+  // Documented behavior: code files inside test directories (such as tests/helpers.js) count as test-suite presence
+  const withHelpers = detectRepoHygiene([{ path: "tests/helpers.js", type: "blob" }]);
+  assert.equal(withHelpers.hasTests, true);
+
+  // Rule B approved code extensions match real test files cleanly
+  assert.equal(detectRepoHygiene([{ path: "Button.test.tsx", type: "blob" }]).hasTests, true);
+  assert.equal(detectRepoHygiene([{ path: "api.spec.js", type: "blob" }]).hasTests, true);
+  assert.equal(detectRepoHygiene([{ path: "src/utils/date.test.mjs", type: "blob" }]).hasTests, true);
+  assert.equal(detectRepoHygiene([{ path: "test_api.py", type: "blob" }]).hasTests, true);
+  assert.equal(detectRepoHygiene([{ path: "pkg/server_test.go", type: "blob" }]).hasTests, true);
+
+  // Path normalization parity (backslashes, ./ prefix, leading /)
+  const messy = detectRepoHygiene([
+    { path: ".\\.github\\workflows\\ci.yml", type: "blob" },
+    { path: "/tests\\helpers.js", type: "blob" },
+    { path: "./Dockerfile", type: "blob" },
+  ]);
+  assert.equal(messy.hasCI, true);
+  assert.equal(messy.hasTests, true);
+  assert.equal(messy.hasDocker, true);
+});
+
+test("scoreHealth discloses truncated file tree in engineering_hygiene without changing version", () => {
+  const res = scoreHealth(makeHealthyRepo({ fileTreeTruncated: true, fileTreeState: "truncated" }));
+  assert.equal(res.status, "measured");
+  const factor = res.factors.find((f) => f.key === "engineering_hygiene");
+  assert.match(factor.reason, /truncated/i);
 });

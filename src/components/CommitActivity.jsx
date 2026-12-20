@@ -1,10 +1,36 @@
 import { motion } from "framer-motion";
-import { BarChart2 } from "lucide-react";
+import { BarChart2, RefreshCw } from "lucide-react";
 
-export default function CommitActivity({ commitActivity }) {
+export default function CommitActivity({
+  commitActivity,
+  commitActivityStatus = "unavailable",
+  commitActivityDetail = null,
+  onRetry,
+  retrying = false,
+  retryMessage = null,
+  retryError = null,
+}) {
   const safeActivity = Array.isArray(commitActivity) ? commitActivity : [];
 
   if (safeActivity.length === 0) {
+    const isComputing = commitActivityDetail === "computing_202";
+    const isMeasuredEmpty = commitActivityStatus === "available";
+    const badgeText = isComputing
+      ? "Computing (202)"
+      : isMeasuredEmpty
+        ? "0 commits"
+        : "Unavailable";
+    const titleText = isComputing
+      ? "Commit stats are still computing"
+      : isMeasuredEmpty
+        ? "No recent commit activity"
+        : "Commit activity unavailable";
+    const descText = isComputing
+      ? "GitHub returned HTTP 202 while compiling 12-week commit statistics. Retry once to check if results are ready."
+      : isMeasuredEmpty
+        ? "GitHub reported 0 commits over the last 12 weeks. No estimated bars are shown."
+        : "GitHub's commit stats API did not return usable data. No estimated bars are shown.";
+
     return (
       <motion.div
         initial={{ opacity: 0, y: 20 }}
@@ -13,31 +39,53 @@ export default function CommitActivity({ commitActivity }) {
         className="glass-card"
         style={{ padding: "28px", marginBottom: 24, display: "flex", flexDirection: "column", minHeight: 220 }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 24 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 24, flexWrap: "wrap" }}>
           <div style={{ width: 32, height: 32, borderRadius: 8, background: "rgba(255,255,255,0.05)", display: "flex", alignItems: "center", justifyContent: "center" }}>
-            <BarChart2 size={16} color="var(--text-muted)" />
+            <BarChart2 size={16} color={isComputing ? "var(--neon-orange)" : "var(--text-muted)"} />
           </div>
           <h3 style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>Commit Activity</h3>
           <span
             className="badge"
             style={{
               marginLeft: "auto",
-              background: "rgba(255,255,255,0.05)",
-              color: "var(--text-muted)",
-              border: "1px solid rgba(255,255,255,0.1)",
+              background: isComputing ? "rgba(201,139,43,0.12)" : "rgba(255,255,255,0.05)",
+              color: isComputing ? "var(--neon-orange)" : "var(--text-muted)",
+              border: `1px solid ${isComputing ? "rgba(201,139,43,0.28)" : "rgba(255,255,255,0.1)"}`,
             }}
           >
-            Unavailable
+            {badgeText}
           </span>
         </div>
         <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center", padding: "18px 12px" }}>
-          <BarChart2 size={36} color="var(--text-muted)" style={{ marginBottom: 12, opacity: 0.7 }} />
+          <BarChart2 size={36} color={isComputing ? "var(--neon-orange)" : "var(--text-muted)"} style={{ marginBottom: 12, opacity: 0.75 }} />
           <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-primary)", marginBottom: 6 }}>
-            Commit activity unavailable
+            {titleText}
           </div>
           <div style={{ fontSize: 13, color: "var(--text-muted)", lineHeight: 1.55, maxWidth: 360 }}>
-            GitHub&apos;s commit stats API returned no data (it may still be computing for this repository). No estimated bars are shown.
+            {descText}
           </div>
+          {isComputing && typeof onRetry === "function" && (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={onRetry}
+              disabled={retrying}
+              style={{ marginTop: 14, fontSize: 12.5, padding: "8px 14px", display: "inline-flex", alignItems: "center", gap: 6 }}
+            >
+              <RefreshCw size={13} />
+              {retrying ? "Retrying..." : "Retry Commit Stats"}
+            </button>
+          )}
+          {retryMessage && (
+            <div style={{ fontSize: 12, color: "var(--neon-orange)", marginTop: 10 }}>
+              {retryMessage}
+            </div>
+          )}
+          {retryError && (
+            <div style={{ fontSize: 12, color: "var(--neon-red)", marginTop: 10 }}>
+              {retryError}
+            </div>
+          )}
         </div>
       </motion.div>
     );

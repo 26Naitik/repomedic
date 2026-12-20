@@ -68,13 +68,57 @@ function isValidActivityEntry(entry) {
   );
 }
 
-function deriveArchFromTree(fileTree) {
-  const paths = fileTree.map((f) => (f && typeof f.path === "string" ? f.path : ""));
+const CODE_EXT_GROUP =
+  "(?:js|mjs|cjs|jsx|ts|mts|cts|tsx|py|java|kt|kts|go|rs|rb|php|cs|c|cpp|cc|cxx|swift|scala|dart|sh)";
+const CODE_FILE_RE = new RegExp(`\\.${CODE_EXT_GROUP}$`, "i");
+const TEST_CONFIG_RE =
+  /(?:^|\/)(?:(?:jest|vitest|playwright|cypress)\.config\.[^/]+|pytest\.ini|phpunit\.xml(?:\.dist)?|karma\.conf\.js|\.nycrc(?:\.json)?)$/i;
+const TEST_DIR_RE = /(?:^|\/)(?:__tests__|__specs__|tests?|specs?|e2e)\/.+/i;
+const NON_TEST_ASSET_DIR_RE =
+  /(?:^|\/)(?:(?:__)?(?:fixtures?|mocks?|snapshots?)(?:__)?|testdata|test-data)\//i;
+const TEST_FILENAME_RE = new RegExp(
+  `(?:\\.(?:test|spec)\\.${CODE_EXT_GROUP}$|(?:^|/)test_[^/]+\\.py$|_test\\.(?:go|py|rb|rs|js|mjs|cjs|jsx|ts|mts|cts|tsx)$)`,
+  "i"
+);
+const CI_FILE_RE =
+  /(?:^|\/)(?:\.github\/workflows\/[^/]+\.ya?ml|\.circleci\/config\.ya?ml|\.travis\.yml|\.gitlab-ci\.yml|azure-pipelines\.ya?ml|Jenkinsfile)$/i;
+const DOCS_DIR_RE = /^docs?\//i;
+const DOCKER_FILE_RE =
+  /(?:^|\/)(?:dockerfile(?:\.[^/]+)?|(?:docker-)?compose(?:\.[^/]+)?\.ya?ml)$/i;
+
+function normalizeRepoPath(rawPath) {
+  return rawPath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/^\/+/, "");
+}
+
+/**
+ * Shared repository hygiene detector used by both scoring.js and repoInsights.js.
+ * Normalizes file paths and distinguishes test-runner configs from actual test files.
+ */
+export function detectRepoHygiene(fileTree = []) {
+  const safeTree = Array.isArray(fileTree) ? fileTree : [];
+  const paths = safeTree
+    .filter((f) => f && typeof f.path === "string" && f.type !== "tree")
+    .map((f) => normalizeRepoPath(f.path))
+    .filter(Boolean);
+
+  const hasTestConfig = paths.some((p) => TEST_CONFIG_RE.test(p));
+  const hasTests = paths.some((p) => {
+    if (TEST_CONFIG_RE.test(p)) return false;
+    if (TEST_FILENAME_RE.test(p)) return true;
+    return TEST_DIR_RE.test(p) && !NON_TEST_ASSET_DIR_RE.test(p) && CODE_FILE_RE.test(p);
+  });
+
   return {
-    hasCI:     paths.some((p) => /\.github\/workflows|\.circleci|\.travis/i.test(p)),
-    hasTests:  paths.some((p) => /test|spec|__test__|jest/i.test(p)),
-    hasDocs:   paths.some((p) => /^docs?\//i.test(p)),
-    hasDocker: paths.some((p) => /dockerfile|docker-compose/i.test(p)),
+    paths,
+    hasCI: paths.some((p) => CI_FILE_RE.test(p)),
+    hasTests,
+    hasTestConfig,
+    hasDocs: paths.some((p) => DOCS_DIR_RE.test(p)),
+    hasDocker: paths.some((p) => DOCKER_FILE_RE.test(p)),
   };
 }
 
@@ -316,7 +360,7 @@ export function scoreHealth(data = {}, arch = null) {
     const resolvedArch =
       arch && typeof arch === "object"
         ? arch
-        : deriveArchFromTree(safeData.fileTree);
+        : detectRepoHygiene(safeData.fileTree);
 
     const ciPts     = resolvedArch.hasCI ? 15 : 0;
     const testPts   = resolvedArch.hasTests ? 15 : 0;
@@ -330,6 +374,20 @@ export function scoreHealth(data = {}, arch = null) {
     if (resolvedArch.hasDocs) detected.push("Docs dir");
     if (resolvedArch.hasDocker) detected.push("Docker");
 
+    const notes = [];
+    if (!resolvedArch.hasTests && resolvedArch.hasTestConfig) {
+      notes.push("test config only, no test files found");
+    }
+    if (safeData.fileTreeTruncated === true || safeData.fileTreeState === "truncated") {
+      notes.push("file tree truncated by GitHub");
+    }
+
+    const baseReason =
+      detected.length > 0
+        ? `Detected: ${detected.join(", ")}`
+        : "No CI/CD, tests, docs/, or Docker detected";
+    const fullReason = notes.length > 0 ? `${baseReason} (${notes.join("; ")})` : baseReason;
+
     earnedPoints += hyPts;
     availableWeight += 40;
     factors.push(
@@ -339,7 +397,7 @@ export function scoreHealth(data = {}, arch = null) {
         "measured",
         hyPts,
         40,
-        detected.length > 0 ? `Detected: ${detected.join(", ")}` : "No CI/CD, tests, docs/, or Docker detected"
+        fullReason
       )
     );
   }

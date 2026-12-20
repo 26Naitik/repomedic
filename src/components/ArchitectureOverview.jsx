@@ -28,10 +28,30 @@ export default function ArchitectureOverview({ architecture }) {
           <span className="badge badge-cyan">{architecture.type}</span>
           <span className="badge badge-purple">{architecture.pattern}</span>
           {architecture.totalFiles > 0 && (
-            <span className="badge badge-blue">{architecture.totalFiles.toLocaleString()} files</span>
+            <span className="badge badge-blue">
+              {architecture.totalFiles.toLocaleString()}{architecture.isTruncated ? "+" : ""} files
+            </span>
+          )}
+          {architecture.isTruncated && (
+            <span className="badge badge-orange">Truncated tree</span>
           )}
         </div>
       </div>
+
+      {architecture.isTruncated && (
+        <div style={{
+          padding: "10px 14px",
+          borderRadius: 10,
+          background: "rgba(201,139,43,0.08)",
+          border: "1px solid rgba(201,139,43,0.24)",
+          fontSize: 12,
+          color: "var(--text-secondary)",
+          marginBottom: 18,
+          lineHeight: 1.5,
+        }}>
+          GitHub truncated this large repository tree. File counts and directory/pattern checks reflect only the partial tree returned.
+        </div>
+      )}
 
       {/* Feature badges */}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 24 }}>

@@ -9,7 +9,7 @@ import SecurityPanel from "./SecurityPanel";
 import CommitActivity from "./CommitActivity";
 import KnowledgeGraph from "./KnowledgeGraph";
 
-export default function Dashboard({ data, onReset }) {
+export default function Dashboard({ data, onReset, onRetryCommitActivity, commitRetryState }) {
   function handleExport() {
     // Export clean version without circular refs
     const exportData = { ...data };
@@ -90,7 +90,15 @@ export default function Dashboard({ data, onReset }) {
 
         {/* Two-col row */}
         <div className="grid-2" style={{ marginBottom: 24 }}>
-          <CommitActivity commitActivity={data.commitActivity} />
+          <CommitActivity
+            commitActivity={data.commitActivity}
+            commitActivityStatus={data.commitActivityStatus}
+            commitActivityDetail={data.commitActivityDetail}
+            onRetry={onRetryCommitActivity}
+            retrying={commitRetryState?.loading}
+            retryMessage={commitRetryState?.message}
+            retryError={commitRetryState?.error}
+          />
           <SecurityPanel
             vulnerabilities={data.vulnerabilities}
             scanStatus={data.vulnerabilityScan?.status}

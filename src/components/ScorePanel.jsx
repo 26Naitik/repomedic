@@ -634,8 +634,13 @@ export default function ScorePanel({ data }) {
   const scoringVersion = safeData.scoringVersion || "v1.0";
   const isAnyPartial = healthStatus === "partial" || riskStatus === "partial";
 
+  const isTreeTruncated =
+    codeMetrics.status?.totalFiles === "truncated" ||
+    codeMetrics.totalFilesTruncated === true ||
+    safeData.fileTreeTruncated === true;
+
   const totalFilesDisplay = isFiniteNumber(codeMetrics.totalFiles)
-    ? codeMetrics.totalFiles.toLocaleString()
+    ? `${codeMetrics.totalFiles.toLocaleString()}${isTreeTruncated ? "+" : ""}`
     : "Unavailable";
 
   const healthSummary =
@@ -824,7 +829,7 @@ export default function ScorePanel({ data }) {
             }}
           >
             {[
-              { label: "Total Files", value: totalFilesDisplay, muted: totalFilesDisplay === "Unavailable" },
+              { label: isTreeTruncated ? "Total Files (Truncated)" : "Total Files", value: totalFilesDisplay, muted: totalFilesDisplay === "Unavailable" },
               { label: "Est. Lines", value: codeMetrics.totalLines ?? "Unavailable", muted: !codeMetrics.totalLines },
               { label: "Tech Debt", value: codeMetrics.techDebt ?? "Not measured yet", muted: !codeMetrics.techDebt },
               { label: "Avg File", value: codeMetrics.avgFileSize ?? "Not measured yet", muted: !codeMetrics.avgFileSize },

@@ -6,17 +6,44 @@ import LoadingScreen from "./components/LoadingScreen";
 import Dashboard from "./components/Dashboard";
 import OnboardingGuide from "./components/OnboardingGuide";
 import ErrorScreen from "./components/ErrorScreen";
-import { parseGitHubUrl, analyzeRepo, GHError } from "./services/githubApi";
+import { parseGitHubUrl, analyzeRepo, fetchCommitActivity, GHError } from "./services/githubApi";
 import { buildAnalysis } from "./services/repoInsights";
 import { theme } from "./theme";
 
 // App state machine: "idle" | "loading" | "results" | "error"
+function formatRetryTiming(rateLimit) {
+  if (!rateLimit) return "";
+  const waitSecs =
+    typeof rateLimit.retryAfterSeconds === "number" && Number.isFinite(rateLimit.retryAfterSeconds)
+      ? rateLimit.retryAfterSeconds
+      : null;
+  const mins =
+    rateLimit.remaining === 0 &&
+    typeof rateLimit.resetAtMs === "number" &&
+    Number.isFinite(rateLimit.resetAtMs)
+      ? Math.max(1, Math.ceil((rateLimit.resetAtMs - Date.now()) / 60000))
+      : null;
+
+  if (waitSecs !== null && mins !== null) {
+    return `Wait at least ${waitSecs}s (quota resets in about ${mins} min${mins > 1 ? "s" : ""}).`;
+  }
+  if (waitSecs !== null) {
+    return `Wait at least ${waitSecs}s before retrying.`;
+  }
+  if (mins !== null) {
+    return `Quota resets in about ${mins} min${mins > 1 ? "s" : ""}.`;
+  }
+  return "";
+}
+
 export default function App() {
   const [state, setState]       = useState("idle");
   const [repoUrl, setRepoUrl]   = useState("");
+  const [rawData, setRawData]   = useState(null);
   const [analysis, setAnalysis] = useState(null);
   const [error, setError]       = useState(null);
   const [loadingStep, setLoadingStep] = useState(0);
+  const [commitRetryState, setCommitRetryState] = useState({ loading: false, message: null, error: null });
 
   async function handleAnalyze(url) {
     const parsed = parseGitHubUrl(url);
@@ -27,9 +54,12 @@ export default function App() {
     }
 
     setRepoUrl(url);
+    setRawData(null);
+    setAnalysis(null);
     setState("loading");
     setLoadingStep(0);
     setError(null);
+    setCommitRetryState({ loading: false, message: null, error: null });
 
     try {
       // Simulate step progression while real fetch runs
@@ -49,6 +79,7 @@ export default function App() {
       await new Promise(r => setTimeout(r, 400));
 
       const result = buildAnalysis(raw);
+      setRawData(raw);
       setAnalysis(result);
       setState("results");
 
@@ -57,17 +88,40 @@ export default function App() {
       let message = "An unexpected error occurred. Please try again.";
 
       if (err instanceof GHError) {
-        if (err.status === 404) {
+        if (err.code === "not_found" || err.status === 404) {
           type = "not_found";
-          message = `Repository not found. Double-check the URL — it must be a public repository.`;
-        } else if (err.status === 403 || err.status === 429) {
-          type = "rate_limit";
-          message = `GitHub API rate limit reached. You can make 60 requests/hour without authentication. Please wait a minute and try again.`;
-        } else if (err.status >= 500) {
+          message = "Repository not found. Double-check the URL — it must be a public repository.";
+        } else if (err.code === "unauthorized" || err.status === 401) {
+          type = "unauthorized";
+          message = "GitHub rejected authentication (401). Check or clear your Personal Access Token in API settings.";
+        } else if (err.code === "rate_limit" || err.code === "secondary_rate_limit" || err.code === "rate_limit_unknown" || err.code === "forbidden") {
+          const timing = formatRetryTiming(err.rateLimit);
+          if (err.code === "rate_limit") {
+            type = "rate_limit";
+            message = timing
+              ? `GitHub primary API rate limit reached. ${timing} Or add a Personal Access Token.`
+              : "GitHub primary API rate limit reached (60 requests/hour unauthenticated). Wait for reset or add a Personal Access Token.";
+          } else if (err.code === "secondary_rate_limit") {
+            type = "secondary_rate_limit";
+            message = timing
+              ? `GitHub secondary rate limit triggered. ${timing}`
+              : "GitHub secondary rate limit triggered. Please pause briefly and try again.";
+          } else if (err.code === "rate_limit_unknown") {
+            type = "rate_limit_unknown";
+            message = timing
+              ? `GitHub rate limit reached. ${timing} Or add a Personal Access Token.`
+              : "GitHub rate limit reached. Please wait before retrying, or add a Personal Access Token.";
+          } else {
+            type = "forbidden";
+            message = timing
+              ? `Access denied by GitHub (403 Forbidden): ${err.message}. ${timing}`
+              : `Access denied by GitHub (403 Forbidden): ${err.message}`;
+          }
+        } else if (err.code === "server_error" || err.status >= 500) {
           type = "server_error";
           message = `GitHub's servers returned an error (${err.status}). Try again in a moment.`;
         } else {
-          message = `GitHub API error: ${err.message}`;
+          message = `GitHub API error (${err.status}): ${err.message}`;
         }
       } else if (!navigator.onLine) {
         type = "offline";
@@ -79,12 +133,51 @@ export default function App() {
     }
   }
 
+  async function handleRetryCommitActivity() {
+    if (!rawData || commitRetryState.loading) return;
+    setCommitRetryState({ loading: true, message: null, error: null });
+    try {
+      const res = await fetchCommitActivity(rawData.owner, rawData.repo);
+      const updatedRaw = {
+        ...rawData,
+        weeklyActivity: res.weeklyActivity,
+        commitActivityStatus: res.commitActivityStatus,
+        commitActivityDetail: res.commitActivityDetail,
+        availability: {
+          ...rawData.availability,
+          commitActivity: res.commitActivityAvailability,
+        },
+      };
+      setRawData(updatedRaw);
+      setAnalysis(buildAnalysis(updatedRaw));
+      if (res.commitActivityDetail === "computing_202") {
+        setCommitRetryState({
+          loading: false,
+          message: "GitHub is still computing commit stats (202). Try again in a few seconds.",
+          error: null,
+        });
+      } else {
+        setCommitRetryState({ loading: false, message: null, error: null });
+      }
+    } catch (err) {
+      const msg =
+        err instanceof GHError
+          ? err.code === "rate_limit" || err.code === "secondary_rate_limit" || err.code === "rate_limit_unknown"
+            ? "Rate limit reached while retrying commit stats. Please wait before trying again."
+            : `Could not refresh commit stats (HTTP ${err.status}): ${err.message}`
+          : "Network error while retrying commit stats.";
+      setCommitRetryState({ loading: false, message: null, error: msg });
+    }
+  }
+
   function handleReset() {
     setState("idle");
     setRepoUrl("");
+    setRawData(null);
     setAnalysis(null);
     setError(null);
     setLoadingStep(0);
+    setCommitRetryState({ loading: false, message: null, error: null });
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -125,7 +218,12 @@ export default function App() {
             initial={{ opacity: 0 }} animate={{ opacity: 1 }}
             transition={{ duration: 0.4 }}
           >
-            <Dashboard data={analysis} onReset={handleReset} />
+            <Dashboard
+              data={analysis}
+              onReset={handleReset}
+              onRetryCommitActivity={handleRetryCommitActivity}
+              commitRetryState={commitRetryState}
+            />
           </motion.div>
         )}
 

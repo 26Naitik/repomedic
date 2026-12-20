@@ -12,7 +12,31 @@ const ERROR_CONFIG = {
     icon: <Lock size={36} color="#B85C5C" />,
     color: "var(--neon-red)",
     title: "API Rate Limit Reached",
-    hint: "GitHub allows 60 unauthenticated requests per hour. Wait a minute and try again.",
+    hint: "GitHub allows 60 unauthenticated requests per hour. Wait until reset or add a Personal Access Token.",
+  },
+  secondary_rate_limit: {
+    icon: <AlertTriangle size={36} color="#C98B2B" />,
+    color: "var(--neon-orange)",
+    title: "Secondary Rate Limit",
+    hint: "GitHub temporarily throttled requests to protect its API. Pause briefly and retry.",
+  },
+  rate_limit_unknown: {
+    icon: <AlertTriangle size={36} color="#C98B2B" />,
+    color: "var(--neon-orange)",
+    title: "Rate Limit Reached",
+    hint: "GitHub temporarily limited requests. Wait before retrying or add a Personal Access Token.",
+  },
+  forbidden: {
+    icon: <Lock size={36} color="#B85C5C" />,
+    color: "var(--neon-red)",
+    title: "Access Forbidden (403)",
+    hint: "GitHub denied access to this repository or endpoint (e.g., SAML/SSO restriction or insufficient token scope).",
+  },
+  unauthorized: {
+    icon: <AlertTriangle size={36} color="#C98B2B" />,
+    color: "var(--neon-orange)",
+    title: "Authentication Failed (401)",
+    hint: "Your stored GitHub Personal Access Token appears invalid or expired. Update or clear it via API Token settings.",
   },
   invalid_url: {
     icon: <AlertTriangle size={36} color="#C98B2B" />,

@@ -30,8 +30,115 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function readHeader(headers, name) {
+  if (!headers || typeof headers.get !== "function") return null;
+  const val = headers.get(name);
+  return typeof val === "string" ? val.trim() : null;
+}
+
+function parseNonNegInt(raw) {
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function parseRetryAfterSeconds(raw, nowMs = Date.now()) {
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  if (/^\d+$/.test(raw)) {
+    const secs = Number.parseInt(raw, 10);
+    return Number.isSafeInteger(secs) && secs >= 0 ? secs : null;
+  }
+  const dateMs = Date.parse(raw);
+  if (!Number.isFinite(dateMs)) return null;
+  return Math.max(0, Math.ceil((dateMs - nowMs) / 1000));
+}
+
+function extractRateLimit(headers, nowMs = Date.now()) {
+  const limit = parseNonNegInt(readHeader(headers, "x-ratelimit-limit"));
+  const remaining = parseNonNegInt(readHeader(headers, "x-ratelimit-remaining"));
+  const resetSec = parseNonNegInt(readHeader(headers, "x-ratelimit-reset"));
+  const resetAtMs = resetSec !== null ? resetSec * 1000 : null;
+  const retryAfterSeconds = parseRetryAfterSeconds(readHeader(headers, "retry-after"), nowMs);
+  return { limit, remaining, resetAtMs, retryAfterSeconds };
+}
+
+/** Classify GitHub API HTTP errors deterministically from status, headers, and message. */
+export function classifyGitHubError(status, message = "", rateLimit = {}) {
+  const msg = typeof message === "string" ? message : "";
+  const { remaining = null } = rateLimit || {};
+  const hasSecondaryMsg = /secondary rate limit|abuse detection/i.test(msg);
+  const hasPrimaryMsg = !hasSecondaryMsg && /rate limit exceeded/i.test(msg);
+
+  if (status === 401) return "unauthorized";
+  if (status === 404) return "not_found";
+
+  if (status === 403 || status === 429) {
+    // 1. Secondary rate-limit responses are identified by their explicit error message.
+    if (hasSecondaryMsg) {
+      return "secondary_rate_limit";
+    }
+    // 2. x-ratelimit-remaining === 0 evidences primary quota exhaustion on either 403 or 429.
+    if (remaining === 0) {
+      return "rate_limit";
+    }
+    // 3. HTTP 429 without remaining === 0 and without explicit secondary text -> generic rate limit.
+    if (status === 429) {
+      return "rate_limit_unknown";
+    }
+    // 4. HTTP 403 with remaining > 0 rules out primary exhaustion:
+    //    conflicting primary wording uses generic rate_limit_unknown; otherwise forbidden (preserving retry-after).
+    if (remaining !== null && remaining > 0) {
+      return hasPrimaryMsg ? "rate_limit_unknown" : "forbidden";
+    }
+    // 5. Headerless HTTP 403 fallback uses explicit primary rate-limit wording only.
+    return hasPrimaryMsg ? "rate_limit" : "forbidden";
+  }
+
+  if (status >= 500) return "server_error";
+  return "http_error";
+}
+
+function parseCommitActivityResponse(status, data) {
+  if (status === 200 && Array.isArray(data)) {
+    const valid = data.every((w) => isPlainObject(w) && isNonNegFinite(w.total));
+    if (valid) {
+      return {
+        commitActivityStatus: "available",
+        commitActivityDetail: "available",
+        commitActivityAvailability: "available",
+        weeklyActivity: data.slice(-12).map((w, i) => ({
+          week: `W${i + 1}`,
+          commits: w.total,
+        })),
+      };
+    }
+  }
+  if (status === 202) {
+    return {
+      commitActivityStatus: "unavailable",
+      commitActivityDetail: "computing_202",
+      commitActivityAvailability: "unavailable",
+      weeklyActivity: [],
+    };
+  }
+  if (status === 204) {
+    return {
+      commitActivityStatus: "unavailable",
+      commitActivityDetail: "no_content_204",
+      commitActivityAvailability: "unavailable",
+      weeklyActivity: [],
+    };
+  }
+  return {
+    commitActivityStatus: "unavailable",
+    commitActivityDetail: "unavailable",
+    commitActivityAvailability: "unavailable",
+    weeklyActivity: [],
+  };
+}
+
 /** Fetch JSON and HTTP status from GitHub API with PAT token if available */
-async function ghFetchDetailed(path) {
+async function ghFetchDetailed(path, options = {}) {
   const localToken = typeof localStorage !== "undefined" ? localStorage.getItem("repomedic_pat") : null;
   const envToken = import.meta?.env?.VITE_GITHUB_TOKEN;
   const token = localToken || envToken;
@@ -48,7 +155,10 @@ async function ghFetchDetailed(path) {
   const res = await fetch(`${BASE}${path}`, { headers });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new GHError(res.status, err.message || res.statusText, path);
+    const rawMsg = typeof err?.message === "string" && err.message.trim() ? err.message.trim() : res.statusText || `HTTP ${res.status}`;
+    const rateLimit = extractRateLimit(res.headers, options.nowMs);
+    const code = classifyGitHubError(res.status, rawMsg, rateLimit);
+    throw new GHError(res.status, rawMsg, path, { code, rateLimit });
   }
   if (res.status === 202 || res.status === 204) {
     return { status: res.status, data: null };
@@ -58,12 +168,28 @@ async function ghFetchDetailed(path) {
 }
 
 export class GHError extends Error {
-  constructor(status, message, path) {
+  constructor(status, message, path, meta = {}) {
     super(message);
     this.status = status;
     this.path   = path;
     this.name   = "GHError";
+    this.code   = meta.code || classifyGitHubError(status, message, meta.rateLimit);
+    this.rateLimit = meta.rateLimit || {
+      limit: null,
+      remaining: null,
+      resetAtMs: null,
+      retryAfterSeconds: null,
+    };
   }
+}
+
+/** Fetch weekly commit activity once for manual retry from UI (no auto-retry). */
+export async function fetchCommitActivity(owner, repo) {
+  const res = await ghFetchDetailed(`/repos/${owner}/${repo}/stats/commit_activity`);
+  return {
+    status: res.status,
+    ...parseCommitActivityResponse(res.status, res.data),
+  };
 }
 
 /** ── Main fetcher: gathers everything in parallel ── */
@@ -136,29 +262,23 @@ export async function analyzeRepo(owner, repo) {
       ? commits.value.data[0].sha.slice(0, 7)
       : null;
 
-  // Weekly commit activity (last 12 weeks): HTTP 200 valid array (including []) = available; 202/204/error = unavailable
-  let weeklyActivity = [];
-  let commitActivityAvailability = "unavailable";
-  if (
-    activity.status === "fulfilled" &&
-    activity.value.status === 200 &&
-    Array.isArray(activity.value.data)
-  ) {
-    const validActivity = activity.value.data.every(
-      (w) => isPlainObject(w) && isNonNegFinite(w.total)
-    );
-    if (validActivity) {
-      commitActivityAvailability = "available";
-      weeklyActivity = activity.value.data.slice(-12).map((w, i) => ({
-        week: `W${i + 1}`,
-        commits: w.total,
-      }));
-    }
-  }
+  // Weekly commit activity (last 12 weeks): HTTP 200 valid array = available; 202 = computing_202; 204/error = unavailable (0 auto-retries)
+  const parsedActivity =
+    activity.status === "fulfilled"
+      ? parseCommitActivityResponse(activity.value.status, activity.value.data)
+      : {
+          commitActivityStatus: "unavailable",
+          commitActivityDetail: "unavailable",
+          commitActivityAvailability: "unavailable",
+          weeklyActivity: [],
+        };
+  const { weeklyActivity, commitActivityStatus, commitActivityDetail, commitActivityAvailability } = parsedActivity;
 
-  // File tree: distinguish 409/non-truncated empty tree from 404/403/5xx/network errors
+  // File tree: distinguish complete vs truncated vs empty_repo vs unavailable (failed/ambiguous never marked complete)
   let fileTree = [];
   let fileTreeAvailability = "unavailable";
+  let fileTreeState = "unavailable";
+  let fileTreeTruncated = false;
   try {
     const treeRes = await ghFetchDetailed(
       `/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`
@@ -166,18 +286,26 @@ export async function analyzeRepo(owner, repo) {
     const treeData = treeRes.data;
     if (treeRes.status === 200 && isPlainObject(treeData) && Array.isArray(treeData.tree)) {
       fileTree = treeData.tree;
-      if (fileTree.length > 0) {
-        fileTreeAvailability = "available";
+      if (treeData.truncated === true) {
+        fileTreeTruncated = true;
+        fileTreeState = "truncated";
+        fileTreeAvailability = fileTree.length > 0 ? "available" : "unavailable";
       } else if (treeData.truncated === false) {
-        fileTreeAvailability = "empty_repo";
+        fileTreeState = "complete";
+        fileTreeAvailability = fileTree.length > 0 ? "available" : "empty_repo";
+      } else {
+        fileTreeState = "unavailable";
+        fileTreeAvailability = "unavailable";
       }
     }
   } catch (err) {
     fileTree = [];
     if (err instanceof GHError && err.status === 409) {
       fileTreeAvailability = "empty_repo";
+      fileTreeState = "complete";
     } else {
       fileTreeAvailability = "unavailable";
+      fileTreeState = "unavailable";
     }
   }
 
@@ -245,7 +373,11 @@ export async function analyzeRepo(owner, repo) {
     totalContributors,
     lastCommitSha,
     weeklyActivity,
+    commitActivityStatus,
+    commitActivityDetail,
     fileTree,
+    fileTreeState,
+    fileTreeTruncated,
     readmeText,
     availability,
 

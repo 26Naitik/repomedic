@@ -5,7 +5,24 @@
  */
 
 import { buildGraphData } from './graphBuilder.js';
-import { computeScores } from './scoring.js';
+import { computeScores, detectRepoHygiene } from './scoring.js';
+
+function resolveTreeState(data = {}, fileTree = []) {
+  const availability = data?.availability?.fileTree;
+  if (data?.fileTreeState === "unavailable" || availability === "unavailable") {
+    return "unavailable";
+  }
+  if (data?.fileTreeState === "truncated" || data?.fileTreeTruncated === true) {
+    return "truncated";
+  }
+  if (data?.fileTreeState === "complete") {
+    return "complete";
+  }
+  if (availability === "empty_repo" || (Array.isArray(fileTree) && fileTree.length > 0)) {
+    return "complete";
+  }
+  return "unavailable";
+}
 
 // ── Tech-stack enrichment ───────────────────────────────────────────────────
 const LANG_META = {
@@ -75,17 +92,15 @@ export function generateReadmeSummary(readmeText, data) {
 // ── Architecture Analysis ───────────────────────────────────────────────────
 export function analyzeArchitecture(fileTree = [], data = {}, nowMs = Date.now()) {
   const safeTree = Array.isArray(fileTree) ? fileTree : [];
-  const paths = safeTree.map((f) => f?.path || "");
+  const hygiene = detectRepoHygiene(safeTree);
+  const { paths, hasTests, hasTestConfig, hasDocker, hasCI, hasDocs } = hygiene;
   const totalFiles = safeTree.filter((f) => f?.type === "blob").length || 0;
+  const fileTreeState = resolveTreeState(data, safeTree);
+  const isTruncated = fileTreeState === "truncated";
 
-  // Detect patterns
-  const hasTests   = paths.some((p) => /test|spec|__test__|jest/i.test(p));
-  const hasDocker  = paths.some((p) => /dockerfile|docker-compose/i.test(p));
-  const hasCI      = paths.some((p) => /\.github\/workflows|\.circleci|\.travis/i.test(p));
-  const hasDocs    = paths.some((p) => /^docs?\//i.test(p));
-  const hasSrc     = paths.some((p) => /^src\//i.test(p));
+  const hasSrc      = paths.some((p) => /^src\//i.test(p));
   const hasPackages = paths.some((p) => /^packages\//i.test(p));
-  const hasApps    = paths.some((p) => /^apps\//i.test(p));
+  const hasApps     = paths.some((p) => /^apps\//i.test(p));
 
   const isMonorepo = hasPackages || hasApps;
   const type = isMonorepo ? "Monorepo" : "Single Package";
@@ -122,10 +137,15 @@ export function analyzeArchitecture(fileTree = [], data = {}, nowMs = Date.now()
 
   // Concerns
   const concerns = [];
-  if (!hasTests) concerns.push("No test files detected — reliability risk");
-  if (!hasCI)    concerns.push("No CI/CD config found — manual deployments");
-  if (!hasDocs)  concerns.push("Missing docs/ directory — onboarding friction");
-  if (!hasDocker) concerns.push("No Docker config — environment inconsistency risk");
+  const treeNote = isTruncated ? " (sampled from truncated file tree)" : "";
+  if (!hasTests && hasTestConfig) {
+    concerns.push(`Test runner config detected, but no test files found${treeNote}`);
+  } else if (!hasTests) {
+    concerns.push(`No test files detected${treeNote} — reliability risk`);
+  }
+  if (!hasCI)    concerns.push(`No CI/CD config found${treeNote} — manual deployments`);
+  if (!hasDocs)  concerns.push(`Missing docs/ directory${treeNote} — onboarding friction`);
+  if (!hasDocker) concerns.push(`No Docker config${treeNote} — environment inconsistency risk`);
   const pushedAtMs = typeof data.pushedAt === "string" ? Date.parse(data.pushedAt) : NaN;
   const daysSincePush = Number.isFinite(pushedAtMs) ? (nowMs - pushedAtMs) / 86400000 : null;
   if (daysSincePush !== null && daysSincePush > 180) concerns.push("Low recent activity — possible maintenance risk");
@@ -136,8 +156,11 @@ export function analyzeArchitecture(fileTree = [], data = {}, nowMs = Date.now()
     type,
     pattern,
     totalFiles,
+    fileTreeState,
+    isTruncated,
     topDirs,
     hasTests,
+    hasTestConfig,
     hasDocker,
     hasCI,
     hasDocs,
@@ -286,9 +309,13 @@ export function processCommitActivity(weeklyActivity) {
 }
 
 // ── Code metrics (verified tree counts + explicit unmeasured markers) ──────
-export function calcCodeMetrics(data, fileTree) {
-  const hasFileTree = Array.isArray(fileTree) && fileTree.length > 0;
-  const totalFiles = hasFileTree ? fileTree.filter(f => f.type === "blob").length : null;
+export function calcCodeMetrics(data = {}, fileTree = []) {
+  const safeTree = Array.isArray(fileTree) ? fileTree : [];
+  const treeState = resolveTreeState(data, safeTree);
+  const blobCount = safeTree.filter((f) => f?.type === "blob").length;
+  const isEmptyRepo = data?.availability?.fileTree === "empty_repo" && treeState === "complete";
+  const hasMeasurableTree = treeState !== "unavailable" && (blobCount > 0 || isEmptyRepo);
+  const totalFiles = hasMeasurableTree ? blobCount : null;
   const hasSize = typeof data.size === "number" && data.size > 0;
   const estimatedLines = hasSize ? Math.round(data.size * 4.2) : null; // rough heuristic: 1 KB ≈ 4.2 lines
   const totalLines = estimatedLines === null
@@ -301,6 +328,8 @@ export function calcCodeMetrics(data, fileTree) {
 
   return {
     totalFiles,
+    totalFilesTruncated: treeState === "truncated",
+    fileTreeState: treeState,
     totalLines,
     testCoverage: null,
     duplication:  null,
@@ -309,7 +338,7 @@ export function calcCodeMetrics(data, fileTree) {
     avgFileSize:  null,
     lintErrors:   null,
     status: {
-      totalFiles:   hasFileTree ? "measured" : "unavailable",
+      totalFiles:   hasMeasurableTree ? treeState : "unavailable",
       totalLines:   hasSize ? "heuristic" : "unavailable",
       testCoverage: "not_measured",
       duplication:  "not_measured",
@@ -342,11 +371,13 @@ export function buildAnalysis(rawData = {}, options = {}) {
   const vulnerabilities = [];
   const commitActivity = processCommitActivity(rawData.weeklyActivity);
   const commitActivityStatus =
-    rawData.availability?.commitActivity === "available"
+    rawData.availability?.commitActivity === "available" || commitActivity.length > 0
       ? "available"
-      : commitActivity.length > 0
-        ? "available"
-        : "unavailable";
+      : "unavailable";
+  const validDetailStatuses = new Set(["available", "computing_202", "no_content_204", "unavailable"]);
+  const commitActivityDetail = validDetailStatuses.has(rawData.commitActivityDetail)
+    ? rawData.commitActivityDetail
+    : commitActivityStatus;
   const codeMetrics = calcCodeMetrics(rawData, safeFileTree);
 
   // Format dates
@@ -426,6 +457,9 @@ export function buildAnalysis(rawData = {}, options = {}) {
     },
     commitActivity,
     commitActivityStatus,
+    commitActivityDetail,
+    fileTreeState: arch.fileTreeState,
+    fileTreeTruncated: arch.isTruncated,
     codeMetrics,
 
     // Knowledge Graph — structural dependency map
