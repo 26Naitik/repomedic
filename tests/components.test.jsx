@@ -1,9 +1,16 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import SecurityPanel from '../src/components/SecurityPanel.jsx';
 import ScorePanel from '../src/components/ScorePanel.jsx';
 import CommitActivity from '../src/components/CommitActivity.jsx';
 import ErrorScreen from '../src/components/ErrorScreen.jsx';
+import Navbar from '../src/components/Navbar.jsx';
+import { clearStoredPat, resetLatestRateLimit } from '../src/services/githubApi.js';
+
+beforeEach(() => {
+  clearStoredPat();
+  resetLatestRateLimit();
+});
 
 describe('RepoMedic UI components (React Testing Library)', () => {
   it('SecurityPanel renders explicit Not scanned yet state without fake CVEs', () => {
@@ -102,5 +109,28 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     expect(screen.getByText('https://github.com/acme/missing')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Try Another Repo/i }));
     expect(onReset).toHaveBeenCalledTimes(1);
+  });
+
+  it('Navbar hides numeric quota until live headers arrive, shows real remaining quota, and defaults PAT storage to sessionStorage', () => {
+    const { rerender } = render(<Navbar onReset={vi.fn()} />);
+    expect(screen.queryByLabelText('GitHub API remaining quota')).not.toBeInTheDocument();
+
+    rerender(<Navbar onReset={vi.fn()} quota={{ remaining: 42, limit: 60, resetAtMs: null }} />);
+    const quotaBadge = screen.getByLabelText('GitHub API remaining quota');
+    expect(quotaBadge).toHaveTextContent('42/60');
+
+    fireEvent.click(screen.getByRole('button', { name: /API Token/i }));
+    const sessionRadio = screen.getByRole('radio', { name: /Session only/i });
+    const localRadio = screen.getByRole('radio', { name: /Remember device/i });
+    expect(sessionRadio).toBeChecked();
+    expect(localRadio).not.toBeChecked();
+
+    fireEvent.change(screen.getByLabelText('GitHub Personal Access Token'), {
+      target: { value: 'ghp_test_session_token' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }));
+
+    expect(sessionStorage.getItem('repomedic_pat')).toBe('ghp_test_session_token');
+    expect(localStorage.getItem('repomedic_pat')).toBeNull();
   });
 });

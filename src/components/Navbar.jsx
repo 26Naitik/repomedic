@@ -1,21 +1,58 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Activity, Shield, Zap, GitBranch, Star, Key, X, Lock } from "lucide-react";
 import { theme } from "../theme";
+import {
+  clearStoredPat,
+  getLatestRateLimit,
+  getStoredPatInfo,
+  saveStoredPat,
+  subscribeRateLimit,
+} from "../services/githubApi";
 
-export default function Navbar({ onReset }) {
+export default function Navbar({ onReset, quota: quotaOverride = null }) {
+  const initialPat = getStoredPatInfo();
   const [isTokenModalOpen, setIsTokenModalOpen] = useState(false);
-  const [tokenInput, setTokenInput] = useState(localStorage.getItem("repomedic_pat") || "");
+  const [tokenInput, setTokenInput] = useState(initialPat.token || "");
+  const [storageMode, setStorageMode] = useState(initialPat.storage || "session");
+  const [hasStoredToken, setHasStoredToken] = useState(Boolean(initialPat.token));
   const [isSaved, setIsSaved] = useState(false);
+  const [liveQuota, setLiveQuota] = useState(() => getLatestRateLimit());
+
+  useEffect(() => {
+    return subscribeRateLimit(setLiveQuota);
+  }, []);
+
+  const activeQuota = quotaOverride || liveQuota;
+  const hasQuotaNumbers =
+    activeQuota &&
+    typeof activeQuota.remaining === "number" &&
+    Number.isFinite(activeQuota.remaining);
+  const quotaLimit =
+    activeQuota && typeof activeQuota.limit === "number" && Number.isFinite(activeQuota.limit)
+      ? activeQuota.limit
+      : null;
+  const quotaTone = !hasQuotaNumbers
+    ? null
+    : activeQuota.remaining === 0
+      ? "danger"
+      : quotaLimit !== null && activeQuota.remaining <= Math.max(10, Math.round(quotaLimit * 0.2))
+        ? "warning"
+        : "ok";
+
+  function handleOpenModal() {
+    const currentPat = getStoredPatInfo();
+    setTokenInput(currentPat.token || "");
+    setStorageMode(currentPat.storage || "session");
+    setHasStoredToken(Boolean(currentPat.token));
+    setIsSaved(false);
+    setIsTokenModalOpen(true);
+  }
 
   function handleSaveToken(e) {
     e.preventDefault();
-    const cleanToken = tokenInput.trim();
-    if (cleanToken) {
-      localStorage.setItem("repomedic_pat", cleanToken);
-    } else {
-      localStorage.removeItem("repomedic_pat");
-    }
+    const saved = saveStoredPat(tokenInput, storageMode);
+    setHasStoredToken(Boolean(saved.token));
     setIsSaved(true);
     setTimeout(() => {
       setIsSaved(false);
@@ -24,8 +61,10 @@ export default function Navbar({ onReset }) {
   }
 
   function handleClearToken() {
-    localStorage.removeItem("repomedic_pat");
+    clearStoredPat();
     setTokenInput("");
+    setStorageMode("session");
+    setHasStoredToken(false);
     setIsSaved(true);
     setTimeout(() => {
       setIsSaved(false);
@@ -85,17 +124,80 @@ export default function Navbar({ onReset }) {
 
             <div className="hide-tablet" style={{ width: 1, height: 24, background: "var(--border)", margin: "0 8px" }} />
 
+            {/* Remaining GitHub API quota badge (shown once live headers are observed) */}
+            {hasQuotaNumbers && (
+              <div
+                aria-label="GitHub API remaining quota"
+                title={
+                  quotaLimit !== null
+                    ? `GitHub API quota: ${activeQuota.remaining} of ${quotaLimit} requests remaining${activeQuota.resetAtMs ? ` (resets ${new Date(activeQuota.resetAtMs).toLocaleTimeString()})` : ""}`
+                    : `GitHub API quota: ${activeQuota.remaining} requests remaining`
+                }
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "5px 10px",
+                  borderRadius: 100,
+                  fontFamily: "var(--font-mono)",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  whiteSpace: "nowrap",
+                  background:
+                    quotaTone === "danger"
+                      ? "rgba(229,107,111,0.12)"
+                      : quotaTone === "warning"
+                        ? "rgba(240,168,66,0.12)"
+                        : "var(--purple-bg)",
+                  border: `1px solid ${
+                    quotaTone === "danger"
+                      ? "rgba(229,107,111,0.34)"
+                      : quotaTone === "warning"
+                        ? "rgba(240,168,66,0.34)"
+                        : "var(--purple-border)"
+                  }`,
+                  color:
+                    quotaTone === "danger"
+                      ? "var(--status-danger)"
+                      : quotaTone === "warning"
+                        ? "var(--status-warning)"
+                        : "var(--purple-light)",
+                }}
+              >
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: "50%",
+                    background:
+                      quotaTone === "danger"
+                        ? "var(--status-danger)"
+                        : quotaTone === "warning"
+                          ? "var(--status-warning)"
+                          : "var(--status-success)",
+                    flexShrink: 0,
+                  }}
+                />
+                <span>
+                  {quotaLimit !== null ? `${activeQuota.remaining}/${quotaLimit}` : activeQuota.remaining}
+                </span>
+                <span className="hide-mobile" style={{ color: "var(--text-muted)", fontFamily: "var(--font-sans)", fontSize: 11 }}>
+                  quota
+                </span>
+              </div>
+            )}
+
             {/* Token settings trigger button */}
             <button
               type="button"
-              onClick={() => setIsTokenModalOpen(true)}
+              onClick={handleOpenModal}
               className="btn-ghost"
               style={{
                 fontSize: 13,
                 padding: "7px 12px",
-                borderColor: localStorage.getItem("repomedic_pat") ? "var(--gold-border)" : "var(--border)",
-                background: localStorage.getItem("repomedic_pat") ? "var(--gold-bg)" : "rgba(255,255,255,0.03)",
-                color: localStorage.getItem("repomedic_pat") ? "var(--gold)" : "var(--text-secondary)",
+                borderColor: hasStoredToken ? "var(--gold-border)" : "var(--border)",
+                background: hasStoredToken ? "var(--gold-bg)" : "rgba(255,255,255,0.03)",
+                color: hasStoredToken ? "var(--gold)" : "var(--text-secondary)",
               }}
               title="GitHub API Authentication Settings"
             >
@@ -208,14 +310,14 @@ export default function Navbar({ onReset }) {
                   fontSize: 12.5,
                   color: "var(--text-secondary)",
                   lineHeight: 1.5,
-                  marginBottom: 20,
+                  marginBottom: 18,
                 }}
               >
-                🔒 Privacy First: Your token is saved locally in your browser (<code>localStorage</code>) and is only sent directly to the official GitHub API (<code>api.github.com</code>).
+                🔒 Privacy First: Your token is saved only in your browser (<code>{storageMode === "local" ? "localStorage" : "sessionStorage"}</code>) and sent directly to the official GitHub API (<code>api.github.com</code>).
               </div>
 
               <form onSubmit={handleSaveToken}>
-                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 20 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 }}>
                   <label htmlFor="pat-token-input" style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
                     GitHub Personal Access Token
                   </label>
@@ -236,8 +338,53 @@ export default function Navbar({ onReset }) {
                   </span>
                 </div>
 
+                {/* Storage persistence selection */}
+                <fieldset style={{ border: "none", padding: 0, margin: "0 0 20px" }}>
+                  <legend style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 8 }}>
+                    Token Storage Mode
+                  </legend>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                    {[
+                      { id: "session", title: "Session only", desc: "Clears when tab closes (Recommended)" },
+                      { id: "local", title: "Remember device", desc: "Persists in localStorage" },
+                    ].map((opt) => {
+                      const active = storageMode === opt.id;
+                      return (
+                        <label
+                          key={opt.id}
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                            padding: "10px 12px",
+                            borderRadius: 10,
+                            cursor: "pointer",
+                            border: `1px solid ${active ? "var(--gold-border)" : "var(--border-subtle)"}`,
+                            background: active ? "var(--gold-bg)" : "rgba(255,255,255,0.02)",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, color: active ? "var(--gold)" : "var(--text-primary)" }}>
+                            <input
+                              type="radio"
+                              name="pat-storage-mode"
+                              value={opt.id}
+                              checked={active}
+                              onChange={() => setStorageMode(opt.id)}
+                              style={{ accentColor: "#FFD43B" }}
+                            />
+                            {opt.title}
+                          </div>
+                          <span style={{ fontSize: 10.5, color: "var(--text-muted)", paddingLeft: 18 }}>
+                            {opt.desc}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+
                 <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
-                  {localStorage.getItem("repomedic_pat") && (
+                  {hasStoredToken && (
                     <button type="button" className="btn-ghost" onClick={handleClearToken} style={{ fontSize: 13, padding: "8px 16px" }}>
                       Clear Token
                     </button>

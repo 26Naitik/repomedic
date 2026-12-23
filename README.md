@@ -68,8 +68,9 @@ By default, unauthenticated GitHub REST API requests are limited to **60 request
 
 1. Click **API Token** in the Navbar.
 2. Optionally paste a GitHub **Personal Access Token (PAT)** (0 scopes needed for public repos) from [github.com/settings/tokens](https://github.com/settings/tokens).
-3. The token is stored in browser `localStorage` and sent only in the `Authorization` header directly to `api.github.com`.
-4. For local development only, `.env.example` supports an optional `VITE_GITHUB_TOKEN` variable. Never expose a `VITE_GITHUB_TOKEN` in deployed production environments (such as Vercel).
+3. Choose **Session only** (`sessionStorage`, default — cleared when your browser tab closes) or **Remember device** (`localStorage`). The token is transmitted exclusively in the `Authorization` header directly to `api.github.com`.
+4. The Navbar displays your live remaining GitHub API quota (`remaining/limit`) once API responses are received.
+5. For local development only, `.env.example` supports an optional `VITE_GITHUB_TOKEN` variable. **Never set `VITE_GITHUB_TOKEN` in Vercel or any deployed client bundle**, because Vite inlines `VITE_*` variables into public JavaScript.
 
 ---
 
@@ -113,7 +114,7 @@ npm run build
   - [x] **M0.4:** Fix all ESLint hook errors, remove unused `KnowledgeGraphPremium.jsx`, lazy-load `@xyflow/react`
   - [x] **M0.5:** Add Vitest + React Testing Library + MSW unit/component tests and GitHub Actions CI
   - [x] **M0.6:** Documentation truth pass (`README.md`, `ARCHITECTURE.md`, `AGENTS.md`, `docs/EVIDENCE_LEVELS.md`)
-  - [ ] **M0.7:** Token hygiene (`sessionStorage` option, Navbar quota remaining indicator, deployment safety docs)
+  - [x] **M0.7:** Token hygiene (`sessionStorage` option, Navbar quota remaining indicator, deployment safety docs)
 
 - **Phase 1 — Real Signals (Client-Side)**
   - Lockfile parsing (`package-lock.json`, pinned `requirements.txt`) & real OSV.dev advisory queries (`VERIFIED`)

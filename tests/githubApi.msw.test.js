@@ -1,7 +1,17 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import { setupServer } from 'msw/node';
-import { analyzeRepo, classifyGitHubError, fetchCommitActivity, GHError } from '../src/services/githubApi.js';
+import {
+  analyzeRepo,
+  classifyGitHubError,
+  clearStoredPat,
+  fetchCommitActivity,
+  getLatestRateLimit,
+  getStoredPatInfo,
+  GHError,
+  resetLatestRateLimit,
+  saveStoredPat,
+} from '../src/services/githubApi.js';
 
 const server = setupServer();
 
@@ -11,6 +21,8 @@ beforeAll(() => {
 
 afterEach(() => {
   server.resetHandlers();
+  clearStoredPat();
+  resetLatestRateLimit();
 });
 
 afterAll(() => {
@@ -161,5 +173,42 @@ describe('githubApi MSW integration', () => {
     expect(classifyGitHubError(403, 'You have exceeded a secondary rate limit', { remaining: 50 })).toBe(
       'secondary_rate_limit'
     );
+    expect(getLatestRateLimit()).toMatchObject({ remaining: 0 });
+  });
+
+  it('stores PAT in sessionStorage by default, prevents cross-store stale tokens, and records live quota headers', async () => {
+    saveStoredPat('ghp_session_secret_123', 'session');
+    expect(getStoredPatInfo()).toEqual({ token: 'ghp_session_secret_123', storage: 'session' });
+    expect(sessionStorage.getItem('repomedic_pat')).toBe('ghp_session_secret_123');
+    expect(localStorage.getItem('repomedic_pat')).toBeNull();
+
+    saveStoredPat('ghp_local_secret_456', 'local');
+    expect(getStoredPatInfo()).toEqual({ token: 'ghp_local_secret_456', storage: 'local' });
+    expect(sessionStorage.getItem('repomedic_pat')).toBeNull();
+    expect(localStorage.getItem('repomedic_pat')).toBe('ghp_local_secret_456');
+
+    let seenAuth = null;
+    server.use(
+      http.get('https://api.github.com/repos/acme/msw-repo', ({ request }) => {
+        seenAuth = request.headers.get('authorization');
+        return HttpResponse.json(baseRepoPayload, {
+          status: 200,
+          headers: { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '4992' },
+        });
+      }),
+      http.get('https://api.github.com/repos/acme/msw-repo/languages', () => HttpResponse.json({})),
+      http.get('https://api.github.com/repos/acme/msw-repo/contributors', () => HttpResponse.json([])),
+      http.get('https://api.github.com/repos/acme/msw-repo/commits', () => HttpResponse.json([])),
+      http.get('https://api.github.com/repos/acme/msw-repo/stats/commit_activity', () => HttpResponse.json([])),
+      http.get('https://api.github.com/repos/acme/msw-repo/readme', () => HttpResponse.json({}, { status: 404 })),
+      http.get('https://api.github.com/repos/acme/msw-repo/git/trees/HEAD', () =>
+        HttpResponse.json({ truncated: false, tree: [] })
+      )
+    );
+
+    saveStoredPat('ghp_active_session_789', 'session');
+    await analyzeRepo('acme', 'msw-repo');
+    expect(seenAuth).toBe('Bearer ghp_active_session_789');
+    expect(getLatestRateLimit()).toMatchObject({ limit: 5000, remaining: 4992 });
   });
 });

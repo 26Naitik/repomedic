@@ -137,11 +137,126 @@ function parseCommitActivityResponse(status, data) {
   };
 }
 
+const PAT_STORAGE_KEY = "repomedic_pat";
+let latestRateLimit = null;
+const rateLimitListeners = new Set();
+
+function notifyRateLimit(snapshot) {
+  rateLimitListeners.forEach((listener) => {
+    try {
+      listener(snapshot);
+    } catch {
+      // Ignore listener errors so API calls never fail due to UI subscribers.
+    }
+  });
+}
+
+function recordRateLimitSnapshot(rateLimit) {
+  if (!rateLimit || (rateLimit.remaining === null && rateLimit.limit === null)) {
+    return;
+  }
+  latestRateLimit = {
+    limit: rateLimit.limit,
+    remaining: rateLimit.remaining,
+    resetAtMs: rateLimit.resetAtMs,
+    retryAfterSeconds: rateLimit.retryAfterSeconds,
+  };
+  notifyRateLimit(latestRateLimit);
+}
+
+/** Return the most recently observed GitHub REST rate-limit headers (or null if none observed). */
+export function getLatestRateLimit() {
+  return latestRateLimit ? { ...latestRateLimit } : null;
+}
+
+/** Subscribe to live GitHub rate-limit header updates. Returns an unsubscribe function. */
+export function subscribeRateLimit(listener) {
+  if (typeof listener !== "function") return () => {};
+  rateLimitListeners.add(listener);
+  return () => {
+    rateLimitListeners.delete(listener);
+  };
+}
+
+/** Reset cached rate-limit state (primarily for isolated tests). */
+export function resetLatestRateLimit() {
+  latestRateLimit = null;
+  notifyRateLimit(null);
+}
+
+function safeReadStorage(storage, key) {
+  try {
+    return storage ? storage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeWriteStorage(storage, key, value) {
+  try {
+    if (storage) storage.setItem(key, value);
+  } catch {
+    // Ignore storage quota/privacy-mode errors.
+  }
+}
+
+function safeRemoveStorage(storage, key) {
+  try {
+    if (storage) storage.removeItem(key);
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
+/** Inspect stored PAT across sessionStorage (preferred) and localStorage. */
+export function getStoredPatInfo() {
+  const sessionObj = typeof sessionStorage !== "undefined" ? sessionStorage : null;
+  const localObj = typeof localStorage !== "undefined" ? localStorage : null;
+
+  const sessionToken = safeReadStorage(sessionObj, PAT_STORAGE_KEY);
+  if (typeof sessionToken === "string" && sessionToken.trim()) {
+    return { token: sessionToken.trim(), storage: "session" };
+  }
+
+  const localToken = safeReadStorage(localObj, PAT_STORAGE_KEY);
+  if (typeof localToken === "string" && localToken.trim()) {
+    return { token: localToken.trim(), storage: "local" };
+  }
+
+  return { token: null, storage: null };
+}
+
+/** Save PAT to sessionStorage ("session", default) or localStorage ("local"), clearing the other store. */
+export function saveStoredPat(token, mode = "session") {
+  const sessionObj = typeof sessionStorage !== "undefined" ? sessionStorage : null;
+  const localObj = typeof localStorage !== "undefined" ? localStorage : null;
+  const clean = typeof token === "string" ? token.trim() : "";
+
+  safeRemoveStorage(sessionObj, PAT_STORAGE_KEY);
+  safeRemoveStorage(localObj, PAT_STORAGE_KEY);
+
+  if (!clean) {
+    return { token: null, storage: null };
+  }
+
+  const targetStorage = mode === "local" ? "local" : "session";
+  safeWriteStorage(targetStorage === "local" ? localObj : sessionObj, PAT_STORAGE_KEY, clean);
+  return { token: clean, storage: targetStorage };
+}
+
+/** Clear PAT from both sessionStorage and localStorage. */
+export function clearStoredPat() {
+  const sessionObj = typeof sessionStorage !== "undefined" ? sessionStorage : null;
+  const localObj = typeof localStorage !== "undefined" ? localStorage : null;
+  safeRemoveStorage(sessionObj, PAT_STORAGE_KEY);
+  safeRemoveStorage(localObj, PAT_STORAGE_KEY);
+}
+
 /** Fetch JSON and HTTP status from GitHub API with PAT token if available */
 async function ghFetchDetailed(path, options = {}) {
-  const localToken = typeof localStorage !== "undefined" ? localStorage.getItem("repomedic_pat") : null;
+  const storedPat = getStoredPatInfo().token;
   const envToken = import.meta?.env?.VITE_GITHUB_TOKEN;
-  const token = localToken || envToken;
+  const token = storedPat || envToken;
 
   const headers = {
     Accept: "application/vnd.github+json",
@@ -153,10 +268,12 @@ async function ghFetchDetailed(path, options = {}) {
   }
 
   const res = await fetch(`${BASE}${path}`, { headers });
+  const rateLimit = extractRateLimit(res.headers, options.nowMs);
+  recordRateLimitSnapshot(rateLimit);
+
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     const rawMsg = typeof err?.message === "string" && err.message.trim() ? err.message.trim() : res.statusText || `HTTP ${res.status}`;
-    const rateLimit = extractRateLimit(res.headers, options.nowMs);
     const code = classifyGitHubError(res.status, rawMsg, rateLimit);
     throw new GHError(res.status, rawMsg, path, { code, rateLimit });
   }
