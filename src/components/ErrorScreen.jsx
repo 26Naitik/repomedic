@@ -77,36 +77,40 @@ export default function ErrorScreen({ error, onReset, lastUrl }) {
         padding: "40px 24px",
       }}
     >
-      <div style={{ maxWidth: 520, width: "100%", textAlign: "center" }}>
+      <div className="glass-card" style={{ maxWidth: 540, width: "100%", textAlign: "center", padding: "36px 28px" }}>
         {/* Error mascot */}
         <motion.div
           animate={{ y: [0, -4, 0] }}
           transition={{ repeat: Infinity, duration: 3, ease: "easeInOut" }}
-          style={{ display: "flex", justifyContent: "center", marginBottom: 28 }}
+          style={{ display: "flex", justifyContent: "center", marginBottom: 24 }}
         >
           <img
             src="/sad_medic.png"
             alt="Sad Mascot"
             style={{
               width: "100%",
-              maxWidth: 150,
+              maxWidth: 136,
               height: "auto",
-              filter: "drop-shadow(0 10px 20px rgba(0, 0, 0, 0.34))",
+              filter: "drop-shadow(0 12px 24px rgba(0, 0, 0, 0.42))",
               borderRadius: 16,
-              border: "1px solid rgba(244,197,66,0.12)",
+              border: "1px solid var(--purple-border)",
             }}
           />
         </motion.div>
 
-        <h2 style={{ fontFamily: "var(--font-head)", fontSize: 26, fontWeight: 800, marginBottom: 12, color: cfg.color }}>
+        <div style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 52, height: 52, borderRadius: 14, background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", marginBottom: 14 }}>
+          {cfg.icon}
+        </div>
+
+        <h2 style={{ fontFamily: "var(--font-head)", fontSize: 24, fontWeight: 800, marginBottom: 12, color: cfg.color }}>
           {cfg.title}
         </h2>
 
-        <p style={{ fontSize: 15, color: "var(--text-secondary)", lineHeight: 1.7, marginBottom: 12, maxWidth: 400, margin: "0 auto 16px" }}>
+        <p style={{ fontSize: 14.5, color: "var(--text-secondary)", lineHeight: 1.7, maxWidth: 420, margin: "0 auto 14px" }}>
           {error?.message || cfg.hint}
         </p>
 
-        <p style={{ fontSize: 13, color: "var(--text-muted)", marginBottom: 32 }}>
+        <p style={{ fontSize: 12.5, color: "var(--text-muted)", marginBottom: 28, lineHeight: 1.55 }}>
           {cfg.hint}
         </p>
 
@@ -114,10 +118,10 @@ export default function ErrorScreen({ error, onReset, lastUrl }) {
         {lastUrl && (
           <div style={{
             fontFamily: "var(--font-mono)", fontSize: 12,
-            color: "var(--text-muted)",
-            background: "rgba(255,255,255,0.03)",
-            border: "1px solid rgba(244,197,66,0.12)",
-            borderRadius: 8, padding: "8px 16px", marginBottom: 28,
+            color: "var(--purple-soft)",
+            background: "var(--purple-bg)",
+            border: "1px solid var(--purple-border)",
+            borderRadius: 8, padding: "8px 14px", marginBottom: 24,
             display: "inline-block", wordBreak: "break-all",
           }}>
             {lastUrl}
@@ -126,30 +130,31 @@ export default function ErrorScreen({ error, onReset, lastUrl }) {
 
         {/* Actions */}
         <div style={{ display: "flex", gap: 12, justifyContent: "center", flexWrap: "wrap" }}>
-          <button className="btn-primary" onClick={onReset} style={{ gap: 8 }}>
+          <button type="button" className="btn-primary" onClick={onReset} style={{ gap: 8 }}>
             <RefreshCw size={15} />
             Try Another Repo
           </button>
         </div>
 
         {/* Example repos */}
-        <div style={{ marginTop: 32 }}>
+        <div style={{ marginTop: 28, paddingTop: 20, borderTop: "1px solid var(--border)" }}>
           <p style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 12 }}>
             Try one of these popular repos:
           </p>
           <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
             {["facebook/react", "vercel/next.js", "microsoft/vscode", "tailwindlabs/tailwindcss"].map(r => (
               <button key={r}
+                type="button"
                 onClick={() => { onReset(); }}
                 style={{
-                  background: "none", border: "1px solid var(--border)",
+                  background: "var(--bg-base)", border: "1px solid var(--purple-border)",
                   borderRadius: 100, padding: "5px 14px",
                   fontSize: 12, color: "var(--text-secondary)",
                   cursor: "pointer", fontFamily: "var(--font-mono)",
                   transition: "all 0.2s",
                 }}
-                onMouseEnter={e => { e.currentTarget.style.borderColor = "var(--neon-purple)"; e.currentTarget.style.color = "var(--neon-purple)"; }}
-                onMouseLeave={e => { e.currentTarget.style.borderColor = "var(--border)"; e.currentTarget.style.color = "var(--text-secondary)"; }}
+                onMouseEnter={e => { e.currentTarget.style.borderColor = "var(--gold-border)"; e.currentTarget.style.color = "var(--gold)"; }}
+                onMouseLeave={e => { e.currentTarget.style.borderColor = "var(--purple-border)"; e.currentTarget.style.color = "var(--text-secondary)"; }}
               >
                 {r}
               </button>

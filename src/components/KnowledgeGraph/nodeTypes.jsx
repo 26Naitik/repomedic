@@ -11,8 +11,8 @@ import { ROLE_COLORS, RISK_COLORS } from '../../services/graphBuilder';
 const HANDLE_STYLE = {
   width: 8,
   height: 8,
-  background: 'rgba(244,197,66,0.45)',
-  border: '1.5px solid rgba(244,197,66,0.8)',
+  background: 'rgba(169,150,196,0.55)',
+  border: '1.5px solid #FFD43B',
 };
 
 // ── Role icon map ─────────────────────────────────────────────────────────────
@@ -36,17 +36,17 @@ const ROLE_ICONS = {
 export const RepoRootNode = memo(({ data, selected }) => (
   <div style={{
     background:    selected
-      ? 'linear-gradient(145deg, rgba(244,197,66,0.18) 0%, rgba(212,165,20,0.12) 100%)'
-      : 'linear-gradient(145deg, rgba(244,197,66,0.08) 0%, rgba(212,165,20,0.05) 100%)',
-    border:        `2px solid ${selected ? 'rgba(244,197,66,0.8)' : 'rgba(244,197,66,0.35)'}`,
+      ? 'linear-gradient(145deg, rgba(255,212,59,0.2) 0%, rgba(34,36,45,0.96) 100%)'
+      : 'linear-gradient(145deg, rgba(255,212,59,0.1) 0%, rgba(28,29,36,0.96) 100%)',
+    border:        `2px solid ${selected ? '#FFD43B' : 'rgba(255,212,59,0.42)'}`,
     borderRadius:  18,
     padding:       '18px 22px',
     minWidth:      200,
     maxWidth:      240,
     backdropFilter: 'blur(24px)',
     boxShadow:     selected
-      ? '0 14px 28px rgba(0,0,0,0.42)'
-      : '0 10px 22px rgba(0,0,0,0.36)',
+      ? '0 14px 28px rgba(0,0,0,0.46), 0 0 0 1px rgba(255,212,59,0.2)'
+      : '0 10px 22px rgba(0,0,0,0.38)',
     transition:    'all 0.2s',
     cursor:        'pointer',
     position:      'relative',
@@ -54,7 +54,7 @@ export const RepoRootNode = memo(({ data, selected }) => (
     {/* Glow top border */}
     <div style={{
       position:   'absolute', top: 0, left: '20%', right: '20%', height: 2,
-      background: 'linear-gradient(90deg, transparent, rgba(244,197,66,0.8), transparent)',
+      background: 'linear-gradient(90deg, transparent, #FFD43B, transparent)',
       borderRadius: '0 0 4px 4px',
     }} />
 
@@ -63,19 +63,19 @@ export const RepoRootNode = memo(({ data, selected }) => (
         <img
           src={data.ownerAvatar}
           alt={data.owner}
-          style={{ width: 32, height: 32, borderRadius: 8, border: '1.5px solid rgba(244,197,66,0.35)', flexShrink: 0 }}
+          style={{ width: 32, height: 32, borderRadius: 8, border: '1.5px solid var(--purple-border)', flexShrink: 0 }}
           onError={e => { e.target.style.display = 'none'; }}
         />
       )}
       <div style={{ minWidth: 0 }}>
         <div style={{
           fontFamily:  'var(--font-head)', fontSize: 13, fontWeight: 700,
-          color:       '#f0f0ff', lineHeight: 1.2,
+          color:       '#F3F4F6', lineHeight: 1.2,
           overflow:    'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
         }}>
           {data.repoName}
         </div>
-        <div style={{ fontSize: 10, color: 'rgba(244,197,66,0.88)', fontWeight: 600, marginTop: 2 }}>
+        <div style={{ fontSize: 10, color: '#FFD43B', fontWeight: 600, marginTop: 2 }}>
           Repository Root
         </div>
       </div>
@@ -85,16 +85,16 @@ export const RepoRootNode = memo(({ data, selected }) => (
       {data.language && (
         <span style={{
           fontSize: 10, fontWeight: 600, padding: '2px 7px', borderRadius: 100,
-          background: 'rgba(244,197,66,0.12)', border: '1px solid rgba(244,197,66,0.22)',
-          color: '#F4C542',
+          background: 'rgba(142,122,168,0.18)', border: '1px solid rgba(169,150,196,0.34)',
+          color: '#A996C4',
         }}>
           {data.language}
         </span>
       )}
       <span style={{
         fontSize: 10, fontWeight: 600, padding: '2px 7px', borderRadius: 100,
-        background: 'rgba(247,183,49,0.1)', border: '1px solid rgba(247,183,49,0.3)',
-          color: '#F4C542',
+        background: 'rgba(255,212,59,0.12)', border: '1px solid rgba(255,212,59,0.32)',
+          color: '#FFD43B',
       }}>
         ⭐ {data.stars >= 1000 ? (data.stars / 1000).toFixed(1) + 'k' : data.stars}
       </span>
@@ -112,15 +112,15 @@ RepoRootNode.displayName = 'RepoRootNode';
 export const DirectoryNode = memo(({ data, selected }) => (
   <div style={{
     background:    selected
-      ? 'linear-gradient(145deg, rgba(244,197,66,0.14) 0%, rgba(201,169,74,0.1) 100%)'
-      : 'linear-gradient(145deg, rgba(255,255,255,0.05) 0%, rgba(255,255,255,0.02) 100%)',
-    border:        `1.5px solid ${selected ? 'rgba(244,197,66,0.65)' : 'rgba(244,197,66,0.12)'}`,
+      ? 'linear-gradient(145deg, rgba(169,150,196,0.22) 0%, rgba(28,29,36,0.96) 100%)'
+      : 'linear-gradient(145deg, rgba(34,36,45,0.95) 0%, rgba(24,25,31,0.95) 100%)',
+    border:        `1.5px solid ${selected ? '#FFD43B' : 'rgba(169,150,196,0.34)'}`,
     borderRadius:  14,
     padding:       '14px 16px',
     minWidth:      160,
     maxWidth:      200,
     backdropFilter: 'blur(20px)',
-    boxShadow:     selected ? '0 12px 22px rgba(0,0,0,0.34)' : '0 2px 14px rgba(0,0,0,0.32)',
+    boxShadow:     selected ? '0 12px 22px rgba(0,0,0,0.4)' : '0 4px 14px rgba(0,0,0,0.34)',
     transition:    'all 0.2s',
     cursor:        'pointer',
   }}>
@@ -129,12 +129,12 @@ export const DirectoryNode = memo(({ data, selected }) => (
       <div style={{ minWidth: 0, flex: 1 }}>
         <div style={{
           fontFamily:  'var(--font-mono)', fontSize: 12, fontWeight: 600,
-          color:       '#f0f0ff', overflow: 'hidden', textOverflow: 'ellipsis',
+          color:       '#F3F4F6', overflow: 'hidden', textOverflow: 'ellipsis',
           whiteSpace:  'nowrap',
         }}>
           {data.label}
         </div>
-        <div style={{ fontSize: 10, color: 'rgba(244,197,66,0.78)', fontWeight: 500, marginTop: 1 }}>
+        <div style={{ fontSize: 10, color: '#A996C4', fontWeight: 500, marginTop: 1 }}>
           {data.role}
         </div>
       </div>
@@ -142,15 +142,15 @@ export const DirectoryNode = memo(({ data, selected }) => (
 
     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
       <span style={{
-        fontSize: 10, color: '#8b8ca8', fontWeight: 500,
+        fontSize: 10, color: '#B8BBC6', fontWeight: 500,
       }}>
         {data.fileCount} file{data.fileCount !== 1 ? 's' : ''}
       </span>
       <span style={{
         fontSize: 9, fontWeight: 700, padding: '1px 6px', borderRadius: 100,
-        background: data.collapsed ? 'rgba(244,197,66,0.1)' : 'rgba(142,160,109,0.1)',
-        border:     data.collapsed ? '1px solid rgba(244,197,66,0.24)' : '1px solid rgba(142,160,109,0.24)',
-        color:      data.collapsed ? '#F4C542' : '#8EA06D',
+        background: data.collapsed ? 'rgba(255,212,59,0.12)' : 'rgba(82,196,138,0.12)',
+        border:     data.collapsed ? '1px solid rgba(255,212,59,0.3)' : '1px solid rgba(82,196,138,0.3)',
+        color:      data.collapsed ? '#FFD43B' : '#52C48A',
         textTransform: 'uppercase', letterSpacing: '0.05em',
       }}>
         {data.collapsed ? 'Click to expand' : 'Expanded'}
@@ -174,15 +174,15 @@ export const FileNode = memo(({ data, selected }) => {
   return (
     <div style={{
       background:    selected
-        ? `linear-gradient(145deg, ${roleColor}22 0%, rgba(0,0,0,0.4) 100%)`
-          : `linear-gradient(145deg, ${roleColor}10 0%, rgba(0,0,0,0.4) 100%)`,
-      border:        `1.5px solid ${selected ? roleColor + 'cc' : roleColor + '40'}`,
+        ? `linear-gradient(145deg, ${roleColor}26 0%, rgba(28,29,36,0.96) 100%)`
+          : `linear-gradient(145deg, ${roleColor}14 0%, rgba(24,25,31,0.94) 100%)`,
+      border:        `1.5px solid ${selected ? roleColor + 'cc' : roleColor + '48'}`,
       borderRadius:  10,
       padding:       '10px 13px',
       minWidth:      140,
       maxWidth:      180,
       backdropFilter: 'blur(20px)',
-      boxShadow:     selected ? '0 12px 20px rgba(0,0,0,0.34)' : '0 2px 12px rgba(0,0,0,0.36)',
+      boxShadow:     selected ? '0 12px 20px rgba(0,0,0,0.4)' : '0 4px 12px rgba(0,0,0,0.36)',
       transition:    'all 0.2s',
       cursor:        'pointer',
       position:      'relative',
@@ -200,7 +200,7 @@ export const FileNode = memo(({ data, selected }) => {
         <div style={{ minWidth: 0, flex: 1 }}>
           <div style={{
             fontFamily:  'var(--font-mono)', fontSize: 11, fontWeight: 600,
-            color:       '#f0f0ff', lineHeight: 1.3,
+            color:       '#F3F4F6', lineHeight: 1.3,
             overflow:    'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
             paddingRight: 12,
           }}>
@@ -218,7 +218,7 @@ export const FileNode = memo(({ data, selected }) => {
           {data.role}
         </span>
         {data.language && (
-          <span style={{ fontSize: 9, color: '#4a4b65', fontWeight: 500 }}>
+          <span style={{ fontSize: 9, color: '#858796', fontWeight: 500 }}>
             {data.language}
           </span>
         )}
@@ -260,7 +260,7 @@ export const LanguageNode = memo(({ data, selected }) => (
     </div>
     <div style={{
       fontFamily: 'var(--font-head)', fontSize: 12, fontWeight: 700,
-      color: '#f0f0ff', marginBottom: 4,
+      color: '#F3F4F6', marginBottom: 4,
     }}>
       {data.name}
     </div>
@@ -269,7 +269,7 @@ export const LanguageNode = memo(({ data, selected }) => (
     }}>
       {data.percentage}%
     </div>
-    <div style={{ fontSize: 9, color: '#4a4b65', marginTop: 2 }}>
+    <div style={{ fontSize: 9, color: '#858796', marginTop: 2 }}>
       {data.category}
     </div>
 
@@ -304,7 +304,7 @@ export const PatternNode = memo(({ data, selected }) => (
       {data.icon}
     </div>
     <div>
-      <div style={{ fontFamily: 'var(--font-head)', fontSize: 12, fontWeight: 700, color: '#f0f0ff', marginBottom: 2 }}>
+      <div style={{ fontFamily: 'var(--font-head)', fontSize: 12, fontWeight: 700, color: '#F3F4F6', marginBottom: 2 }}>
         {data.label}
       </div>
       <div style={{ fontSize: 9, fontWeight: 600, color: data.color, textTransform: 'uppercase', letterSpacing: '0.06em' }}>

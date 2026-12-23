@@ -105,8 +105,8 @@ export default function CommitActivity({
       style={{ padding: "28px", marginBottom: 24 }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 24 }}>
-        <div style={{ width: 32, height: 32, borderRadius: 8, background: "rgba(244,197,66,0.12)", display: "flex", alignItems: "center", justifyContent: "center" }}>
-          <BarChart2 size={16} color="var(--neon-blue)" />
+        <div style={{ width: 32, height: 32, borderRadius: 8, background: "var(--purple-bg)", border: "1px solid var(--purple-border)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+          <BarChart2 size={16} color="var(--purple-light)" />
         </div>
         <h3 style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>Commit Activity</h3>
         <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-muted)", fontWeight: 500 }}>Last 12 weeks</span>
@@ -130,11 +130,11 @@ export default function CommitActivity({
                   width: "100%",
                   borderRadius: "4px 4px 2px 2px",
                   background: isLatest
-                    ? "linear-gradient(180deg, #F4C542 0%, #D4A514 100%)"
+                    ? "linear-gradient(180deg, #FFD43B 0%, #D9AD1C 100%)"
                     : week.commits > avg * 1.3
-                    ? "linear-gradient(180deg, rgba(244,197,66,0.78) 0%, rgba(212,165,20,0.5) 100%)"
-                    : "linear-gradient(180deg, rgba(244,197,66,0.34) 0%, rgba(212,165,20,0.16) 100%)",
-                  boxShadow: isLatest ? "0 10px 18px rgba(0,0,0,0.28)" : "none",
+                    ? "linear-gradient(180deg, rgba(169,150,196,0.85) 0%, rgba(142,122,168,0.55) 100%)"
+                    : "linear-gradient(180deg, rgba(142,122,168,0.42) 0%, rgba(142,122,168,0.18) 100%)",
+                  boxShadow: isLatest ? "0 8px 16px rgba(255,212,59,0.22)" : "none",
                   minHeight: week.commits > 0 ? 4 : 2,
                   cursor: "default",
                   transition: "filter 0.2s",
@@ -156,7 +156,7 @@ export default function CommitActivity({
           { label: "Total",      value: total },
         ].map(s => (
           <div key={s.label}>
-            <div style={{ fontFamily: "var(--font-head)", fontSize: 20, fontWeight: 800, color: "var(--neon-blue)" }}>{s.value}</div>
+            <div style={{ fontFamily: "var(--font-head)", fontSize: 20, fontWeight: 800, color: s.label === "Peak" ? "var(--gold)" : "var(--purple-light)" }}>{s.value}</div>
             <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>{s.label}</div>
           </div>
         ))}

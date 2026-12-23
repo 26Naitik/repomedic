@@ -49,7 +49,7 @@ export default function Dashboard({ data, onReset, onRetryCommitActivity, commit
             </h1>
           </div>
 
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button className="btn-ghost" onClick={handleExport} style={{ fontSize: 13 }}>
               <Download size={14} />
               Export JSON
@@ -75,12 +75,12 @@ export default function Dashboard({ data, onReset, onRetryCommitActivity, commit
           style={{
             display: "inline-flex", alignItems: "center", gap: 8,
             padding: "7px 16px", borderRadius: 100,
-            background: "rgba(142,160,109,0.08)",
-            border: "1px solid rgba(142,160,109,0.2)",
-            marginBottom: 20, fontSize: 12, color: "var(--neon-green)", fontWeight: 600,
+            background: "var(--purple-bg)",
+            border: "1px solid var(--purple-border)",
+            marginBottom: 20, fontSize: 12, color: "var(--purple-light)", fontWeight: 600,
           }}
         >
-          <span style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--neon-green)", display: "inline-block" }} />
+          <span style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--status-success)", display: "inline-block" }} />
           Live GitHub API metadata · Unmeasured diagnostics explicitly marked
         </motion.div>
 

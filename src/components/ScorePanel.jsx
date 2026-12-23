@@ -697,9 +697,9 @@ export default function ScorePanel({ data }) {
               <span
                 className="badge"
                 style={{
-                  background: "rgba(244,197,66,0.08)",
-                  color: "var(--neon-purple)",
-                  border: "1px solid rgba(244,197,66,0.2)",
+                  background: "var(--purple-bg)",
+                  color: "var(--purple-light)",
+                  border: "1px solid var(--purple-border)",
                   fontFamily: "var(--font-mono)",
                   textTransform: "none",
                 }}
@@ -876,7 +876,7 @@ export default function ScorePanel({ data }) {
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", minWidth: 0 }}>
-            <Info size={16} color="var(--neon-purple)" aria-hidden="true" />
+            <Info size={16} color="var(--gold)" aria-hidden="true" />
             <span style={{ fontFamily: "var(--font-head)", fontSize: 14, fontWeight: 700 }}>
               How this is calculated
             </span>
@@ -892,7 +892,7 @@ export default function ScorePanel({ data }) {
               gap: 6,
               fontSize: 12,
               fontWeight: 600,
-              color: "var(--text-secondary)",
+              color: showBreakdown ? "var(--gold)" : "var(--purple-light)",
             }}
           >
             {showBreakdown ? "Hide breakdown" : "Show breakdown"}

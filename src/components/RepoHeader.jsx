@@ -20,7 +20,7 @@ export default function RepoHeader({ data }) {
       <div style={{
         position: "absolute", top: 0, right: 0,
         width: 320, height: 220,
-        background: "radial-gradient(ellipse at top right, rgba(244,197,66,0.08) 0%, transparent 72%)",
+        background: "radial-gradient(ellipse at top right, rgba(142,122,168,0.14) 0%, transparent 72%)",
         pointerEvents: "none",
       }} />
 
@@ -33,7 +33,7 @@ export default function RepoHeader({ data }) {
             alt={data.ownerLogin}
             style={{
               width: 56, height: 56, borderRadius: 14,
-              border: "2px solid rgba(244,197,66,0.24)",
+              border: "2px solid var(--purple-border)",
               objectFit: "cover",
               boxShadow: "0 12px 20px rgba(0,0,0,0.28)",
             }}
@@ -52,9 +52,9 @@ export default function RepoHeader({ data }) {
         </div>
 
         {/* Name + description */}
-        <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ flex: "1 1 220px", minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 6 }}>
-            <h2 style={{ fontFamily: "var(--font-head)", fontSize: 22, fontWeight: 800, margin: 0 }}>
+            <h2 style={{ fontFamily: "var(--font-head)", fontSize: 22, fontWeight: 800, margin: 0, wordBreak: "break-word" }}>
               {data.repoName}
             </h2>
             <a
@@ -109,7 +109,7 @@ export default function RepoHeader({ data }) {
       {/* Stats grid */}
       <div style={{ display: "flex", gap: 0, flexWrap: "wrap" }}>
         {[
-          { icon: <Star size={14} />,        value: fmt(data.stars),       label: "Stars",       color: "#D4A514" },
+          { icon: <Star size={14} />,        value: fmt(data.stars),       label: "Stars",       color: "var(--gold)" },
           { icon: <GitFork size={14} />,     value: fmt(data.forks),       label: "Forks",       color: "var(--neon-cyan)" },
           { icon: <Eye size={14} />,         value: fmt(data.watchers),    label: "Watchers",    color: "var(--neon-blue)" },
           { icon: <AlertCircle size={14} />, value: fmt(data.openIssues),  label: "Open Issues", color: "var(--neon-orange)" },
@@ -144,11 +144,11 @@ export default function RepoHeader({ data }) {
         <div style={{
           marginTop: 18,
           padding: "14px 18px",
-          background: "rgba(244,197,66,0.05)",
-          border: "1px solid rgba(244,197,66,0.12)",
+          background: "var(--purple-bg)",
+          border: "1px solid var(--purple-border)",
           borderRadius: 12,
         }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: "var(--neon-purple)", letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 7, display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: "var(--gold)", letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 7, display: "flex", alignItems: "center", gap: 6 }}>
             ✨ Smart Summary
           </div>
           <p style={{ fontSize: 13.5, color: "var(--text-secondary)", lineHeight: 1.65, margin: 0 }}>

@@ -136,17 +136,18 @@ export default function SmartSuggestions({ suggestions }) {
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <div style={{
             width: 32, height: 32, borderRadius: 8,
-            background: "rgba(244,197,66,0.12)",
+            background: "var(--purple-bg)",
+            border: "1px solid var(--purple-border)",
             display: "flex", alignItems: "center", justifyContent: "center",
           }}>
-            <Sparkles size={16} color="var(--neon-purple)" />
+            <Sparkles size={16} color="var(--gold)" />
           </div>
           <h3 style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>Smart Suggestions</h3>
           <span className="badge badge-purple">{suggestions.length} actions</span>
         </div>
 
         {/* Filter pills */}
-        <div style={{ display: "flex", gap: 6, background: "rgba(255,255,255,0.04)", borderRadius: 100, padding: 4 }}>
+        <div style={{ display: "flex", gap: 6, background: "rgba(255,255,255,0.03)", border: "1px solid var(--border-subtle)", borderRadius: 100, padding: 4 }}>
           {priorities.map(p => (
             <button
               key={p}
@@ -154,8 +155,8 @@ export default function SmartSuggestions({ suggestions }) {
               style={{
                 padding: "5px 14px", borderRadius: 100, border: "none", cursor: "pointer",
                 fontSize: 12, fontWeight: 600,
-                background: filter === p ? "rgba(244,197,66,0.14)" : "transparent",
-                color: filter === p ? "var(--neon-purple)" : "var(--text-muted)",
+                background: filter === p ? "var(--gold)" : "transparent",
+                color: filter === p ? "#141519" : "var(--text-muted)",
                 transition: "all 0.2s",
               }}
             >

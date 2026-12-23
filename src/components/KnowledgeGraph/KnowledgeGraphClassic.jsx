@@ -42,11 +42,11 @@ import { computeImpactAnalysis, detectCircularDeps, RISK_COLORS } from '../../se
 
 // ΓöÇΓöÇ Filter Configuration ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 const FILTER_DEFS = [
-  { key: 'file',        label: 'Files',        icon: <Code2 size={12} />,   color: '#7c6fff' },
-  { key: 'directory',   label: 'Directories',  icon: <Layers size={12} />,  color: '#22d3ee' },
-  { key: 'language',    label: 'Languages',    icon: <Cpu size={12} />,     color: '#3b82f6' },
-  { key: 'pattern',     label: 'Patterns',     icon: <GitMerge size={12} />,color: '#00ffa3' },
-  { key: 'contributor', label: 'Contributors', icon: <Users size={12} />,   color: '#ff9a3c' },
+  { key: 'file',        label: 'Files',        icon: <Code2 size={12} />,   color: '#A996C4' },
+  { key: 'directory',   label: 'Directories',  icon: <Layers size={12} />,  color: '#FFD43B' },
+  { key: 'language',    label: 'Languages',    icon: <Cpu size={12} />,     color: '#6FA8DC' },
+  { key: 'pattern',     label: 'Patterns',     icon: <GitMerge size={12} />,color: '#52C48A' },
+  { key: 'contributor', label: 'Contributors', icon: <Users size={12} />,   color: '#F0A842' },
 ];
 
 // ΓöÇΓöÇ Utility: filter nodes and related edges ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
@@ -93,12 +93,12 @@ function applyFilters(allNodes, allEdges, activeFilters, searchQuery) {
 function StatsBar({ stats }) {
   if (!stats) return null;
   const items = [
-    { label: 'Files',         value: stats.fileCount,        color: '#7c6fff' },
-    { label: 'Directories',   value: stats.directoryCount,   color: '#22d3ee' },
-    { label: 'Languages',     value: stats.languageCount,    color: '#3b82f6' },
-    { label: 'Patterns',      value: stats.patternCount,     color: '#00ffa3' },
-    { label: 'Total edges',   value: stats.totalEdges,       color: '#8b8ca8' },
-    { label: 'High risk',     value: stats.riskDistribution?.HIGH || 0, color: '#ff5078' },
+    { label: 'Files',         value: stats.fileCount,        color: '#A996C4' },
+    { label: 'Directories',   value: stats.directoryCount,   color: '#FFD43B' },
+    { label: 'Languages',     value: stats.languageCount,    color: '#6FA8DC' },
+    { label: 'Patterns',      value: stats.patternCount,     color: '#52C48A' },
+    { label: 'Total edges',   value: stats.totalEdges,       color: '#A0A2B1' },
+    { label: 'High risk',     value: stats.riskDistribution?.HIGH || 0, color: '#E56B6F' },
   ].filter(i => i.value > 0);
 
   return (
@@ -108,7 +108,7 @@ function StatsBar({ stats }) {
           <div style={{ fontFamily: 'var(--font-head)', fontSize: 15, fontWeight: 700, color: item.color }}>
             {item.value}
           </div>
-          <div style={{ fontSize: 9, color: '#4a4b65', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+          <div style={{ fontSize: 9, color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
             {item.label}
           </div>
         </div>
@@ -330,18 +330,18 @@ export default function KnowledgeGraph({ data }) {
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
           <div style={{
             width: 36, height: 36, borderRadius: 10, flexShrink: 0,
-            background: 'linear-gradient(135deg, rgba(124,111,255,0.2), rgba(34,211,238,0.15))',
-            border:     '1px solid rgba(124,111,255,0.3)',
+            background: 'var(--purple-bg)',
+            border:     '1px solid var(--purple-border)',
             display:    'flex', alignItems: 'center', justifyContent: 'center',
           }}>
-            <GitBranch size={18} color="var(--neon-cyan)" />
+            <GitBranch size={18} color="var(--gold)" />
           </div>
           <div>
             <h3 style={{ fontFamily: 'var(--font-head)', fontSize: 18, fontWeight: 700, margin: 0, lineHeight: 1.2 }}>
               Knowledge Graph
             </h3>
-            <div style={{ fontSize: 11, color: '#4a4b65', marginTop: 2 }}>
-              Structural dependency map ┬╖ Click nodes to explore ┬╖ Click directories to expand
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+              Structural dependency map · Click nodes to explore · Click directories to expand
             </div>
           </div>
 
@@ -349,8 +349,8 @@ export default function KnowledgeGraph({ data }) {
             {circularDeps.length > 0 && (
               <div style={{
                 display: 'flex', alignItems: 'center', gap: 5, padding: '5px 10px',
-                borderRadius: 100, background: 'rgba(255,80,120,0.1)', border: '1px solid rgba(255,80,120,0.3)',
-                fontSize: 11, fontWeight: 600, color: '#ff5078',
+                borderRadius: 100, background: 'rgba(229,107,111,0.12)', border: '1px solid rgba(229,107,111,0.32)',
+                fontSize: 11, fontWeight: 600, color: 'var(--status-danger)',
               }}>
                 <AlertTriangle size={11} />
                 {circularDeps.length} circular dep{circularDeps.length !== 1 ? 's' : ''}
@@ -358,22 +358,22 @@ export default function KnowledgeGraph({ data }) {
             )}
             <span style={{
               display: 'flex', alignItems: 'center', gap: 5, padding: '5px 10px',
-              borderRadius: 100, background: 'rgba(0,255,163,0.07)', border: '1px solid rgba(0,255,163,0.2)',
-              fontSize: 11, fontWeight: 600, color: '#00ffa3',
+              borderRadius: 100, background: 'var(--purple-bg)', border: '1px solid var(--purple-border)',
+              fontSize: 11, fontWeight: 600, color: 'var(--purple-light)',
             }}>
-              <span style={{ width: 5, height: 5, borderRadius: '50%', background: '#00ffa3', boxShadow: '0 0 6px #00ffa3' }} />
+              <span style={{ width: 5, height: 5, borderRadius: '50%', background: 'var(--status-success)', boxShadow: '0 0 6px var(--status-success)' }} />
               Structural Analysis
             </span>
             <button
               onClick={() => setIsMinimized(p => !p)}
               style={{
-                background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)',
+                background: 'var(--bg-elevated)', border: '1px solid var(--border-subtle)',
                 borderRadius: 8, padding: '6px 10px', cursor: 'pointer',
-                color: '#8b8ca8', fontSize: 12, display: 'flex', alignItems: 'center', gap: 4,
+                color: 'var(--text-secondary)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 4,
                 transition: 'all 0.2s',
               }}
-              onMouseEnter={e => { e.currentTarget.style.background = 'rgba(255,255,255,0.09)'; e.currentTarget.style.color = '#f0f0ff'; }}
-              onMouseLeave={e => { e.currentTarget.style.background = 'rgba(255,255,255,0.05)'; e.currentTarget.style.color = '#8b8ca8'; }}
+              onMouseEnter={e => { e.currentTarget.style.background = 'var(--purple-bg)'; e.currentTarget.style.color = 'var(--text-primary)'; e.currentTarget.style.borderColor = 'var(--purple-border)'; }}
+              onMouseLeave={e => { e.currentTarget.style.background = 'var(--bg-elevated)'; e.currentTarget.style.color = 'var(--text-secondary)'; e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
             >
               {isMinimized ? <Eye size={13} /> : <EyeOff size={13} />}
               {isMinimized ? 'Show' : 'Minimize'}
@@ -393,36 +393,36 @@ export default function KnowledgeGraph({ data }) {
             exit={{ height: 0, opacity: 0 }}
             transition={{ duration: 0.3 }}
           >
-            {/* ΓöÇΓöÇ Toolbar ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ */}
+            {/* ── Toolbar ───────────────────────────────────────────────── */}
             <div style={{
               padding:      '12px 28px',
-              borderBottom: '1px solid rgba(255,255,255,0.05)',
+              borderBottom: '1px solid var(--border-subtle)',
               display:      'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
             }}>
               {/* Search */}
               <div style={{
                 display:    'flex', alignItems: 'center', gap: 8,
-                background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.1)',
+                background: 'rgba(20,21,25,0.75)', border: '1px solid var(--border-subtle)',
                 borderRadius: 8, padding: '7px 12px', flex: '1 1 200px', maxWidth: 280,
                 transition: 'all 0.2s',
               }}
-                onFocus={e => e.currentTarget.style.borderColor = 'rgba(124,111,255,0.5)'}
-                onBlur={e  => e.currentTarget.style.borderColor = 'rgba(255,255,255,0.1)'}
+                onFocus={e => e.currentTarget.style.borderColor = 'var(--gold-border)'}
+                onBlur={e  => e.currentTarget.style.borderColor = 'var(--border-subtle)'}
               >
-                <Search size={13} color="#4a4b65" style={{ flexShrink: 0 }} />
+                <Search size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
                 <input
                   type="text"
-                  placeholder="Search files, pathsΓÇª"
+                  placeholder="Search files, paths…"
                   value={searchQuery}
                   onChange={e => setSearchQuery(e.target.value)}
                   style={{
                     background: 'none', border: 'none', outline: 'none', flex: 1,
                     fontFamily: 'var(--font-mono)', fontSize: 12,
-                    color: '#f0f0ff', caretColor: '#7c6fff',
+                    color: 'var(--text-primary)', caretColor: 'var(--gold)',
                   }}
                 />
                 {searchQuery && (
-                  <button onClick={() => setSearchQuery('')} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#4a4b65', display: 'flex', padding: 0 }}>
+                  <button onClick={() => setSearchQuery('')} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', display: 'flex', padding: 0 }}>
                     <X size={12} />
                   </button>
                 )}
@@ -430,7 +430,7 @@ export default function KnowledgeGraph({ data }) {
 
               {/* Filter pills */}
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                <span style={{ fontSize: 11, color: '#4a4b65', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
                   <Filter size={11} /> Show:
                 </span>
                 {FILTER_DEFS.map(f => {
@@ -444,8 +444,8 @@ export default function KnowledgeGraph({ data }) {
                         padding:      '5px 11px', borderRadius: 100, cursor: 'pointer',
                         fontSize:     11, fontWeight: 600,
                         background:   active ? f.color + '20' : 'rgba(255,255,255,0.03)',
-                        border:       `1px solid ${active ? f.color + '55' : 'rgba(255,255,255,0.08)'}`,
-                        color:        active ? f.color : '#4a4b65',
+                        border:       `1px solid ${active ? f.color + '55' : 'var(--border-subtle)'}`,
+                        color:        active ? f.color : 'var(--text-muted)',
                         transition:   'all 0.2s',
                       }}
                     >
@@ -456,20 +456,20 @@ export default function KnowledgeGraph({ data }) {
               </div>
 
               {/* Risk legend */}
-              <div style={{ marginLeft: 'auto', display: 'flex', gap: 10, alignItems: 'center' }}>
+              <div style={{ marginLeft: 'auto', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                 {legendItems.map(item => (
                   <div key={item.label} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     <span style={{
                       width: 7, height: 7, borderRadius: '50%',
                       background: item.color, boxShadow: `0 0 5px ${item.color}`,
                     }} />
-                    <span style={{ fontSize: 10, color: '#4a4b65', fontWeight: 500 }}>{item.label}</span>
+                    <span style={{ fontSize: 10, color: 'var(--text-muted)', fontWeight: 500 }}>{item.label}</span>
                   </div>
                 ))}
               </div>
             </div>
 
-            {/* ΓöÇΓöÇ Graph canvas ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ */}
+            {/* ── Graph canvas ───────────────────────────────────────────── */}
             <div style={{ position: 'relative', height: 600 }}>
               <ReactFlow
                 nodes={highlightedNodes}
@@ -496,10 +496,10 @@ export default function KnowledgeGraph({ data }) {
                 />
                 <Controls
                   style={{
-                    background:   'rgba(15,15,26,0.9)',
-                    border:       '1px solid rgba(255,255,255,0.1)',
+                    background:   'rgba(28,29,36,0.94)',
+                    border:       '1px solid var(--purple-border)',
                     borderRadius: 10,
-                    boxShadow:    '0 4px 16px rgba(0,0,0,0.5)',
+                    boxShadow:    '0 6px 18px rgba(0,0,0,0.45)',
                     bottom:       60,
                     left:         16,
                   }}
@@ -507,33 +507,33 @@ export default function KnowledgeGraph({ data }) {
                 />
                 <MiniMap
                   style={{
-                    background:   'rgba(10,10,20,0.92)',
-                    border:       '1px solid rgba(255,255,255,0.1)',
+                    background:   'rgba(20,21,25,0.94)',
+                    border:       '1px solid var(--purple-border)',
                     borderRadius: 10,
                   }}
                   nodeColor={n => {
-                    if (n.type === 'repoRoot')    return '#7c6fff';
-                    if (n.type === 'directory')   return '#22d3ee';
-                    if (n.type === 'file')        return RISK_COLORS[n.data?.riskLevel] || '#4a4b65';
-                    if (n.type === 'language')    return n.data?.color || '#3b82f6';
-                    if (n.type === 'pattern')     return n.data?.color || '#00ffa3';
-                    if (n.type === 'contributor') return '#ff9a3c';
-                    return '#4a4b65';
+                    if (n.type === 'repoRoot')    return '#FFD43B';
+                    if (n.type === 'directory')   return '#A996C4';
+                    if (n.type === 'file')        return RISK_COLORS[n.data?.riskLevel] || '#858796';
+                    if (n.type === 'language')    return n.data?.color || '#6FA8DC';
+                    if (n.type === 'pattern')     return n.data?.color || '#52C48A';
+                    if (n.type === 'contributor') return '#F0A842';
+                    return '#858796';
                   }}
-                  maskColor="rgba(0,0,0,0.65)"
+                  maskColor="rgba(14,15,18,0.68)"
                 />
 
                 {/* Circular deps notice */}
                 {circularDeps.length > 0 && (
                   <Panel position="top-center">
                     <div style={{
-                      background:   'rgba(255,80,120,0.12)', border: '1px solid rgba(255,80,120,0.35)',
-                      borderRadius: 10, padding: '8px 14px', fontSize: 11, color: '#ff5078',
+                      background:   'rgba(229,107,111,0.14)', border: '1px solid rgba(229,107,111,0.38)',
+                      borderRadius: 10, padding: '8px 14px', fontSize: 11, color: '#E56B6F',
                       display:      'flex', alignItems: 'center', gap: 6, fontWeight: 600,
                       backdropFilter: 'blur(12px)',
                     }}>
                       <AlertTriangle size={12} />
-                      Circular dependency detected: {circularDeps[0].nodeA.split('/').pop()} Γåö {circularDeps[0].nodeB.split('/').pop()}
+                      Circular dependency detected: {circularDeps[0].nodeA.split('/').pop()} ↔ {circularDeps[0].nodeB.split('/').pop()}
                       {circularDeps.length > 1 && ` (+${circularDeps.length - 1} more)`}
                     </div>
                   </Panel>
@@ -543,8 +543,8 @@ export default function KnowledgeGraph({ data }) {
                 {highlightedNodes.filter(n => !n.hidden).length <= 1 && (
                   <Panel position="top-center">
                     <div style={{
-                      background:   'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)',
-                      borderRadius: 10, padding: '10px 16px', fontSize: 12, color: '#8b8ca8',
+                      background:   'rgba(28,29,36,0.92)', border: '1px solid var(--purple-border)',
+                      borderRadius: 10, padding: '10px 16px', fontSize: 12, color: 'var(--text-secondary)',
                       display:      'flex', alignItems: 'center', gap: 6,
                       backdropFilter: 'blur(12px)',
                     }}>
@@ -561,25 +561,25 @@ export default function KnowledgeGraph({ data }) {
               )}
             </div>
 
-            {/* ΓöÇΓöÇ Footer note ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ */}
+            {/* ── Footer note ────────────────────────────────────────────── */}
             <div style={{
               padding:    '10px 28px',
-              borderTop:  '1px solid rgba(255,255,255,0.05)',
+              borderTop:  '1px solid var(--border-subtle)',
               display:    'flex', alignItems: 'center', justifyContent: 'space-between',
               flexWrap:   'wrap', gap: 8,
             }}>
-              <div style={{ fontSize: 11, color: '#4a4b65', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
                 <Info size={11} />
-                Click directories to expand ┬╖ Click files for impact analysis ┬╖ Scroll to zoom ┬╖ Drag to pan
+                Click directories to expand · Click files for impact analysis · Scroll to zoom · Drag to pan
               </div>
               {stats?.totalFileCount > 0 && stats?.fileCount < stats?.totalFileCount && (
-                <div style={{ fontSize: 10, color: '#4a4b65' }}>
+                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
                   Showing {stats.fileCount} of {stats.totalFileCount} files (top by structural importance)
                 </div>
               )}
               {stats && !stats.hasFullTree && (
-                <div style={{ fontSize: 10, color: '#ff9a3c' }}>
-                  ΓÜá∩╕Å File tree not available for this repo ΓÇö showing high-level structure only
+                <div style={{ fontSize: 10, color: 'var(--status-warning)' }}>
+                  ⚠️ File tree not available for this repo — showing high-level structure only
                 </div>
               )}
             </div>

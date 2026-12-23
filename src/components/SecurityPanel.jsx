@@ -2,10 +2,10 @@ import { motion } from "framer-motion";
 import { Shield, AlertTriangle, CheckCircle2 } from "lucide-react";
 
 const SEVERITY_MAP = {
-  CRITICAL: { color: "#B85C5C", bg: "rgba(184,92,92,0.1)",  border: "rgba(184,92,92,0.22)",  label: "Critical" },
-  HIGH:     { color: "#C15B5B", bg: "rgba(193,91,91,0.09)", border: "rgba(193,91,91,0.2)", label: "High"     },
-  MEDIUM:   { color: "#C98B2B", bg: "rgba(201,139,43,0.1)", border: "rgba(201,139,43,0.2)", label: "Medium"   },
-  LOW:      { color: "#C9A94A", bg: "rgba(201,169,74,0.08)",border: "rgba(201,169,74,0.2)",  label: "Low"      },
+  CRITICAL: { color: "#E56B6F", bg: "rgba(229,107,111,0.12)", border: "rgba(229,107,111,0.26)", label: "Critical" },
+  HIGH:     { color: "#E56B6F", bg: "rgba(229,107,111,0.1)",  border: "rgba(229,107,111,0.22)", label: "High"     },
+  MEDIUM:   { color: "#F0A842", bg: "rgba(240,168,66,0.1)",   border: "rgba(240,168,66,0.24)",  label: "Medium"   },
+  LOW:      { color: "#FFD43B", bg: "rgba(255,212,59,0.09)",  border: "rgba(255,212,59,0.22)",  label: "Low"      },
 };
 
 export default function SecurityPanel({ vulnerabilities = [], scanStatus = "not_scanned" }) {
@@ -26,11 +26,12 @@ export default function SecurityPanel({ vulnerabilities = [], scanStatus = "not_
         <div style={{
           width: 32, height: 32, borderRadius: 8,
           background: !isScanned
-            ? "rgba(255,255,255,0.05)"
-            : hasCritical ? "rgba(184,92,92,0.12)" : "rgba(142,160,109,0.1)",
+            ? "var(--purple-bg)"
+            : hasCritical ? "rgba(229,107,111,0.12)" : "rgba(82,196,138,0.12)",
+          border: !isScanned ? "1px solid var(--purple-border)" : "1px solid transparent",
           display: "flex", alignItems: "center", justifyContent: "center",
         }}>
-          <Shield size={16} color={!isScanned ? "var(--text-muted)" : hasCritical ? "var(--neon-red)" : "var(--neon-green)"} />
+          <Shield size={16} color={!isScanned ? "var(--purple-light)" : hasCritical ? "var(--neon-red)" : "var(--neon-green)"} />
         </div>
         <h3 style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>
           Dependency Vulnerabilities

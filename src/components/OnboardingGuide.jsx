@@ -46,9 +46,10 @@ export default function OnboardingGuide() {
           position: "relative",
           borderRadius: 20,
           overflow: "hidden",
-          background: "linear-gradient(135deg, rgba(244,197,66,0.08) 0%, rgba(255,255,255,0.02) 60%, rgba(255,255,255,0.015) 100%)",
-          border: "1px solid rgba(244,197,66,0.16)",
-          padding: "28px 32px",
+          background: "linear-gradient(145deg, rgba(28, 29, 36, 0.96) 0%, rgba(24, 26, 33, 0.98) 100%)",
+          border: "1px solid var(--purple-border)",
+          boxShadow: "var(--shadow-card)",
+          padding: "28px 28px",
           marginBottom: 40,
         }}
       >
@@ -56,23 +57,24 @@ export default function OnboardingGuide() {
         <div style={{
           position: "absolute", right: -60, top: -60,
           width: 300, height: 300,
-          background: "radial-gradient(circle, rgba(244,197,66,0.08) 0%, transparent 72%)",
+          background: "radial-gradient(circle, rgba(142,122,168,0.16) 0%, transparent 72%)",
           pointerEvents: "none",
         }} />
 
         {/* Close button */}
         <button
+          type="button"
           onClick={() => setVisible(false)}
           style={{
             position: "absolute", top: 16, right: 16,
-            background: "rgba(255,255,255,0.04)", border: "1px solid rgba(244,197,66,0.12)",
+            background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)",
             borderRadius: 8, width: 28, height: 28,
             display: "flex", alignItems: "center", justifyContent: "center",
             cursor: "pointer", color: "var(--text-muted)",
             transition: "all 0.2s",
           }}
-          onMouseEnter={e => { e.currentTarget.style.background = "rgba(244,197,66,0.06)"; }}
-          onMouseLeave={e => { e.currentTarget.style.background = "rgba(255,255,255,0.04)"; }}
+          onMouseEnter={e => { e.currentTarget.style.background = "var(--purple-bg)"; e.currentTarget.style.color = "var(--text-primary)"; }}
+          onMouseLeave={e => { e.currentTarget.style.background = "rgba(255,255,255,0.04)"; e.currentTarget.style.color = "var(--text-muted)"; }}
           aria-label="Dismiss onboarding guide"
         >
           <X size={14} />
@@ -81,17 +83,18 @@ export default function OnboardingGuide() {
         {/* Header */}
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 24 }}>
           <div style={{
-            width: 32, height: 32, borderRadius: 8,
-            background: "rgba(244,197,66,0.12)",
+            width: 34, height: 34, borderRadius: 9,
+            background: "var(--purple-bg)",
+            border: "1px solid var(--purple-border)",
             display: "flex", alignItems: "center", justifyContent: "center",
           }}>
-            <BookOpen size={16} color="var(--neon-purple)" />
+            <BookOpen size={16} color="var(--purple-soft)" />
           </div>
           <div>
             <h3 style={{ fontFamily: "var(--font-head)", fontSize: 17, fontWeight: 700, lineHeight: 1 }}>
               Getting Started with RepoMedic
             </h3>
-            <p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 3 }}>4-step quick guide</p>
+            <p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>4-step quick guide</p>
           </div>
         </div>
 
@@ -107,8 +110,8 @@ export default function OnboardingGuide() {
               style={{
                 padding: "16px",
                 borderRadius: 14,
-                background: activeStep === i ? "rgba(244,197,66,0.08)" : "rgba(255,255,255,0.02)",
-                border: `1px solid ${activeStep === i ? "rgba(244,197,66,0.22)" : "rgba(244,197,66,0.08)"}`,
+                background: activeStep === i ? "rgba(142,122,168,0.12)" : "rgba(20,21,25,0.55)",
+                border: `1px solid ${activeStep === i ? "var(--gold-border)" : "var(--border)"}`,
                 cursor: "pointer",
                 transition: "all 0.2s",
               }}
@@ -117,15 +120,15 @@ export default function OnboardingGuide() {
               <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
                 <div style={{
                   width: 28, height: 28, borderRadius: 8, fontSize: 14,
-                  background: activeStep === i ? "rgba(244,197,66,0.16)" : "rgba(255,255,255,0.05)",
+                  background: activeStep === i ? "var(--gold-bg)" : "rgba(255,255,255,0.05)",
                   display: "flex", alignItems: "center", justifyContent: "center",
                 }}>
                   {s.icon}
                 </div>
                 <div style={{
-                  width: 20, height: 20, borderRadius: "50%", fontSize: 11, fontWeight: 700,
-                  background: activeStep === i ? "var(--neon-purple)" : "rgba(255,255,255,0.08)",
-                  color: activeStep === i ? "#fff" : "var(--text-muted)",
+                  width: 22, height: 22, borderRadius: "50%", fontSize: 11, fontWeight: 800,
+                  background: activeStep === i ? "var(--gold)" : "rgba(255,255,255,0.08)",
+                  color: activeStep === i ? "var(--gold-ink)" : "var(--text-muted)",
                   display: "flex", alignItems: "center", justifyContent: "center",
                   marginLeft: "auto",
                 }}>

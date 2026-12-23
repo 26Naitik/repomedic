@@ -20,8 +20,8 @@ export default function ArchitectureOverview({ architecture }) {
     >
       {/* Header */}
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 24, flexWrap: "wrap" }}>
-        <div style={{ width: 32, height: 32, borderRadius: 8, background: "rgba(244,197,66,0.12)", display: "flex", alignItems: "center", justifyContent: "center" }}>
-          <GitBranch size={16} color="var(--neon-cyan)" />
+        <div style={{ width: 32, height: 32, borderRadius: 8, background: "var(--purple-bg)", border: "1px solid var(--purple-border)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+          <GitBranch size={16} color="var(--purple-light)" />
         </div>
         <h3 style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>Architecture Overview</h3>
         <div style={{ marginLeft: "auto", display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -65,18 +65,18 @@ export default function ArchitectureOverview({ architecture }) {
               style={{
                 display: "flex", alignItems: "center", gap: 5,
                 padding: "6px 14px", borderRadius: 100,
-                background: active ? `rgba(244,197,66,0.1)` : "rgba(255,255,255,0.03)",
-                border: `1px solid ${active ? "rgba(244,197,66,0.26)" : "rgba(244,197,66,0.1)"}`,
+                background: active ? "var(--purple-bg)" : "rgba(255,255,255,0.025)",
+                border: `1px solid ${active ? "var(--purple-border)" : "var(--border-subtle)"}`,
                 fontSize: 12, fontWeight: 600,
-                color: active ? "var(--neon-purple)" : "var(--text-muted)",
+                color: active ? "var(--text-primary)" : "var(--text-muted)",
                 transition: "all 0.2s",
               }}
             >
-              {f.icon}
+              <span style={{ color: active ? "var(--gold)" : "var(--text-muted)", display: "inline-flex" }}>{f.icon}</span>
               {f.label}
               <span style={{
                 width: 6, height: 6, borderRadius: "50%",
-                background: active ? "var(--neon-green)" : "rgba(255,255,255,0.15)",
+                background: active ? "var(--status-success)" : "rgba(255,255,255,0.15)",
                 marginLeft: 2,
               }} />
             </motion.div>
@@ -102,13 +102,13 @@ export default function ArchitectureOverview({ architecture }) {
                     display: "flex", alignItems: "center", gap: 10,
                     padding: "9px 14px", borderRadius: 10,
                     background: "rgba(255,255,255,0.02)",
-                    border: "1px solid rgba(244,197,66,0.08)",
+                    border: "1px solid var(--border-subtle)",
                     transition: "all 0.2s", cursor: "default",
                   }}
-                  onMouseEnter={e => { e.currentTarget.style.background = "rgba(244,197,66,0.05)"; e.currentTarget.style.borderColor = "rgba(244,197,66,0.18)"; }}
-                  onMouseLeave={e => { e.currentTarget.style.background = "rgba(255,255,255,0.02)"; e.currentTarget.style.borderColor = "rgba(244,197,66,0.08)"; }}
+                  onMouseEnter={e => { e.currentTarget.style.background = "var(--purple-bg)"; e.currentTarget.style.borderColor = "var(--purple-border)"; }}
+                  onMouseLeave={e => { e.currentTarget.style.background = "rgba(255,255,255,0.02)"; e.currentTarget.style.borderColor = "var(--border-subtle)"; }}
                 >
-                  <Terminal size={13} color="var(--neon-cyan)" style={{ flexShrink: 0 }} />
+                  <Terminal size={13} color="var(--purple-light)" style={{ flexShrink: 0 }} />
                   <span style={{ fontFamily: "var(--font-mono)", fontSize: 13, color: "var(--text-primary)", fontWeight: 500 }}>
                     {dir}/
                   </span>
@@ -147,7 +147,7 @@ export default function ArchitectureOverview({ architecture }) {
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ delay: i * 0.07 + 0.3 }}
-                  style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "10px 14px", borderRadius: 10, background: "rgba(142,160,109,0.05)", border: "1px solid rgba(142,160,109,0.15)" }}
+                  style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "10px 14px", borderRadius: 10, background: "rgba(82,196,138,0.06)", border: "1px solid rgba(82,196,138,0.18)" }}
                 >
                   <div style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--neon-green)", marginTop: 5, flexShrink: 0 }} />
                   <span style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.5 }}>{s}</span>
@@ -167,7 +167,7 @@ export default function ArchitectureOverview({ architecture }) {
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ delay: i * 0.07 + 0.5 }}
-                  style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "10px 14px", borderRadius: 10, background: "rgba(201,139,43,0.05)", border: "1px solid rgba(201,139,43,0.15)" }}
+                  style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "10px 14px", borderRadius: 10, background: "rgba(240,168,66,0.06)", border: "1px solid rgba(240,168,66,0.18)" }}
                 >
                   <div style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--neon-orange)", marginTop: 5, flexShrink: 0 }} />
                   <span style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.5 }}>{c}</span>

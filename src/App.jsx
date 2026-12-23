@@ -8,7 +8,6 @@ import OnboardingGuide from "./components/OnboardingGuide";
 import ErrorScreen from "./components/ErrorScreen";
 import { parseGitHubUrl, analyzeRepo, fetchCommitActivity, GHError } from "./services/githubApi";
 import { buildAnalysis } from "./services/repoInsights";
-import { theme } from "./theme";
 
 // App state machine: "idle" | "loading" | "results" | "error"
 function formatRetryTiming(rateLimit) {
@@ -270,21 +269,21 @@ function FeatureGrid() {
         </p>
       </motion.div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))", gap: 16 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gap: 16 }}>
         {FEATURES.map((f, i) => (
           <motion.div
             key={f.title}
-            initial={{ opacity: 0, y: 24 }}
+            initial={{ opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
             viewport={{ once: true }}
-            transition={{ delay: i * 0.07 }}
+            transition={{ delay: i * 0.06 }}
             className="glass-card"
             style={{ padding: "24px" }}
           >
             <div style={{
               width: 44, height: 44, borderRadius: 12,
-              background: "rgba(244,197,66,0.08)",
-              border: "1px solid rgba(244,197,66,0.16)",
+              background: "var(--purple-bg)",
+              border: "1px solid var(--purple-border)",
               display: "flex", alignItems: "center", justifyContent: "center",
               fontSize: 20, marginBottom: 14,
             }}>
@@ -304,10 +303,10 @@ function FeatureGrid() {
 // ── Footer ──────────────────────────────────────────────────────────────────
 function Footer() {
   return (
-    <footer style={{ borderTop: `1px solid ${theme.colors.border}`, padding: "28px 0", background: "rgba(10,10,10,0.72)" }}>
+    <footer style={{ borderTop: "1px solid var(--purple-border)", padding: "28px 0", background: "rgba(20, 21, 25, 0.86)", marginTop: "auto" }}>
       <div className="container" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <div style={{ fontFamily: "var(--font-head)", fontWeight: 700, fontSize: 15, background: "var(--gradient-primary)", WebkitBackgroundClip: "text", backgroundClip: "text", WebkitTextFillColor: "transparent" }}>
+          <div style={{ fontFamily: "var(--font-head)", fontWeight: 800, fontSize: 15, color: "var(--gold)" }}>
             RepoMedic
           </div>
           <span style={{ fontSize: 12, color: "var(--text-muted)" }}>— Repository Health Dashboard</span>
