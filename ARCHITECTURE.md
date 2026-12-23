@@ -1,378 +1,196 @@
-# RepoMedic - Architecture Overview
+# RepoMedic — Architecture Overview
 
 ## 📋 Project Summary
 
-**RepoMedic** is a client-side React application that analyzes GitHub repositories and provides smart health diagnostics, security assessments, and actionable recommendations. The application fetches live data from the GitHub public API and generates comprehensive reports entirely client-side without requiring backend infrastructure.
+**RepoMedic** is a client-side React SPA for inspecting public GitHub repositories. It fetches live metadata directly from the GitHub REST API, computes versioned deterministic scores (`v1.0`), detects repository hygiene and architecture signals heuristically, and renders an interactive structural Knowledge Graph — while explicitly separating verified facts, heuristic inferences, and unmeasured diagnostics.
 
-## 🏗️ Architecture Pattern
+See [docs/EVIDENCE_LEVELS.md](docs/EVIDENCE_LEVELS.md) for the telemetry trust contract and [AGENTS.md](AGENTS.md) for development rules.
 
-**Type:** Single Page Application (SPA)  
-**Pattern:** Component-driven, Feature-based  
-**Rendering:** Client-side only (CSR)  
-**State Management:** React hooks (useState)  
-**Build Tool:** Vite  
-**Styling:** Tailwind CSS v4 + Custom CSS variables
+---
+
+## 🏗️ Tech Stack & Pattern
+
+- **Type:** Client-Side Single Page Application (SPA)
+- **Framework:** React 19 (`useState` state machine) + Vite 8
+- **Styling:** Tailwind CSS 4 (`@tailwindcss/vite`) + custom CSS tokens (`src/theme.js`, `src/index.css`) using Charcoal, Dusty Purple, and Highlighter Gold
+- **Graph Visualization:** `@xyflow/react` 12 (lazy-loaded via `React.lazy` + `Suspense`)
+- **Animations & Icons:** Framer Motion 12 + Lucide React
+- **Testing & CI:** Vitest 5 + React Testing Library + MSW 3 (`tests/*.test.{js,jsx}`), Node built-in `node:test` (`tests/*.test.mjs`), and GitHub Actions (`.github/workflows/ci.yml`)
+
+---
 
 ## 📐 System Architecture
 
 ```mermaid
 graph TB
-    User[User Browser] --> App[React App]
-    App --> GitHub[GitHub Public API]
-    App --> Analysis[RepoMedic Diagnostic Engine]
-    
-    subgraph "Frontend Layer"
-        App --> Router[State Machine]
-        Router --> Idle[Idle State]
-        Router --> Loading[Loading State]
-        Router --> Results[Results State]
-        Router --> Error[Error State]
+    User[User Browser] --> App[App.jsx State Machine]
+    App --> GitHub[GitHub REST API]
+    App --> Engine[Deterministic Analysis Pipeline]
+
+    subgraph "Frontend State Machine"
+        App --> Idle[idle: Landing / Hero]
+        App --> Loading[loading: 7-Step Progress]
+        App --> Results[results: Dashboard]
+        App --> Error[error: ErrorScreen]
     end
-    
-    subgraph "Service Layer"
-        GitHub --> Parser[URL Parser]
-        GitHub --> Fetcher[API Fetcher]
-        Analysis --> Scorer[Score Calculator]
-        Analysis --> Detector[Pattern Detector]
-        Analysis --> Generator[Suggestion Generator]
+
+    subgraph "Service Layer (src/services)"
+        GitHub --> API[githubApi.js: parseGitHubUrl, analyzeRepo, fetchCommitActivity]
+        Engine --> Insights[repoInsights.js: buildAnalysis]
+        Insights --> Scoring[scoring.js: computeScores v1.0 & detectRepoHygiene]
+        Insights --> Graph[graphBuilder.js: buildGraphData & impact analysis]
     end
-    
-    subgraph "Component Layer"
+
+    subgraph "Dashboard Views (src/components)"
         Results --> Dashboard
         Dashboard --> Header[RepoHeader]
         Dashboard --> Scores[ScorePanel]
+        Dashboard --> Commits[CommitActivity]
+        Dashboard --> Security[SecurityPanel]
         Dashboard --> Tech[TechStack]
-        Dashboard --> Arch[Architecture]
-        Dashboard --> Suggestions[Smart Suggestions]
-        Dashboard --> Security[Security Panel]
-        Dashboard --> Commits[Commit Activity]
+        Dashboard --> Arch[ArchitectureOverview]
+        Dashboard --> LazyKG[Suspense -> KnowledgeGraphClassic]
+        Dashboard --> Suggestions[SmartSuggestions]
     end
-```
-
-## 🗂️ Directory Structure
-
-```
-repomedic/
-├── public/                    # Static assets
-│   ├── favicon.svg
-│   ├── icons.svg
-│   ├── screenshots/          # High-fidelity dashboard previews
-│   └── assets/               # OG preview image & logos
-├── src/
-│   ├── main.jsx              # Application entry point
-│   ├── App.jsx               # Root component & state machine
-│   ├── index.css             # Global styles & CSS variables
-│   ├── App.css               # Component-specific styles
-│   ├── components/           # UI components (13 files)
-│   │   ├── Navbar.jsx
-│   │   ├── HeroSection.jsx
-│   │   ├── LoadingScreen.jsx
-│   │   ├── Dashboard.jsx
-│   │   ├── RepoHeader.jsx
-│   │   ├── ScorePanel.jsx
-│   │   ├── TechStack.jsx
-│   │   ├── ArchitectureOverview.jsx
-│   │   ├── SmartSuggestions.jsx
-│   │   ├── SecurityPanel.jsx
-│   │   ├── CommitActivity.jsx
-│   │   ├── OnboardingGuide.jsx
-│   │   └── ErrorScreen.jsx
-│   ├── services/             # Business logic layer
-│   │   ├── githubApi.js      # GitHub API integration
-│   │   └── repoInsights.js   # Smart analysis diagnostics
-│   ├── data/
-│   │   └── mockData.js       # Utility functions
-│   └── assets/               # Local icons & static images
-├── package.json
-├── vite.config.js
-├── eslint.config.js
-└── index.html
-```
-
-## 🔄 Application State Machine
-
-The application uses a simple state machine with four states:
-
-```mermaid
-stateDiagram-v2
-    [*] --> Idle
-    Idle --> Loading: User submits URL
-    Loading --> Results: Analysis complete
-    Loading --> Error: API failure
-    Results --> Idle: Reset
-    Error --> Idle: Reset
-    Error --> Loading: Retry
-```
-
-**States:**
-- **idle**: Landing page with hero section and onboarding
-- **loading**: Multi-step progress indicator (7 steps)
-- **results**: Dashboard with full analysis
-- **error**: Error screen with contextual messages
-
-## 🧩 Component Architecture
-
-### Core Components
-
-#### 1. **App.jsx** (Root Component)
-- **Responsibility**: State management, orchestration, routing
-- **State**: `state`, `repoUrl`, `analysis`, `error`, `loadingStep`
-- **Key Functions**:
-  - `handleAnalyze()`: Initiates repository analysis
-  - `handleReset()`: Returns to idle state
-- **Child Components**: Navbar, HeroSection, LoadingScreen, Dashboard, ErrorScreen
-
-#### 2. **Dashboard.jsx** (Results Container)
-- **Responsibility**: Layout and data distribution
-- **Features**: Export JSON, copy URL, refresh analysis
-- **Child Components**: 7 specialized panels
-
-### Presentation Components
-
-| Component | Purpose | Key Features |
-|-----------|---------|--------------|
-| **RepoHeader** | Repository metadata | Owner info, stats, badges |
-| **ScorePanel** | Health metrics | 5 score rings, risk gauge, complexity dots |
-| **TechStack** | Language breakdown | Color-coded cards, percentage bars |
-| **ArchitectureOverview** | Project structure | Pattern detection, strengths/concerns |
-| **SmartSuggestions** | Actionable recommendations | Priority-based, effort/impact matrix |
-| **SecurityPanel** | Vulnerability scan | CVE simulation, severity badges |
-| **CommitActivity** | Contribution trends | 12-week bar chart |
-
-### Utility Components
-
-- **Navbar**: Branding, reset button, and API token settings drawer
-- **HeroSection**: URL input, example repos, and floating robot mascot
-- **LoadingScreen**: 7-step progress animation
-- **OnboardingGuide**: Feature walkthrough
-- **ErrorScreen**: Contextual error handling with sad medical robot mascot
-
-## 🔌 Service Layer
-
-### 1. **githubApi.js** - GitHub Integration
-
-**Exports:**
-- `parseGitHubUrl(url)`: Extracts owner/repo from any GitHub URL or shorthand `owner/repo`
-- `analyzeRepo(owner, repo)`: Parallel API fetcher with Personal Access Token header support
-- `GHError`: Custom error class with status codes
-
-**API Endpoints Used:**
-```javascript
-GET /repos/{owner}/{repo}                    // Core metadata
-GET /repos/{owner}/{repo}/languages          // Language breakdown
-GET /repos/{owner}/{repo}/contributors       // Top 5 contributors
-GET /repos/{owner}/{repo}/commits            // Latest commit
-GET /repos/{owner}/{repo}/stats/commit_activity  // 52-week activity
-GET /repos/{owner}/{repo}/readme             // README content (base64)
-GET /repos/{owner}/{repo}/git/trees/HEAD?recursive=1  // File tree
-```
-
-**Error Handling:**
-- 404: Repository not found
-- 403/429: Rate limit exceeded (60 req/hr; bypassable via user PAT)
-- 500+: GitHub server errors
-- Offline detection
-
-### 2. **repoInsights.js** - Analysis Engine
-
-**Core Functions:**
-
-| Function | Purpose | Algorithm |
-|----------|---------|-----------|
-| `calcHealthScore()` | Overall health (40-99) | Stars + activity + docs + license |
-| `calcRiskScore()` | Risk level (5-85) | Staleness + issues + license |
-| `calcMaintainability()` | Code maintainability (35-98) | Size + language count + topics |
-| `calcSecurityScore()` | Security posture (30-97) | License + activity + issues |
-| `calcPerformanceScore()` | Performance estimate (45-99) | Seeded + popularity |
-| `analyzeArchitecture()` | Project structure | Pattern detection via file paths |
-| `generateSuggestions()` | Smart recommendations | Rule-based on missing features |
-| `generateVulns()` | CVE simulation | Seeded from pool based on activity |
-
-**Pattern Detection:**
-- Monorepo: `/packages/` or `/apps/` directories
-- Test suite: `/test/`, `/spec/`, `/__tests__/`, `/jest/`
-- CI/CD: `/.github/workflows/`, `/.circleci/`, `/.travis/`
-- Docker: `Dockerfile`, `docker-compose.yml`
-- Documentation: `/docs/` directory
-
-**Deterministic Seeded Engine:**
-- Uses FNV-1a hash seeding for consistent results
-- Same repository always produces same scores
-- Adds "realism" without true randomness, calculated entirely in the browser
-
-## 🎨 Styling Architecture
-
-### Design System
-
-**CSS Variables:**
-```css
---bg-base: #0a0a0f          /* Dark background */
---text-primary: #f0f0f5     /* Main text */
---text-secondary: #a0a0b0   /* Secondary text */
---text-muted: #606070       /* Muted text */
---neon-purple: #7c6fff      /* Primary accent */
---neon-cyan: #00d4ff        /* Secondary accent */
---neon-green: #00ffa3       /* Success/live indicator */
---gradient-primary: linear-gradient(135deg, #7c6fff, #00d4ff)
-```
-
-**Tailwind CSS v4:**
-- Utility-first approach
-- Custom integration via `@tailwindcss/vite`
-- Responsive breakpoints and layout grids
-
-**Custom Classes:**
-- `.glass-card`: Glassmorphism effect
-- `.gradient-text`: Gradient text fill
-- `.orb`: Background glow effects
-- `.btn-primary`, `.btn-ghost`: Button variants
-
-### Animation Strategy
-
-**Framer Motion:**
-- Page transitions: `AnimatePresence` with mode="wait"
-- Staggered reveals: `whileInView` with delays
-- Micro-interactions: Hover states, scale effects
-- Loading states: Pulse animations
-
-## 🔐 Security Considerations
-
-**Current Implementation:**
-- ✅ Client-side only (no backend attack surface)
-- ✅ Secure PAT storage (localStorage, never leaves browser)
-- ✅ Direct requests to api.github.com
-- ✅ No raw HTML injections (XSS-proof)
-
-**Limitations:**
-- ⚠️ Rate limited to 60 requests/hour (unauthenticated; bypassed via PAT)
-- ⚠️ Cannot access private repositories without OAuth scopes
-
-## 📊 Data Flow
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant App
-    participant GitHub
-    participant InsightsEngine
-    
-    User->>App: Enter GitHub URL / Shortcode
-    App->>App: parseGitHubUrl()
-    App->>GitHub: Parallel API calls (7 endpoints)
-    GitHub-->>App: Raw repository data
-    App->>InsightsEngine: buildAnalysis(rawData)
-    InsightsEngine->>InsightsEngine: Calculate scores
-    InsightsEngine->>InsightsEngine: Detect patterns
-    InsightsEngine->>InsightsEngine: Generate suggestions
-    InsightsEngine-->>App: Complete analysis object
-    App->>User: Render Dashboard
-```
-
-## 🚀 Build & Deployment
-
-**Development:**
-```bash
-npm run dev        # Vite dev server (port 5173)
-npm run lint       # ESLint check
-```
-
-**Production:**
-```bash
-npm run build      # Outputs to /dist
-npm run preview    # Preview production build
-```
-
-**Deployment Targets:**
-- ✅ Vercel (recommended)
-- ✅ Netlify
-- ✅ GitHub Pages
-
-## 📦 Dependencies
-
-### Production Dependencies
-| Package | Version | Purpose |
-|---------|---------|---------|
-| `react` | ^19.2.6 | UI framework |
-| `react-dom` | ^19.2.6 | DOM rendering |
-| `framer-motion` | ^12.38.0 | Animations |
-| `lucide-react` | ^1.16.0 | Icon library |
-| `tailwindcss` | ^4.3.0 | Utility CSS |
-| `@tailwindcss/vite` | ^4.3.0 | Vite integration |
-
-### Development Dependencies
-| Package | Version | Purpose |
-|---------|---------|---------|
-| `vite` | ^8.0.12 | Build tool |
-| `@vitejs/plugin-react` | ^6.0.1 | React support |
-| `eslint` | ^10.3.0 | Linting |
-| `@types/react` | ^19.2.14 | TypeScript types |
-
-## 🎯 Key Design Decisions
-
-### 1. **No Backend Required**
-- **Rationale**: Simplifies deployment, reduces costs, faster iteration
-- **Trade-off**: Limited to public repos, rate limits apply (mitigated via PAT settings drawer)
-
-### 2. **Seeded Engine**
-- **Rationale**: Consistent results, no API costs, instant analysis
-- **Trade-off**: Not true AI, patterns are rule-based
-
-### 3. **State Machine Pattern**
-- **Rationale**: Clear state transitions, predictable behavior
-- **Trade-off**: Less flexible than router-based navigation
-
-### 4. **Parallel API Calls**
-- **Rationale**: Faster analysis (all requests fire simultaneously)
-- **Trade-off**: Higher rate limit consumption
-
-## 🔮 Future Enhancements
-
-### Potential Improvements
-1. **Authentication**: GitHub OAuth for private repos + higher rate limits
-2. **Real CVE Scanning**: Integrate with Snyk, Dependabot, or NVD API
-3. **Caching**: LocalStorage for recent analyses
-4. **Comparison Mode**: Side-by-side repo comparison
-5. **Export Formats**: PDF reports, Markdown summaries
-6. **Historical Tracking**: Track score changes over time
-
-### Technical Debt
-- [ ] Add TypeScript for type safety
-- [ ] Implement proper error boundaries
-- [ ] Add unit tests (Jest/Vitest)
-- [ ] Add E2E tests (Playwright/Cypress)
-- [ ] Improve accessibility (ARIA labels, keyboard nav)
-
-## 📈 Performance Characteristics
-
-**Metrics:**
-- Initial load: ~150KB gzipped
-- Time to Interactive: <2s on 3G
-- API response time: 2-5s (depends on repo size)
-- Lighthouse score: 95+ (Performance, Accessibility, Best Practices)
-
-**Optimizations:**
-- Code splitting via Vite
-- Lazy loading for heavy components
-- Debounced search input
-- Memoized calculations
-
-## 🧪 Testing Strategy
-
-**Testing Structure:**
-```
-Unit Tests (Vitest)
-├── services/githubApi.test.js
-├── services/repoInsights.test.js
-└── utils/formatters.test.js
-
-Component Tests (React Testing Library)
-├── components/ScorePanel.test.jsx
-├── components/Dashboard.test.jsx
-└── components/ErrorScreen.test.jsx
 ```
 
 ---
 
-**Last Updated:** 2026-05-27  
-**Version:** 1.0.0  
-**Maintainer:** RepoMedic Team
+## 🗂️ Repository Directory Structure
+
+```text
+repomedic/
+├── .github/workflows/ci.yml            # CI: lint, node core tests, vitest, production build
+├── AGENTS.md                           # Non-negotiable product & engineering rules
+├── docs/
+│   └── EVIDENCE_LEVELS.md              # Telemetry classification (VERIFIED/STATIC/HEURISTIC/AI_HYPOTHESIS)
+├── public/                             # Static images, favicons, screenshots
+├── src/
+│   ├── main.jsx                        # Entry point
+│   ├── App.jsx                         # Root state machine ("idle" | "loading" | "results" | "error")
+│   ├── App.css                         # Legacy Vite starter styles (unused in main bundle)
+│   ├── index.css                       # Global design tokens, cards, badges, responsive rules, React Flow vars
+│   ├── theme.js                        # JS palette constants (Charcoal, Dusty Purple, Highlighter Gold)
+│   ├── data/
+│   │   └── mockData.js                 # UI priority badge color helper
+│   ├── services/
+│   │   ├── githubApi.js                # GitHub REST client, availability tracking, GHError classification
+│   │   ├── scoring.js                  # Deterministic Scoring v1.0 & shared detectRepoHygiene()
+│   │   ├── repoInsights.js             # buildAnalysis() orchestrator, architecture/suggestions/tech enrichment
+│   │   └── graphBuilder.js             # Structural Knowledge Graph & heuristic coupling builder
+│   └── components/
+│       ├── Navbar.jsx                  # Header navigation + PAT token settings modal
+│       ├── HeroSection.jsx             # Landing URL input, example pills, mascot, stats
+│       ├── OnboardingGuide.jsx         # 4-step walkthrough card
+│       ├── LoadingScreen.jsx           # Analysis step progress indicator
+│       ├── ErrorScreen.jsx             # Contextual GitHub error / rate-limit recovery UI
+│       ├── Dashboard.jsx               # Dashboard shell, JSON export, Suspense Knowledge Graph loader
+│       ├── RepoHeader.jsx              # Repo identity, metadata strip, Smart Summary
+│       ├── ScorePanel.jsx              # RiskGauge, Health Ring, Unmeasured Diagnostics, Breakdown Drawer
+│       ├── CommitActivity.jsx          # 12-week commit bar chart + HTTP 202 single manual retry
+│       ├── SecurityPanel.jsx           # Explicit "Not scanned yet" CVE placeholder (Phase 1 OSV target)
+│       ├── TechStack.jsx               # Language distribution cards & percentage bars
+│       ├── ArchitectureOverview.jsx    # Type/pattern detection, truncated tree disclosure, strengths/concerns
+│       ├── SmartSuggestions.jsx        # Filterable rule-based improvement suggestions
+│       └── KnowledgeGraph/
+│           ├── index.jsx               # Barrel export -> KnowledgeGraphClassic
+│           ├── KnowledgeGraphClassic.jsx # Interactive React Flow canvas, search/type filters, controls
+│           ├── nodeTypes.jsx           # Memoized custom React Flow node renderers
+│           ├── nodeTypesMap.js         # Shared NODE_TYPES registry (kept separate for Fast Refresh)
+│           └── ImpactPanel.jsx         # Selected-node slide-over heuristic coupling & dependency drawer
+├── tests/
+│   ├── setup.js                        # RTL/jsdom test setup & observer polyfills
+│   ├── scoring.test.mjs                # Node built-in scoring v1.0 unit suite
+│   ├── integration.test.mjs            # Node built-in API + analysis integration suite
+│   ├── parseGitHubUrl.test.js          # Vitest URL parsing unit tests
+│   ├── architectureAndScoring.test.js  # Vitest architecture & scoring parity tests
+│   ├── graphBuilder.test.js            # Vitest Knowledge Graph & cycle detection tests
+│   ├── githubApi.msw.test.js           # Vitest + MSW HTTP contract tests
+│   └── components.test.jsx             # React Testing Library UI truth/interaction tests
+├── package.json
+├── vite.config.js
+├── vitest.config.js
+└── eslint.config.js
+```
+
+---
+
+## 🔄 Data Flow & Availability Contract
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant App as App.jsx
+    participant API as githubApi.js
+    participant Insights as repoInsights.js + scoring.js
+    participant UI as Dashboard & ScorePanel
+
+    User->>App: Submit URL / owner/repo
+    App->>API: parseGitHubUrl() -> analyzeRepo(owner, repo)
+    API->>API: Parallel fetch (repo, languages, contributors, commits, activity, readme) + recursive tree
+    API-->>App: Raw payload + per-signal availability map & fileTreeState
+    App->>Insights: buildAnalysis(rawData, { nowMs })
+    Insights->>Insights: detectRepoHygiene() + computeScores() + buildGraphData()
+    Insights-->>App: Analysis object (scoringVersion: "v1.0", scoreStatus, scoreDetails)
+    App->>UI: Render Dashboard (lazy-load KnowledgeGraph chunk on demand)
+```
+
+---
+
+## 🔌 Service Modules
+
+### 1. `src/services/githubApi.js`
+- **`parseGitHubUrl(url)`:** Extracts `{ owner, repo }` from `owner/repo` shorthand, HTTPS/HTTP URLs, or SSH remotes.
+- **`analyzeRepo(owner, repo)`:** Fetches repository metadata, languages, contributors, latest commit, `stats/commit_activity`, README (base64 decoded), and `git/trees/HEAD?recursive=1`.
+  - Records explicit availability (`available`, `missing_404`, `empty_repo`, `unavailable`) so missing API responses are never converted to genuine zeroes.
+  - Distinguishes `fileTreeState`: `"complete"`, `"truncated"` (`tree.truncated === true`), and `"unavailable"`.
+  - Treats `HTTP 202` on `stats/commit_activity` as `computing_202` (`unavailable`) with zero automatic retries.
+- **`fetchCommitActivity(owner, repo)`:** Executes a single on-demand request triggered by the **Retry Commit Stats** button in `CommitActivity`.
+- **`classifyGitHubError(status, message, rateLimit)`:** Deterministically classifies `401`, `404`, `403`/`429` primary quota exhaustion (`remaining === 0`), explicit secondary throttling messages, `forbidden`, `rate_limit_unknown`, and `5xx`.
+
+### 2. `src/services/scoring.js` (`SCORING_VERSION = "v1.0"`)
+- **Health Score (`0–100`, higher is better):** Documentation (`30`: README `22` + description `8`), Engineering Hygiene (`40`: CI/CD `15` + Tests `15` + Docs `5` + Docker `5`), Commit Velocity (`20` over a fixed 12-week window with `< 4` active weeks confidence cap), and Project Clarity (`10`: topics `6` + homepage `4`). Returns `null` (`insufficient_data`) when `availableWeight < 50`.
+- **Risk Score (`0–100`, lower is safer):** Staleness (`40`), License Risk (`25` using curated SPDX allowlist), Backlog Ratio (`20`), and Structural Fragility (`15`). Labels partial scores (`status === "partial"`) with `(Partial)`.
+- **`detectRepoHygiene(fileTree)`:** Shared rule engine used identically by both `scoring.js` and `repoInsights.js`, distinguishing test runner configs (`hasTestConfig`) from actual test code files (`hasTests`).
+- **Explicit Unmeasured Scores:** `maintainability`, `security`, and `performance` always return `score: null` and `status: "not_measured"` in Phase 0.
+
+### 3. `src/services/repoInsights.js`
+- **`buildAnalysis(rawData, options)`:** Accepts optional finite `options.nowMs` for deterministic evaluation. Produces `scoringVersion`, `scoreStatus`, `scoreDetails`, `vulnerabilityScan: { status: "not_scanned", ... }`, `architecture`, `smartSuggestions`, `codeMetrics`, and `knowledgeGraph`.
+- Note: Estimated lines and per-metric code analytics (`coverage`, `duplication`, `complexity`, `lintErrors`, `techDebt`, `avgFileLines`) remain `null` with `"not_measured"` status in Phase 0.
+
+### 4. `src/services/graphBuilder.js`
+- Builds React Flow nodes (`repoRoot`, `directory`, `file`, `language`, `pattern`, `contributor`) and edges purely from file paths, naming conventions, and directory roles (`HEURISTIC` — actual AST import parsing is planned for Phase 3).
+- `Dashboard.jsx` lazy-loads `KnowledgeGraph` via `React.lazy` + `Suspense`, splitting `@xyflow/react` (~208 kB JS / ~15.4 kB CSS) out of the initial main bundle (~463 kB JS).
+
+---
+
+## 🎨 Styling & Palette (`src/theme.js` & `src/index.css`)
+
+- **Charcoal** (`#141519` base, `#1C1D24` surface, `#22242D` card): dominant UI surface and backgrounds.
+- **Dusty Purple** (`#8E7AA8` / `#A996C4`): secondary borders, icon tiles, badges, and subtle panel accents.
+- **Highlighter Gold** (`#FFD43B` with `#141519` dark ink): high-contrast primary CTAs, active tabs/toggles, focus rings, and key indicators.
+- **Semantic Status:** Success (`#52C48A`), Warning (`#F0A842`), Danger (`#E56B6F`).
+
+---
+
+## 🔐 Current Security Scope
+
+- Strictly client-side execution; no untrusted repository code is executed.
+- Personal Access Tokens (PATs) entered via the Navbar modal live in browser `localStorage` and are transmitted only in HTTPS requests to `api.github.com`.
+- Export JSON strips `_raw` GitHub payloads before download.
+- `vite-env` / `VITE_GITHUB_TOKEN` is intended strictly for local dev and must never be configured on public production deployments (token hygiene controls expand further in M0.7).
+
+---
+
+## 🧪 Verification Strategy
+
+CI (`.github/workflows/ci.yml`) runs automatically on pushes and PRs to `main`:
+1. `npm run lint` (`eslint .` — must exit `0`)
+2. `node --test tests/scoring.test.mjs tests/integration.test.mjs` (Node core unit + integration suite)
+3. `npm test` (`vitest run` — URL parsing, scoring/architecture, graph builder, MSW API contracts, and React Testing Library component checks)
+4. `npm run build` (`vite build` — verifies bundle compilation and lazy-loaded chunks)
+
+---
+
+**Version:** Phase 0 (`M0.6` docs sync)
+**Maintainer:** Naitik Gupta (`26Naitik/repomedic`)
