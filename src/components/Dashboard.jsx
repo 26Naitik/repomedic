@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { motion } from "framer-motion";
 import { RefreshCw, Download, Share2, CheckCircle2 } from "lucide-react";
 import RepoHeader from "./RepoHeader";
@@ -7,7 +8,35 @@ import ArchitectureOverview from "./ArchitectureOverview";
 import SmartSuggestions from "./SmartSuggestions";
 import SecurityPanel from "./SecurityPanel";
 import CommitActivity from "./CommitActivity";
-import KnowledgeGraph from "./KnowledgeGraph";
+
+const KnowledgeGraph = lazy(() => import("./KnowledgeGraph"));
+
+function KnowledgeGraphFallback() {
+  return (
+    <div
+      className="glass-card"
+      style={{
+        padding: "24px 28px",
+        marginBottom: 24,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 12,
+        flexWrap: "wrap",
+      }}
+    >
+      <div>
+        <div style={{ fontFamily: "var(--font-head)", fontSize: 16, fontWeight: 700 }}>
+          Knowledge Graph
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+          Loading interactive dependency map…
+        </div>
+      </div>
+      <div className="skeleton" style={{ width: 120, height: 14 }} />
+    </div>
+  );
+}
 
 export default function Dashboard({ data, onReset, onRetryCommitActivity, commitRetryState }) {
   function handleExport() {
@@ -107,7 +136,9 @@ export default function Dashboard({ data, onReset, onRetryCommitActivity, commit
 
         <TechStack techStack={data.techStack} />
         <ArchitectureOverview architecture={data.architecture} />
-        <KnowledgeGraph key={data.repoName || data.analyzedAt || "knowledge-graph"} data={data} />
+        <Suspense fallback={<KnowledgeGraphFallback />}>
+          <KnowledgeGraph key={data.repoName || data.analyzedAt || "knowledge-graph"} data={data} />
+        </Suspense>
         <SmartSuggestions suggestions={data.smartSuggestions} />
       </div>
     </motion.div>

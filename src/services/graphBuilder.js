@@ -282,7 +282,6 @@ function scoreFileImportance(blob) {
 
 function inferDependencies(files) {
   const result = [];
-  const filePathSet = new Set(files.map(f => f.path));
 
   files.forEach(file => {
     const role  = getFileRole(file.path);
@@ -494,7 +493,7 @@ export function computeImpactAnalysis(selectedNodeId, nodes, edges) {
     couplingScore >= 30 ? 'Moderately Coupled' :
     'Loosely Coupled';
 
-  const impactPrediction = generateImpactPrediction(selectedNode, dependents, dependencies);
+  const impactPrediction = generateImpactPrediction(selectedNode, dependents);
 
   return {
     node:         selectedNode,
@@ -508,7 +507,7 @@ export function computeImpactAnalysis(selectedNodeId, nodes, edges) {
   };
 }
 
-function generateImpactPrediction(node, dependents, dependencies) {
+function generateImpactPrediction(node, dependents) {
   const path     = node.data.path || '';
   const fname    = getFileName(path) || node.data.label || 'this file';
   const role     = node.data.role || node.type;
@@ -819,7 +818,7 @@ export function buildGraphData(rawData) {
   }
 
   // ── Language nodes ────────────────────────────────────────────────────────
-  techStack.slice(0, 7).forEach((lang, i) => {
+  techStack.slice(0, 7).forEach((lang) => {
     const id = `lang-${lang.name.replace(/[^a-zA-Z0-9]/g, '')}`;
     nodes.push({
       id,
@@ -874,7 +873,7 @@ export function buildGraphData(rawData) {
   contributorList
     .filter(c => c.login)
     .slice(0, 5)
-    .forEach((contrib, i) => {
+    .forEach((contrib) => {
       const id = `contrib-${contrib.login}`;
       nodes.push({
         id,

@@ -14,29 +14,25 @@
  * - Performance: hidden nodes by default, revealed on directory expand
  */
 
-import { useState, useCallback, useMemo, useRef, useEffect } from 'react';
+import { useState, useCallback, useMemo } from 'react';
 import {
   ReactFlow,
   Background,
   Controls,
   MiniMap,
-  useNodesState,
-  useEdgesState,
-  useReactFlow,
   Panel,
   BackgroundVariant,
-  MarkerType,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   GitBranch, Search, X, Layers, Code2, Users,
-  Cpu, ChevronDown, AlertTriangle, Info, Eye, EyeOff,
-  Maximize2, RefreshCcw, Filter, GitMerge,
+  Cpu, AlertTriangle, Info, Eye, EyeOff,
+  Filter, GitMerge,
 } from 'lucide-react';
 
-import { NODE_TYPES } from './nodeTypes';
+import { NODE_TYPES } from './nodeTypesMap';
 import ImpactPanel from './ImpactPanel';
 import { computeImpactAnalysis, detectCircularDeps, RISK_COLORS } from '../../services/graphBuilder';
 
@@ -118,76 +114,10 @@ function StatsBar({ stats }) {
 }
 
 // ΓöÇΓöÇ Main KnowledgeGraph component ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-function KnowledgeGraphInner({ graphData, onNodeClick, selectedNodeId }) {
-  const { fitView } = useReactFlow();
 
-  const handleNodeClick = useCallback((_, node) => {
-    onNodeClick(node);
-  }, [onNodeClick]);
-
-  const handlePaneClick = useCallback(() => {
-    onNodeClick(null);
-  }, [onNodeClick]);
-
-  return (
-    <ReactFlow
-      nodes={graphData.nodes}
-      edges={graphData.edges}
-      nodeTypes={NODE_TYPES}
-      onNodeClick={handleNodeClick}
-      onPaneClick={handlePaneClick}
-      fitView
-      fitViewOptions={{ padding: 0.15, maxZoom: 1.5 }}
-      minZoom={0.05}
-      maxZoom={4}
-      defaultEdgeOptions={{
-        type: 'smoothstep',
-        style: { stroke: 'rgba(255,255,255,0.15)', strokeWidth: 1.5 },
-      }}
-      proOptions={{ hideAttribution: true }}
-      style={{ background: 'transparent' }}
-    >
-      <Background
-        variant={BackgroundVariant.Dots}
-        gap={28}
-        size={1}
-        color="rgba(255,255,255,0.05)"
-      />
-      <Controls
-        style={{
-          background: 'rgba(15,15,26,0.9)',
-          border:     '1px solid rgba(255,255,255,0.1)',
-          borderRadius: 10,
-          boxShadow:  '0 4px 16px rgba(0,0,0,0.5)',
-        }}
-        showInteractive={false}
-      />
-      <MiniMap
-        style={{
-          background:   'rgba(10,10,20,0.9)',
-          border:       '1px solid rgba(255,255,255,0.1)',
-          borderRadius: 10,
-        }}
-        nodeColor={n => {
-          if (n.type === 'repoRoot')    return '#7c6fff';
-          if (n.type === 'directory')   return '#22d3ee';
-          if (n.type === 'file')        return RISK_COLORS[n.data?.riskLevel] || '#4a4b65';
-          if (n.type === 'language')    return n.data?.color || '#3b82f6';
-          if (n.type === 'pattern')     return n.data?.color || '#00ffa3';
-          if (n.type === 'contributor') return '#ff9a3c';
-          return '#4a4b65';
-        }}
-        maskColor="rgba(0,0,0,0.6)"
-      />
-    </ReactFlow>
-  );
-}
 
 // ΓöÇΓöÇ Root export ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-export default function KnowledgeGraph({ data }) {
-  const { knowledgeGraph } = data || {};
-  if (!knowledgeGraph) return null;
-
+function KnowledgeGraphCanvas({ knowledgeGraph }) {
   const { nodes: rawNodes, edges: rawEdges, stats } = knowledgeGraph;
 
   // ΓöÇΓöÇ Local state ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
@@ -588,4 +518,11 @@ export default function KnowledgeGraph({ data }) {
       </AnimatePresence>
     </motion.div>
   );
+}
+
+export default function KnowledgeGraph({ data }) {
+  const { knowledgeGraph } = data || {};
+  if (!knowledgeGraph) return null;
+
+  return <KnowledgeGraphCanvas knowledgeGraph={knowledgeGraph} />;
 }

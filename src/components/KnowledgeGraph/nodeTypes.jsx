@@ -360,12 +360,3 @@ export const ContributorNode = memo(({ data, selected }) => (
   </div>
 ));
 ContributorNode.displayName = 'ContributorNode';
-
-export const NODE_TYPES = {
-  repoRoot: RepoRootNode,
-  directory: DirectoryNode,
-  file: FileNode,
-  language: LanguageNode,
-  pattern: PatternNode,
-  contributor: ContributorNode,
-};
