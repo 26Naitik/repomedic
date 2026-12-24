@@ -138,8 +138,154 @@ function parseCommitActivityResponse(status, data) {
 }
 
 const PAT_STORAGE_KEY = "repomedic_pat";
+export const DEFAULT_SCAN_REQUEST_BUDGET = 8;
+const MAX_ETAG_CACHE_ENTRIES = 200;
+
 let latestRateLimit = null;
 const rateLimitListeners = new Set();
+const etagCache = new Map();
+const knownPrivateRepos = new Set();
+const knownPublicRepos = new Set();
+
+function recordRepoVisibility(owner, repo, isPrivate) {
+  const repoKey = `${String(owner).toLowerCase()}/${String(repo).toLowerCase()}`;
+  if (isPrivate === true) {
+    knownPrivateRepos.add(repoKey);
+    knownPublicRepos.delete(repoKey);
+  } else if (isPrivate === false) {
+    knownPublicRepos.add(repoKey);
+    knownPrivateRepos.delete(repoKey);
+  }
+}
+
+function isPrivateOrNoStore(headers) {
+  const cacheControl = readHeader(headers, "cache-control");
+  return typeof cacheControl === "string" && /\b(?:private|no-store)\b/i.test(cacheControl);
+}
+
+function readEtagCacheEntry(cacheKey) {
+  if (!etagCache.has(cacheKey)) return null;
+  const entry = etagCache.get(cacheKey);
+  etagCache.delete(cacheKey);
+  etagCache.set(cacheKey, entry);
+  return entry;
+}
+
+function writeEtagCacheEntry(cacheKey, entry) {
+  if (etagCache.has(cacheKey)) {
+    etagCache.delete(cacheKey);
+  } else if (etagCache.size >= MAX_ETAG_CACHE_ENTRIES) {
+    const oldestKey = etagCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      etagCache.delete(oldestKey);
+    }
+  }
+  etagCache.set(cacheKey, entry);
+}
+
+/** Clear in-memory ETag conditional-request cache. */
+export function clearEtagCache() {
+  etagCache.clear();
+  knownPrivateRepos.clear();
+  knownPublicRepos.clear();
+}
+
+/** Return current number of in-memory ETag entries (primarily for diagnostics/tests). */
+export function getEtagCacheSize() {
+  return etagCache.size;
+}
+
+function parsePaginationLink(linkHeader) {
+  if (typeof linkHeader !== "string" || !linkHeader.trim()) {
+    return { hasNext: false, lastPage: null };
+  }
+  let hasNext = false;
+  let lastPage = null;
+
+  for (const part of linkHeader.split(",")) {
+    const relMatch = part.match(/;\s*rel=["']?([^"';]+)["']?/i);
+    if (!relMatch) continue;
+    const rels = relMatch[1].trim().toLowerCase().split(/\s+/);
+    if (rels.includes("next")) {
+      hasNext = true;
+    }
+    if (rels.includes("last")) {
+      const urlMatch = part.match(/<([^>]+)>/);
+      const pageMatch = urlMatch?.[1]?.match(/[?&]page=(\d+)/i);
+      if (pageMatch) {
+        const parsed = Number.parseInt(pageMatch[1], 10);
+        if (Number.isSafeInteger(parsed) && parsed >= 1) {
+          lastPage = parsed;
+        }
+      }
+    }
+  }
+
+  return { hasNext, lastPage };
+}
+
+/** Create a deterministic per-scan GitHub API request budget tracker. */
+export function createRequestBudget(limit = DEFAULT_SCAN_REQUEST_BUDGET) {
+  const normalizedLimit =
+    typeof limit === "number" && Number.isFinite(limit) && limit >= 0
+      ? Math.floor(limit)
+      : DEFAULT_SCAN_REQUEST_BUDGET;
+
+  let used = 0;
+  let cacheHits304 = 0;
+  let quotaExhausted = false;
+  const skippedPaths = [];
+
+  return {
+    limit: normalizedLimit,
+    canRequest() {
+      return !quotaExhausted && used < normalizedLimit;
+    },
+    isQuotaExhausted() {
+      return quotaExhausted;
+    },
+    remaining() {
+      return Math.max(0, normalizedLimit - used);
+    },
+    tryConsume(path = "") {
+      if (quotaExhausted) {
+        skippedPaths.push({ path, reason: "rate_limit_exhausted" });
+        return false;
+      }
+      if (used >= normalizedLimit) {
+        skippedPaths.push({ path, reason: "budget_exhausted" });
+        return false;
+      }
+      used += 1;
+      return true;
+    },
+    recordCacheHit304() {
+      cacheHits304 += 1;
+    },
+    markQuotaExhausted() {
+      quotaExhausted = true;
+    },
+    snapshot() {
+      return {
+        limit: normalizedLimit,
+        used,
+        remaining: Math.max(0, normalizedLimit - used),
+        cacheHits304,
+        quotaExhausted,
+        skippedCount: skippedPaths.length,
+        skippedPaths: skippedPaths.map((item) => ({ ...item })),
+      };
+    },
+  };
+}
+
+function isBudgetTracker(value) {
+  return (
+    isPlainObject(value) &&
+    typeof value.tryConsume === "function" &&
+    typeof value.snapshot === "function"
+  );
+}
 
 function notifyRateLimit(snapshot) {
   rateLimitListeners.forEach((listener) => {
@@ -234,6 +380,7 @@ export function saveStoredPat(token, mode = "session") {
 
   safeRemoveStorage(sessionObj, PAT_STORAGE_KEY);
   safeRemoveStorage(localObj, PAT_STORAGE_KEY);
+  clearEtagCache();
 
   if (!clean) {
     return { token: null, storage: null };
@@ -250,38 +397,114 @@ export function clearStoredPat() {
   const localObj = typeof localStorage !== "undefined" ? localStorage : null;
   safeRemoveStorage(sessionObj, PAT_STORAGE_KEY);
   safeRemoveStorage(localObj, PAT_STORAGE_KEY);
+  clearEtagCache();
 }
 
-/** Fetch JSON and HTTP status from GitHub API with PAT token if available */
+function withRestoredLinkHeader(headers, cachedLink) {
+  const currentLink = readHeader(headers, "link");
+  if (currentLink || !cachedLink) return headers;
+  return {
+    get(name) {
+      if (typeof name === "string" && name.toLowerCase() === "link") {
+        return cachedLink;
+      }
+      return readHeader(headers, name);
+    },
+  };
+}
+
+/** Fetch JSON and HTTP status from GitHub API with PAT token, ETag, and budget tracking */
 async function ghFetchDetailed(path, options = {}) {
   const storedPat = getStoredPatInfo().token;
   const envToken = import.meta?.env?.VITE_GITHUB_TOKEN;
-  const token = storedPat || envToken;
+  const rawToken = storedPat || envToken;
+  const token = typeof rawToken === "string" ? rawToken.trim() : "";
+  const hasAuth = Boolean(token);
+  const cacheable = options.cacheable !== false;
+  const cacheKey = `${hasAuth ? "auth" : "anon"}:${path}`;
+  const cachedEntry = cacheable ? readEtagCacheEntry(cacheKey) : null;
 
   const headers = {
     Accept: "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
   };
 
-  if (token && token.trim()) {
-    headers["Authorization"] = `Bearer ${token.trim()}`;
+  if (hasAuth) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  if (cachedEntry?.etag) {
+    headers["If-None-Match"] = cachedEntry.etag;
   }
 
   const res = await fetch(`${BASE}${path}`, { headers });
   const rateLimit = extractRateLimit(res.headers, options.nowMs);
   recordRateLimitSnapshot(rateLimit);
 
+  if (rateLimit.remaining === 0) {
+    options.budget?.markQuotaExhausted?.();
+  }
+
+  if (res.status === 304) {
+    if (cachedEntry && cacheable && !isPrivateOrNoStore(res.headers)) {
+      const refreshedEtag = readHeader(res.headers, "etag") || cachedEntry.etag;
+      const restoredLink = readHeader(res.headers, "link") ?? cachedEntry.link ?? null;
+      writeEtagCacheEntry(cacheKey, {
+        etag: refreshedEtag,
+        data: cachedEntry.data,
+        link: restoredLink,
+      });
+      options.budget?.recordCacheHit304?.();
+      return {
+        status: 200,
+        httpStatus: 304,
+        notModified: true,
+        data: cachedEntry.data,
+        headers: withRestoredLinkHeader(res.headers, restoredLink),
+        rateLimit,
+      };
+    }
+    etagCache.delete(cacheKey);
+    throw new GHError(304, "Received 304 Not Modified without cached payload", path, {
+      code: "http_error",
+      rateLimit,
+    });
+  }
+
   if (!res.ok) {
+    if (res.status === 401 || res.status === 403 || res.status === 404) {
+      etagCache.delete(cacheKey);
+    }
     const err = await res.json().catch(() => ({}));
     const rawMsg = typeof err?.message === "string" && err.message.trim() ? err.message.trim() : res.statusText || `HTTP ${res.status}`;
     const code = classifyGitHubError(res.status, rawMsg, rateLimit);
+    if (code === "rate_limit" || code === "secondary_rate_limit" || code === "rate_limit_unknown") {
+      options.budget?.markQuotaExhausted?.();
+    }
     throw new GHError(res.status, rawMsg, path, { code, rateLimit });
   }
   if (res.status === 202 || res.status === 204) {
-    return { status: res.status, data: null };
+    return { status: res.status, httpStatus: res.status, notModified: false, data: null, headers: res.headers, rateLimit };
   }
   const data = await res.json();
-  return { status: res.status, data };
+  const etag = readHeader(res.headers, "etag");
+  const canStore =
+    cacheable &&
+    typeof etag === "string" &&
+    etag.length > 0 &&
+    !isPrivateOrNoStore(res.headers) &&
+    (!options.shouldCacheData || options.shouldCacheData(data));
+
+  if (canStore) {
+    writeEtagCacheEntry(cacheKey, {
+      etag,
+      data,
+      link: readHeader(res.headers, "link"),
+    });
+  } else if (options.shouldCacheData && !options.shouldCacheData(data)) {
+    etagCache.delete(cacheKey);
+  }
+
+  return { status: res.status, httpStatus: res.status, notModified: false, data, headers: res.headers, rateLimit };
 }
 
 export class GHError extends Error {
@@ -301,39 +524,127 @@ export class GHError extends Error {
 }
 
 /** Fetch weekly commit activity once for manual retry from UI (no auto-retry). */
-export async function fetchCommitActivity(owner, repo) {
-  const res = await ghFetchDetailed(`/repos/${owner}/${repo}/stats/commit_activity`);
+export async function fetchCommitActivity(owner, repo, options = {}) {
+  const path = `/repos/${owner}/${repo}/stats/commit_activity`;
+  const repoKey = `${String(owner).toLowerCase()}/${String(repo).toLowerCase()}`;
+  const hasAuth = Boolean((getStoredPatInfo().token || import.meta?.env?.VITE_GITHUB_TOKEN || "").trim());
+  const defaultCacheable =
+    !knownPrivateRepos.has(repoKey) && (!hasAuth || knownPublicRepos.has(repoKey));
+  const cacheable = options.cacheable !== undefined ? Boolean(options.cacheable) : defaultCacheable;
+
+  const budget = isBudgetTracker(options.budget) ? options.budget : null;
+  if (budget && !budget.tryConsume(path)) {
+    const quotaExhausted = Boolean(
+      typeof budget.isQuotaExhausted === "function"
+        ? budget.isQuotaExhausted()
+        : budget.snapshot()?.quotaExhausted
+    );
+    return {
+      status: 0,
+      commitActivityStatus: "unavailable",
+      commitActivityDetail: "unavailable",
+      commitActivityAvailability: "unavailable",
+      weeklyActivity: [],
+      skippedByBudget: true,
+      skipReason: quotaExhausted ? "rate_limit_exhausted" : "budget_exhausted",
+      quotaExhausted,
+    };
+  }
+
+  const res = await ghFetchDetailed(path, {
+    ...options,
+    budget,
+    cacheable,
+    shouldCacheData: (d) => Array.isArray(d),
+  });
   return {
     status: res.status,
+    notModified: Boolean(res.notModified),
     ...parseCommitActivityResponse(res.status, res.data),
   };
 }
 
-/** ── Main fetcher: gathers everything in parallel ── */
-export async function analyzeRepo(owner, repo) {
-  // Fire all parallel requests
-  const [info, languages, contributors, commits, activity, readmeRaw] =
-    await Promise.allSettled([
-      ghFetchDetailed(`/repos/${owner}/${repo}`),
-      ghFetchDetailed(`/repos/${owner}/${repo}/languages`),
-      ghFetchDetailed(`/repos/${owner}/${repo}/contributors?per_page=5&anon=1`),
-      ghFetchDetailed(`/repos/${owner}/${repo}/commits?per_page=1`),
-      ghFetchDetailed(`/repos/${owner}/${repo}/stats/commit_activity`),
-      ghFetchDetailed(`/repos/${owner}/${repo}/readme`),
-    ]);
+/** ── Main fetcher: gathers everything in parallel within request budget ── */
+export async function analyzeRepo(owner, repo, options = {}) {
+  const budget = isBudgetTracker(options.budget)
+    ? options.budget
+    : createRequestBudget(options.requestBudget);
 
-  // core info is mandatory — rethrow if it failed
-  if (info.status === "rejected") throw info.reason;
-  if (info.value.status !== 200 || !isPlainObject(info.value.data)) {
-    throw new GHError(info.value.status, "Unexpected repository metadata response", `/repos/${owner}/${repo}`);
+  const repoPath = `/repos/${owner}/${repo}`;
+  if (!budget.tryConsume(repoPath)) {
+    const quotaExhausted = Boolean(
+      typeof budget.isQuotaExhausted === "function"
+        ? budget.isQuotaExhausted()
+        : budget.snapshot()?.quotaExhausted
+    );
+    if (quotaExhausted) {
+      throw new GHError(
+        429,
+        "GitHub API rate limit exhausted; skipping further requests.",
+        repoPath,
+        { code: "rate_limit", rateLimit: getLatestRateLimit() || undefined }
+      );
+    }
+    throw new GHError(
+      0,
+      "GitHub API request budget exhausted before fetching repository metadata.",
+      repoPath,
+      { code: "budget_exhausted" }
+    );
   }
 
-  const data = info.value.data;
+  // Fetch core repository metadata first so 404/rate-limit/private checks avoid wasted sub-requests
+  const infoRes = await ghFetchDetailed(repoPath, {
+    nowMs: options.nowMs,
+    budget,
+    cacheable: true,
+    shouldCacheData: (repoData) => isPlainObject(repoData) && repoData.private === false,
+  });
+  if (infoRes.status !== 200 || !isPlainObject(infoRes.data)) {
+    throw new GHError(infoRes.status, "Unexpected repository metadata response", repoPath);
+  }
+
+  const data = infoRes.data;
+  recordRepoVisibility(owner, repo, data.private);
+  const allowSubCache = data.private === false;
+
+  const scheduleOptional = (path) => {
+    if (!budget.tryConsume(path)) {
+      const reason =
+        typeof budget.isQuotaExhausted === "function" && budget.isQuotaExhausted()
+          ? "rate_limit_exhausted"
+          : "budget_exhausted";
+      return Promise.resolve({ skipped: true, reason, path });
+    }
+    return ghFetchDetailed(path, {
+      nowMs: options.nowMs,
+      budget,
+      cacheable: allowSubCache,
+    });
+  };
+
+  // Priority order ensures highest-signal diagnostics run first if budget is constrained
+  const treePath = `/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`;
+  const readmePath = `/repos/${owner}/${repo}/readme`;
+  const languagesPath = `/repos/${owner}/${repo}/languages`;
+  const activityPath = `/repos/${owner}/${repo}/stats/commit_activity`;
+  const contributorsPath = `/repos/${owner}/${repo}/contributors?per_page=5&anon=1`;
+  const commitsPath = `/repos/${owner}/${repo}/commits?per_page=1`;
+
+  const [treeSettled, readmeRaw, languages, activity, contributors, commits] =
+    await Promise.allSettled([
+      scheduleOptional(treePath),
+      scheduleOptional(readmePath),
+      scheduleOptional(languagesPath),
+      scheduleOptional(activityPath),
+      scheduleOptional(contributorsPath),
+      scheduleOptional(commitsPath),
+    ]);
 
   // README — decode base64 if present and distinguish 404 vs failure
   let readmeText = "";
   let readmeAvailability = "unavailable";
-  if (readmeRaw.status === "fulfilled") {
+  if (readmeRaw.status === "fulfilled" && !readmeRaw.value.skipped) {
     const rawContent = readmeRaw.value.data?.content;
     if (readmeRaw.value.status === 200 && typeof rawContent === "string") {
       try {
@@ -344,7 +655,7 @@ export async function analyzeRepo(owner, repo) {
         readmeAvailability = "unavailable";
       }
     }
-  } else if (readmeRaw.reason instanceof GHError && readmeRaw.reason.status === 404) {
+  } else if (readmeRaw.status === "rejected" && readmeRaw.reason instanceof GHError && readmeRaw.reason.status === 404) {
     readmeText = "";
     readmeAvailability = "missing_404";
   }
@@ -352,6 +663,7 @@ export async function analyzeRepo(owner, repo) {
   // Languages map → array sorted by bytes
   const languagesAvailable =
     languages.status === "fulfilled" &&
+    !languages.value.skipped &&
     languages.value.status === 200 &&
     isPlainObject(languages.value.data);
   const langMap = languagesAvailable ? languages.value.data : {};
@@ -364,24 +676,67 @@ export async function analyzeRepo(owner, repo) {
       pct: Math.round((bytes / totalBytes) * 100),
     }));
 
-  // Contributors
-  const contributorList =
-    contributors.status === "fulfilled" && Array.isArray(contributors.value.data)
-      ? contributors.value.data
-      : [];
-  const totalContributors = data.subscribers_count ?? contributorList.length;
+  // Contributors — derive exact count from array + pagination Link header (never subscribers_count)
+  let contributorList = [];
+  let totalContributors = null;
+  let contributorsAvailability = "unavailable";
+  let contributorCountDetail = "unavailable";
 
-  // Last commit SHA short
-  const lastCommitSha =
+  if (contributors.status === "fulfilled") {
+    if (contributors.value.skipped) {
+      contributorCountDetail = contributors.value.reason || "budget_exhausted";
+    } else if (contributors.value.status === 200 && Array.isArray(contributors.value.data)) {
+      contributorList = contributors.value.data;
+      const linkInfo = parsePaginationLink(readHeader(contributors.value.headers, "link"));
+
+      if (!linkInfo.hasNext && (linkInfo.lastPage === null || linkInfo.lastPage === 1)) {
+        totalContributors = contributorList.length;
+        contributorsAvailability = "available";
+        contributorCountDetail = "exact";
+      } else if (linkInfo.lastPage !== null && linkInfo.lastPage > 1) {
+        const lastPagePath = `/repos/${owner}/${repo}/contributors?per_page=5&anon=1&page=${linkInfo.lastPage}`;
+        if (budget.tryConsume(lastPagePath)) {
+          try {
+            const lastRes = await ghFetchDetailed(lastPagePath, {
+              nowMs: options.nowMs,
+              budget,
+              cacheable: allowSubCache,
+            });
+            if (lastRes.status === 200 && Array.isArray(lastRes.data) && lastRes.data.length > 0) {
+              totalContributors = (linkInfo.lastPage - 1) * 5 + lastRes.data.length;
+              contributorsAvailability = "available";
+              contributorCountDetail = "exact_paginated";
+            } else {
+              contributorCountDetail = "paginated_unavailable";
+            }
+          } catch {
+            contributorCountDetail = "paginated_unavailable";
+          }
+        } else {
+          contributorCountDetail =
+            typeof budget.isQuotaExhausted === "function" && budget.isQuotaExhausted()
+              ? "rate_limit_exhausted"
+              : "budget_exhausted";
+        }
+      } else {
+        contributorCountDetail = "paginated_unavailable";
+      }
+    }
+  }
+
+  // Preserve full commit SHA without truncation
+  const rawCommitSha =
     commits.status === "fulfilled" &&
-    Array.isArray(commits.value.data) &&
-    commits.value.data[0]?.sha
-      ? commits.value.data[0].sha.slice(0, 7)
+    !commits.value.skipped &&
+    Array.isArray(commits.value.data)
+      ? commits.value.data[0]?.sha
       : null;
+  const lastCommitSha =
+    typeof rawCommitSha === "string" && rawCommitSha.trim() ? rawCommitSha.trim() : null;
 
   // Weekly commit activity (last 12 weeks): HTTP 200 valid array = available; 202 = computing_202; 204/error = unavailable (0 auto-retries)
   const parsedActivity =
-    activity.status === "fulfilled"
+    activity.status === "fulfilled" && !activity.value.skipped
       ? parseCommitActivityResponse(activity.value.status, activity.value.data)
       : {
           commitActivityStatus: "unavailable",
@@ -396,10 +751,8 @@ export async function analyzeRepo(owner, repo) {
   let fileTreeAvailability = "unavailable";
   let fileTreeState = "unavailable";
   let fileTreeTruncated = false;
-  try {
-    const treeRes = await ghFetchDetailed(
-      `/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`
-    );
+  if (treeSettled.status === "fulfilled" && !treeSettled.value.skipped) {
+    const treeRes = treeSettled.value;
     const treeData = treeRes.data;
     if (treeRes.status === 200 && isPlainObject(treeData) && Array.isArray(treeData.tree)) {
       fileTree = treeData.tree;
@@ -415,15 +768,14 @@ export async function analyzeRepo(owner, repo) {
         fileTreeAvailability = "unavailable";
       }
     }
-  } catch (err) {
+  } else if (
+    treeSettled.status === "rejected" &&
+    treeSettled.reason instanceof GHError &&
+    treeSettled.reason.status === 409
+  ) {
     fileTree = [];
-    if (err instanceof GHError && err.status === 409) {
-      fileTreeAvailability = "empty_repo";
-      fileTreeState = "complete";
-    } else {
-      fileTreeAvailability = "unavailable";
-      fileTreeState = "unavailable";
-    }
+    fileTreeAvailability = "empty_repo";
+    fileTreeState = "complete";
   }
 
   const descriptionAvailable = data.description === null || typeof data.description === "string";
@@ -443,6 +795,7 @@ export async function analyzeRepo(owner, repo) {
     readme:         readmeAvailability,
     fileTree:       fileTreeAvailability,
     commitActivity: commitActivityAvailability,
+    contributors:   contributorsAvailability,
     techStack:      languagesAvailable ? "available" : "unavailable",
     description:    descriptionAvailable ? "available" : "unavailable",
     license:        licenseAvailable ? "available" : "unavailable",
@@ -488,6 +841,7 @@ export async function analyzeRepo(owner, repo) {
     techStack,
     contributorList,
     totalContributors,
+    contributorCountDetail,
     lastCommitSha,
     weeklyActivity,
     commitActivityStatus,
@@ -497,6 +851,7 @@ export async function analyzeRepo(owner, repo) {
     fileTreeTruncated,
     readmeText,
     availability,
+    requestBudget: budget.snapshot(),
 
     // Raw for extra use
     _raw: data,

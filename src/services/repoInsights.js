@@ -409,7 +409,19 @@ export function buildAnalysis(rawData = {}, options = {}) {
     forks:        rawData.forks,
     openIssues:   rawData.openIssues,
     watchers:     rawData.watchers,
-    contributors: rawData.totalContributors,
+    contributors: typeof rawData.totalContributors === "number" && Number.isFinite(rawData.totalContributors)
+      ? rawData.totalContributors
+      : null,
+    contributorsStatus:
+      rawData.availability?.contributors ||
+      (typeof rawData.totalContributors === "number" && Number.isFinite(rawData.totalContributors)
+        ? "available"
+        : "unavailable"),
+    contributorCountDetail:
+      rawData.contributorCountDetail ||
+      (typeof rawData.totalContributors === "number" && Number.isFinite(rawData.totalContributors)
+        ? "exact"
+        : "unavailable"),
     language:     rawData.language,
     license:      rawData.license,
     topics:       safeTopics,
@@ -419,7 +431,9 @@ export function buildAnalysis(rawData = {}, options = {}) {
     lastUpdated,
     createdAt:    String(createdYear),
     lastCommit,
-    lastCommitSha: rawData.lastCommitSha,
+    lastCommitSha: typeof rawData.lastCommitSha === "string" && rawData.lastCommitSha.trim()
+      ? rawData.lastCommitSha.trim()
+      : null,
 
     // Scores (v1.0 deterministic)
     scoringVersion: scores.scoringVersion,
@@ -471,6 +485,7 @@ export function buildAnalysis(rawData = {}, options = {}) {
     }),
 
     // Meta
+    requestBudget: rawData.requestBudget ? { ...rawData.requestBudget } : null,
     analyzedAt: new Date(nowMs).toISOString(),
   };
 }

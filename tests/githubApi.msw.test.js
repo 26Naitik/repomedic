@@ -4,14 +4,19 @@ import { setupServer } from 'msw/node';
 import {
   analyzeRepo,
   classifyGitHubError,
+  clearEtagCache,
   clearStoredPat,
+  createRequestBudget,
+  DEFAULT_SCAN_REQUEST_BUDGET,
   fetchCommitActivity,
+  getEtagCacheSize,
   getLatestRateLimit,
   getStoredPatInfo,
   GHError,
   resetLatestRateLimit,
   saveStoredPat,
 } from '../src/services/githubApi.js';
+import { buildAnalysis } from '../src/services/repoInsights.js';
 
 const server = setupServer();
 
@@ -22,6 +27,7 @@ beforeAll(() => {
 afterEach(() => {
   server.resetHandlers();
   clearStoredPat();
+  clearEtagCache();
   resetLatestRateLimit();
 });
 
@@ -210,5 +216,354 @@ describe('githubApi MSW integration', () => {
     await analyzeRepo('acme', 'msw-repo');
     expect(seenAuth).toBe('Bearer ghp_active_session_789');
     expect(getLatestRateLimit()).toMatchObject({ limit: 5000, remaining: 4992 });
+  });
+
+  it('enforces per-scan request budget, stops when rate-limit quota hits zero, and fails fast at zero budget', async () => {
+    const requestedPaths = [];
+    server.use(
+      http.get('https://api.github.com/repos/acme/budget-repo', ({ request }) => {
+        requestedPaths.push(new URL(request.url).pathname);
+        return HttpResponse.json(
+          { ...baseRepoPayload, full_name: 'acme/budget-repo' },
+          { status: 200, headers: { 'x-ratelimit-limit': '60', 'x-ratelimit-remaining': '50' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/budget-repo/*', ({ request }) => {
+        requestedPaths.push(new URL(request.url).pathname);
+        if (request.url.includes('/git/trees/')) {
+          return HttpResponse.json({ truncated: false, tree: [{ type: 'blob', path: 'src/app.js' }] });
+        }
+        if (request.url.includes('/readme')) {
+          return HttpResponse.json({ content: btoa('# Budget Repo\nEnough content for README.') });
+        }
+        return HttpResponse.json({});
+      })
+    );
+
+    const capped = await analyzeRepo('acme', 'budget-repo', { requestBudget: 3 });
+    expect(capped.requestBudget.limit).toBe(3);
+    expect(capped.requestBudget.used).toBe(3);
+    expect(capped.requestBudget.remaining).toBe(0);
+    expect(capped.requestBudget.skippedCount).toBe(4);
+    expect(requestedPaths).toEqual([
+      '/repos/acme/budget-repo',
+      '/repos/acme/budget-repo/git/trees/HEAD',
+      '/repos/acme/budget-repo/readme',
+    ]);
+    expect(capped.availability.fileTree).toBe('available');
+    expect(capped.availability.readme).toBe('available');
+    expect(capped.availability.techStack).toBe('unavailable');
+    expect(capped.availability.commitActivity).toBe('unavailable');
+    expect(capped.availability.contributors).toBe('unavailable');
+
+    const exhaustedBudget = createRequestBudget(DEFAULT_SCAN_REQUEST_BUDGET);
+    while (exhaustedBudget.tryConsume('/dummy')) {
+      // exhaust deterministically
+    }
+    await expect(
+      analyzeRepo('acme', 'budget-repo', { budget: exhaustedBudget })
+    ).rejects.toMatchObject({ name: 'GHError', code: 'budget_exhausted' });
+
+    const quotaZeroPaths = [];
+    server.use(
+      http.get('https://api.github.com/repos/acme/quota-zero', ({ request }) => {
+        quotaZeroPaths.push(new URL(request.url).pathname);
+        return HttpResponse.json(
+          { ...baseRepoPayload, full_name: 'acme/quota-zero' },
+          { status: 200, headers: { 'x-ratelimit-limit': '60', 'x-ratelimit-remaining': '0' } }
+        );
+      })
+    );
+    const quotaStopped = await analyzeRepo('acme', 'quota-zero');
+    expect(quotaZeroPaths).toEqual(['/repos/acme/quota-zero']);
+    expect(quotaStopped.requestBudget.quotaExhausted).toBe(true);
+    expect(quotaStopped.requestBudget.skippedCount).toBe(6);
+  });
+
+  it('stores ETags, sends If-None-Match on subsequent scans, handles HTTP 304 without error, and excludes private/sensitive responses', async () => {
+    const seenIfNoneMatch = { repo: [], tree: [], priv: [], noStore: [] };
+    let repoHits = 0;
+    let treeHits = 0;
+
+    server.use(
+      http.get('https://api.github.com/repos/acme/cached-repo', ({ request }) => {
+        repoHits += 1;
+        seenIfNoneMatch.repo.push(request.headers.get('if-none-match'));
+        if (request.headers.get('if-none-match') === '"etag-repo-1"') {
+          return new HttpResponse(null, {
+            status: 304,
+            headers: { 'x-ratelimit-limit': '60', 'x-ratelimit-remaining': '59' },
+          });
+        }
+        return HttpResponse.json(
+          { ...baseRepoPayload, full_name: 'acme/cached-repo', private: false },
+          { status: 200, headers: { ETag: '"etag-repo-1"' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/cached-repo/git/trees/HEAD', ({ request }) => {
+        treeHits += 1;
+        seenIfNoneMatch.tree.push(request.headers.get('if-none-match'));
+        if (request.headers.get('if-none-match') === '"etag-tree-1"') {
+          return new HttpResponse(null, { status: 304 });
+        }
+        return HttpResponse.json(
+          { truncated: false, tree: [{ type: 'blob', path: 'src/main.js', sha: '111' }] },
+          { status: 200, headers: { ETag: '"etag-tree-1"' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/cached-repo/languages', () =>
+        HttpResponse.json({ JavaScript: 1000 }, { status: 200, headers: { 'Cache-Control': 'no-store', ETag: '"no-store-etag"' } })
+      ),
+      http.get('https://api.github.com/repos/acme/cached-repo/contributors', () => HttpResponse.json([])),
+      http.get('https://api.github.com/repos/acme/cached-repo/commits', () =>
+        HttpResponse.json([{ sha: '0123456789abcdef0123456789abcdef01234567' }])
+      ),
+      http.get('https://api.github.com/repos/acme/cached-repo/stats/commit_activity', () => HttpResponse.json([])),
+      http.get('https://api.github.com/repos/acme/cached-repo/readme', () =>
+        HttpResponse.json({ content: btoa('# Cached\nREADME cached test.') })
+      )
+    );
+
+    const first = await analyzeRepo('acme', 'cached-repo');
+    expect(repoHits).toBe(1);
+    expect(treeHits).toBe(1);
+    expect(first.requestBudget.cacheHits304).toBe(0);
+    // repo + tree cached, but Cache-Control: no-store languages was excluded
+    expect(getEtagCacheSize()).toBe(2);
+
+    const second = await analyzeRepo('acme', 'cached-repo');
+    expect(seenIfNoneMatch.repo).toEqual([null, '"etag-repo-1"']);
+    expect(seenIfNoneMatch.tree).toEqual([null, '"etag-tree-1"']);
+    expect(second.repoName).toBe('acme/cached-repo');
+    expect(second.fileTree).toHaveLength(1);
+    expect(second.requestBudget.cacheHits304).toBe(2);
+    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(0);
+
+    clearEtagCache();
+    server.use(
+      http.get('https://api.github.com/repos/acme/private-repo', ({ request }) => {
+        seenIfNoneMatch.priv.push(request.headers.get('if-none-match'));
+        return HttpResponse.json(
+          { ...baseRepoPayload, full_name: 'acme/private-repo', private: true },
+          { status: 200, headers: { ETag: '"priv-etag"', 'Cache-Control': 'private, max-age=60' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/private-repo/*', ({ request }) => {
+        seenIfNoneMatch.noStore.push(request.headers.get('if-none-match'));
+        return HttpResponse.json([], { status: 200, headers: { ETag: '"sub-priv-etag"' } });
+      })
+    );
+
+    saveStoredPat('ghp_private_session_token', 'session');
+    await analyzeRepo('acme', 'private-repo');
+    await analyzeRepo('acme', 'private-repo');
+    expect(getEtagCacheSize()).toBe(0);
+    expect(seenIfNoneMatch.priv).toEqual([null, null]);
+    expect(seenIfNoneMatch.noStore.every((v) => v === null)).toBe(true);
+  });
+
+  it('preserves full commit SHA and computes accurate contributor counts without subscribers_count', async () => {
+    const fullSha = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+    server.use(
+      http.get('https://api.github.com/repos/acme/paginated-repo', () =>
+        HttpResponse.json({ ...baseRepoPayload, full_name: 'acme/paginated-repo', subscribers_count: 999 })
+      ),
+      http.get('https://api.github.com/repos/acme/paginated-repo/languages', () => HttpResponse.json({ JavaScript: 500 })),
+      http.get('https://api.github.com/repos/acme/paginated-repo/commits', () =>
+        HttpResponse.json([{ sha: fullSha }])
+      ),
+      http.get('https://api.github.com/repos/acme/paginated-repo/stats/commit_activity', () => HttpResponse.json([])),
+      http.get('https://api.github.com/repos/acme/paginated-repo/readme', () => HttpResponse.json({}, { status: 404 })),
+      http.get('https://api.github.com/repos/acme/paginated-repo/git/trees/HEAD', () =>
+        HttpResponse.json({ truncated: false, tree: [{ type: 'blob', path: 'index.js' }] })
+      ),
+      http.get('https://api.github.com/repos/acme/paginated-repo/contributors', ({ request }) => {
+        const page = new URL(request.url).searchParams.get('page');
+        if (page === '4') {
+          return HttpResponse.json([
+            { login: 'u16', contributions: 2 },
+            { login: 'u17', contributions: 1 },
+            { login: 'u18', contributions: 1 },
+          ]);
+        }
+        return HttpResponse.json(
+          Array.from({ length: 5 }, (_, idx) => ({ login: `u${idx + 1}`, contributions: 10 - idx })),
+          {
+            status: 200,
+            headers: {
+              Link: '<https://api.github.com/repos/acme/paginated-repo/contributors?per_page=5&anon=1&page=2>; rel="next", <https://api.github.com/repos/acme/paginated-repo/contributors?per_page=5&anon=1&page=4>; rel="last"',
+            },
+          }
+        );
+      })
+    );
+
+    const raw = await analyzeRepo('acme', 'paginated-repo');
+    expect(raw.lastCommitSha).toBe(fullSha);
+    expect(raw.lastCommitSha).toHaveLength(40);
+    expect(raw.totalContributors).toBe(18);
+    expect(raw.availability.contributors).toBe('available');
+    expect(raw.contributorCountDetail).toBe('exact_paginated');
+    expect(raw.requestBudget.used).toBe(8);
+
+    const analysis = buildAnalysis(raw, { nowMs: Date.UTC(2026, 11, 24) });
+    expect(analysis.lastCommitSha).toBe(fullSha);
+    expect(analysis.contributors).toBe(18);
+    expect(analysis.contributorsStatus).toBe('available');
+
+    // Contributors error must return null (unavailable), never subscribers_count (999)
+    server.use(
+      http.get('https://api.github.com/repos/acme/paginated-repo/contributors', () =>
+        HttpResponse.json({ message: 'Internal Server Error' }, { status: 500 })
+      )
+    );
+    const failedContribRaw = await analyzeRepo('acme', 'paginated-repo');
+    expect(failedContribRaw.totalContributors).toBeNull();
+    expect(failedContribRaw.availability.contributors).toBe('unavailable');
+    const failedAnalysis = buildAnalysis(failedContribRaw, { nowMs: Date.UTC(2026, 11, 24) });
+    expect(failedAnalysis.contributors).toBeNull();
+    expect(failedAnalysis.contributorsStatus).toBe('unavailable');
+  });
+
+  it('restores cached Link header on HTTP 304 for paginated contributors and clears ETag cache on PAT changes', async () => {
+    server.use(
+      http.get('https://api.github.com/repos/acme/link304-repo', ({ request }) => {
+        if (request.headers.get('if-none-match') === '"repo-link304"') {
+          return new HttpResponse(null, { status: 304 });
+        }
+        return HttpResponse.json(
+          { ...baseRepoPayload, full_name: 'acme/link304-repo', private: false },
+          { status: 200, headers: { ETag: '"repo-link304"' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/link304-repo/languages', () => HttpResponse.json({ JavaScript: 100 })),
+      http.get('https://api.github.com/repos/acme/link304-repo/commits', () =>
+        HttpResponse.json([{ sha: 'b'.repeat(40) }])
+      ),
+      http.get('https://api.github.com/repos/acme/link304-repo/stats/commit_activity', () => HttpResponse.json([])),
+      http.get('https://api.github.com/repos/acme/link304-repo/readme', () => HttpResponse.json({}, { status: 404 })),
+      http.get('https://api.github.com/repos/acme/link304-repo/git/trees/HEAD', () =>
+        HttpResponse.json({ truncated: false, tree: [{ type: 'blob', path: 'index.js' }] })
+      ),
+      http.get('https://api.github.com/repos/acme/link304-repo/contributors', ({ request }) => {
+        const page = new URL(request.url).searchParams.get('page');
+        const ifNoneMatch = request.headers.get('if-none-match');
+        if (page === '4') {
+          if (ifNoneMatch === '"c-p4"') {
+            return new HttpResponse(null, { status: 304 });
+          }
+          return HttpResponse.json(
+            [
+              { login: 'u16', contributions: 2 },
+              { login: 'u17', contributions: 1 },
+              { login: 'u18', contributions: 1 },
+            ],
+            { status: 200, headers: { ETag: '"c-p4"' } }
+          );
+        }
+        if (ifNoneMatch === '"c-p1"') {
+          // 304 omits Link header intentionally — cached Link must be restored
+          return new HttpResponse(null, { status: 304 });
+        }
+        return HttpResponse.json(
+          Array.from({ length: 5 }, (_, idx) => ({ login: `u${idx + 1}`, contributions: 10 - idx })),
+          {
+            status: 200,
+            headers: {
+              ETag: '"c-p1"',
+              Link: '<https://api.github.com/repos/acme/link304-repo/contributors?per_page=5&anon=1&page=2>; rel="next", <https://api.github.com/repos/acme/link304-repo/contributors?per_page=5&anon=1&page=4>; rel="last"',
+            },
+          }
+        );
+      })
+    );
+
+    const scan1 = await analyzeRepo('acme', 'link304-repo');
+    expect(scan1.totalContributors).toBe(18);
+    expect(scan1.contributorCountDetail).toBe('exact_paginated');
+    expect(getEtagCacheSize()).toBeGreaterThan(0);
+
+    const scan2 = await analyzeRepo('acme', 'link304-repo');
+    expect(scan2.totalContributors).toBe(18);
+    expect(scan2.contributorCountDetail).toBe('exact_paginated');
+    expect(scan2.requestBudget.cacheHits304).toBe(3);
+
+    // PAT save & clear must flush cached ETag entries
+    saveStoredPat('ghp_new_pat_clear_test', 'session');
+    expect(getEtagCacheSize()).toBe(0);
+
+    await analyzeRepo('acme', 'link304-repo');
+    expect(getEtagCacheSize()).toBeGreaterThan(0);
+
+    clearStoredPat();
+    expect(getEtagCacheSize()).toBe(0);
+  });
+
+  it('handles rel="last" page=1 and reused quotaExhausted budgets without extra HTTP calls', async () => {
+    let networkHits = 0;
+    server.use(
+      http.get('https://api.github.com/repos/acme/page1-repo', () => {
+        networkHits += 1;
+        return HttpResponse.json({ ...baseRepoPayload, full_name: 'acme/page1-repo' });
+      }),
+      http.get('https://api.github.com/repos/acme/page1-repo/languages', () => {
+        networkHits += 1;
+        return HttpResponse.json({ JavaScript: 500 });
+      }),
+      http.get('https://api.github.com/repos/acme/page1-repo/commits', () => {
+        networkHits += 1;
+        return HttpResponse.json([{ sha: 'c'.repeat(40) }]);
+      }),
+      http.get('https://api.github.com/repos/acme/page1-repo/stats/commit_activity', () => {
+        networkHits += 1;
+        return HttpResponse.json([]);
+      }),
+      http.get('https://api.github.com/repos/acme/page1-repo/readme', () => {
+        networkHits += 1;
+        return HttpResponse.json({}, { status: 404 });
+      }),
+      http.get('https://api.github.com/repos/acme/page1-repo/git/trees/HEAD', () => {
+        networkHits += 1;
+        return HttpResponse.json({ truncated: false, tree: [{ type: 'blob', path: 'index.js' }] });
+      }),
+      http.get('https://api.github.com/repos/acme/page1-repo/contributors', () => {
+        networkHits += 1;
+        return HttpResponse.json(
+          [{ login: 'alice', contributions: 9 }, { login: 'bob', contributions: 4 }],
+          {
+            status: 200,
+            headers: {
+              Link: '<https://api.github.com/repos/acme/page1-repo/contributors?per_page=5&anon=1&page=1>; rel="last"',
+            },
+          }
+        );
+      })
+    );
+
+    const page1Res = await analyzeRepo('acme', 'page1-repo');
+    expect(page1Res.totalContributors).toBe(2);
+    expect(page1Res.availability.contributors).toBe('available');
+    expect(page1Res.contributorCountDetail).toBe('exact');
+
+    const hitsBeforeExhausted = networkHits;
+    const quotaBudget = createRequestBudget(DEFAULT_SCAN_REQUEST_BUDGET);
+    quotaBudget.markQuotaExhausted();
+
+    const retryGraceful = await fetchCommitActivity('acme', 'page1-repo', { budget: quotaBudget });
+    expect(retryGraceful.skippedByBudget).toBe(true);
+    expect(retryGraceful.skipReason).toBe('rate_limit_exhausted');
+    expect(retryGraceful.quotaExhausted).toBe(true);
+    expect(retryGraceful.commitActivityStatus).toBe('unavailable');
+    expect(networkHits).toBe(hitsBeforeExhausted);
+
+    await expect(analyzeRepo('acme', 'page1-repo', { budget: quotaBudget })).rejects.toMatchObject({
+      name: 'GHError',
+      code: 'rate_limit',
+    });
+    expect(networkHits).toBe(hitsBeforeExhausted);
+    const snap = quotaBudget.snapshot();
+    expect(snap.quotaExhausted).toBe(true);
+    expect(snap.skippedPaths.every((entry) => entry.reason === 'rate_limit_exhausted')).toBe(true);
   });
 });

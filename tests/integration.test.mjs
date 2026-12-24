@@ -4,6 +4,8 @@ import {
   analyzeRepo,
   fetchCommitActivity,
   classifyGitHubError,
+  clearEtagCache,
+  createRequestBudget,
   GHError,
 } from "../src/services/githubApi.js";
 import { analyzeArchitecture, buildAnalysis } from "../src/services/repoInsights.js";
@@ -66,7 +68,7 @@ function makeBaseRepoPayload(overrides = {}) {
 
 async function withMockedFetch(handler, fn) {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (url) => handler(String(url));
+  globalThis.fetch = async (url, init) => handler(String(url), init);
   try {
     return await fn();
   } finally {
@@ -622,4 +624,113 @@ test("analyzeArchitecture and detectRepoHygiene stay strictly in parity", () => 
   assert.equal(arch.hasTests, false);
   assert.equal(arch.hasTestConfig, true);
   assert.equal(arch.hasCI, true);
+});
+
+test("M1.8a preserves full commit SHA, accurate contributor availability, request budget, and ETag 304 handling", async () => {
+  clearEtagCache();
+  try {
+    const fullSha = "f".repeat(40);
+    let repoHits = 0;
+
+    const raw1 = await withMockedFetch(
+      (url) => {
+        if (url.endsWith("/repos/acme/widget")) {
+          repoHits += 1;
+          return jsonResponse(200, makeBaseRepoPayload({ subscribers_count: 500 }), {
+            etag: '"v1-repo"',
+            "x-ratelimit-limit": "60",
+            "x-ratelimit-remaining": "55",
+          });
+        }
+        if (url.includes("/commits?")) {
+          return jsonResponse(200, [{ sha: fullSha }]);
+        }
+        if (url.includes("/contributors")) {
+          return jsonResponse(200, [
+            { login: "alice", contributions: 20 },
+            { login: "bob", contributions: 10 },
+          ]);
+        }
+        return makeStandardRouter()(url);
+      },
+      () => analyzeRepo("acme", "widget")
+    );
+
+    assert.equal(repoHits, 1);
+    assert.equal(raw1.lastCommitSha, fullSha);
+    assert.equal(raw1.totalContributors, 2);
+    assert.equal(raw1.availability.contributors, "available");
+    assert.equal(raw1.requestBudget.used, 7);
+    assert.equal(raw1.requestBudget.remaining, 1);
+
+    // Verify 304 Not Modified reuses cached repo metadata without error
+    let conditionalIfNoneMatch = null;
+    const raw2 = await withMockedFetch(
+      (url, init = {}) => {
+        if (url.endsWith("/repos/acme/widget")) {
+          conditionalIfNoneMatch = init?.headers?.["If-None-Match"] || null;
+          return jsonResponse(304, null, {
+            "x-ratelimit-limit": "60",
+            "x-ratelimit-remaining": "55",
+          });
+        }
+        return makeStandardRouter({
+          commits: jsonResponse(200, [{ sha: fullSha }]),
+          contributors: jsonResponse(204, null),
+        })(url);
+      },
+      () => analyzeRepo("acme", "widget", { requestBudget: 7 })
+    );
+
+    assert.equal(conditionalIfNoneMatch, '"v1-repo"');
+    assert.equal(raw2.repoName, "acme/widget");
+    assert.equal(raw2.requestBudget.cacheHits304, 1);
+    // 204 contributors must be unavailable (null), never 500 subscribers_count
+    assert.equal(raw2.totalContributors, null);
+    assert.equal(raw2.availability.contributors, "unavailable");
+
+    const analysis2 = buildAnalysis(raw2, { nowMs: NOW_MS });
+    assert.equal(analysis2.lastCommitSha, fullSha);
+    assert.equal(analysis2.contributors, null);
+    assert.equal(analysis2.contributorsStatus, "unavailable");
+    assert.equal(analysis2.requestBudget.cacheHits304, 1);
+
+    // Regression: rel="last" page=1 + reused quota-exhausted budget
+    clearEtagCache();
+    let fetchCount = 0;
+    const page1Raw = await withMockedFetch(
+      (url) => {
+        fetchCount += 1;
+        if (url.includes("/contributors")) {
+          return jsonResponse(
+            200,
+            [{ login: "alice", contributions: 15 }, { login: "bob", contributions: 5 }],
+            { link: '<https://api.github.com/repos/acme/widget/contributors?per_page=5&anon=1&page=1>; rel="last"' }
+          );
+        }
+        return makeStandardRouter()(url);
+      },
+      () => analyzeRepo("acme", "widget")
+    );
+    assert.equal(page1Raw.totalContributors, 2);
+    assert.equal(page1Raw.contributorCountDetail, "exact");
+
+    const countBefore = fetchCount;
+    const exhaustedQuotaBudget = createRequestBudget(8);
+    exhaustedQuotaBudget.markQuotaExhausted();
+
+    const retrySkipped = await withMockedFetch(
+      (url) => {
+        fetchCount += 1;
+        return makeStandardRouter()(url);
+      },
+      () => fetchCommitActivity("acme", "widget", { budget: exhaustedQuotaBudget })
+    );
+    assert.equal(fetchCount, countBefore);
+    assert.equal(retrySkipped.skippedByBudget, true);
+    assert.equal(retrySkipped.skipReason, "rate_limit_exhausted");
+    assert.equal(retrySkipped.commitActivityStatus, "unavailable");
+  } finally {
+    clearEtagCache();
+  }
 });
