@@ -9,6 +9,7 @@ import {
   createRequestBudget,
   DEFAULT_SCAN_REQUEST_BUDGET,
   fetchCommitActivity,
+  fetchMaintenanceDetails,
   getEtagCacheSize,
   getLatestRateLimit,
   getStoredPatInfo,
@@ -565,5 +566,201 @@ describe('githubApi MSW integration', () => {
     const snap = quotaBudget.snapshot();
     expect(snap.quotaExhausted).toBe(true);
     expect(snap.skippedPaths.every((entry) => entry.reason === 'rate_limit_exhausted')).toBe(true);
+  });
+
+  it('keeps analyzeRepo within 8-request budget when contributors paginate (>100) and computes maintenance details within dedicated 5-request budget', async () => {
+    const requestedUrls = [];
+    server.use(
+      http.get('https://api.github.com/repos/acme/maint-budget', () =>
+        HttpResponse.json({
+          full_name: 'acme/maint-budget',
+          html_url: 'https://github.com/acme/maint-budget',
+          description: 'Maintenance budget test repo',
+          stargazers_count: 50,
+          forks_count: 5,
+          open_issues_count: 12,
+          watchers_count: 50,
+          language: 'JavaScript',
+          license: { spdx_id: 'MIT' },
+          private: false,
+          fork: false,
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2026-05-20T00:00:00Z',
+          pushed_at: '2026-05-20T00:00:00Z',
+          default_branch: 'main',
+          size: 500,
+          topics: ['testing'],
+          owner: { login: 'acme', type: 'Organization', avatar_url: null },
+        })
+      ),
+      http.get('https://api.github.com/repos/acme/maint-budget/languages', ({ request }) => {
+        requestedUrls.push(request.url);
+        return HttpResponse.json({ JavaScript: 1200 });
+      }),
+      http.get('https://api.github.com/repos/acme/maint-budget/contributors', ({ request }) => {
+        requestedUrls.push(request.url);
+        const page = new URL(request.url).searchParams.get('page');
+        if (page === '2') {
+          return HttpResponse.json([{ login: 'tail-user', contributions: 1 }]);
+        }
+        return HttpResponse.json(
+          [{ login: 'lead-user', contributions: 200 }],
+          {
+            headers: {
+              Link: '<https://api.github.com/repos/acme/maint-budget/contributors?per_page=100&anon=1&page=2>; rel="next", <https://api.github.com/repos/acme/maint-budget/contributors?per_page=100&anon=1&page=2>; rel="last"',
+            },
+          }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/maint-budget/commits', ({ request }) => {
+        requestedUrls.push(request.url);
+        return HttpResponse.json([
+          { sha: 'abcdef1234567890abcdef1234567890abcdef12', author: { login: 'lead-user' } },
+        ]);
+      }),
+      http.get('https://api.github.com/repos/acme/maint-budget/stats/commit_activity', ({ request }) => {
+        requestedUrls.push(request.url);
+        return HttpResponse.json([{ week: 1700000000, total: 3 }]);
+      }),
+      http.get('https://api.github.com/repos/acme/maint-budget/readme', ({ request }) => {
+        requestedUrls.push(request.url);
+        return new HttpResponse(null, { status: 404 });
+      }),
+      http.get('https://api.github.com/repos/acme/maint-budget/git/trees/HEAD', ({ request }) => {
+        requestedUrls.push(request.url);
+        return HttpResponse.json({ truncated: false, tree: [{ path: 'src/index.js', type: 'blob', size: 10 }] });
+      }),
+      http.get('https://api.github.com/repos/acme/maint-budget/pulls', ({ request }) => {
+        requestedUrls.push(request.url);
+        if (request.headers.get('if-none-match') === '"pulls-v1"') {
+          return new HttpResponse(null, { status: 304 });
+        }
+        return HttpResponse.json(
+          [{ created_at: '2026-05-01T00:00:00Z', merged_at: '2026-05-01T02:00:00Z' }],
+          { headers: { ETag: '"pulls-v1"' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/maint-budget/issues', ({ request }) => {
+        requestedUrls.push(request.url);
+        const state = new URL(request.url).searchParams.get('state');
+        if (state === 'closed') {
+          if (request.headers.get('if-none-match') === '"closed-issues-v1"') {
+            return new HttpResponse(null, { status: 304 });
+          }
+          return HttpResponse.json(
+            [{ created_at: '2026-05-01T00:00:00Z', closed_at: '2026-05-01T05:00:00Z' }],
+            { headers: { ETag: '"closed-issues-v1"' } }
+          );
+        }
+        if (request.headers.get('if-none-match') === '"open-issues-v1"') {
+          return new HttpResponse(null, { status: 304 });
+        }
+        return HttpResponse.json(
+          [{ id: 1, updated_at: '2026-01-01T00:00:00Z' }],
+          { headers: { ETag: '"open-issues-v1"' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/maint-budget/releases', ({ request }) => {
+        requestedUrls.push(request.url);
+        if (request.headers.get('if-none-match') === '"releases-v1"') {
+          return new HttpResponse(null, { status: 304 });
+        }
+        return HttpResponse.json(
+          [{ tag_name: 'v1.0.0', draft: false, prerelease: false, published_at: '2026-05-01T00:00:00Z' }],
+          { headers: { ETag: '"releases-v1"' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/maint-budget/community/profile', ({ request }) => {
+        requestedUrls.push(request.url);
+        if (request.headers.get('if-none-match') === '"community-v1"') {
+          return new HttpResponse(null, { status: 304 });
+        }
+        return HttpResponse.json(
+          { health_percentage: 90, files: { readme: {}, license: {} } },
+          { headers: { ETag: '"community-v1"' } }
+        );
+      })
+    );
+
+    const initial = await analyzeRepo('acme', 'maint-budget');
+    expect(initial.requestBudget.used).toBeLessThanOrEqual(8);
+    expect(initial.contributorsHasNext).toBe(true);
+    expect(initial.totalContributors).toBe(101);
+
+    const details = await fetchMaintenanceDetails('acme', 'maint-budget', {
+      nowMs: Date.parse('2026-06-01T00:00:00Z'),
+      openIssues: 12,
+      openIssuesAvailable: true,
+    });
+    expect(details.detailsStatus).toBe('completed');
+    expect(details.budget.limit).toBe(5);
+    expect(details.budget.used).toBe(5);
+
+    const cachedDetails = await fetchMaintenanceDetails('acme', 'maint-budget', {
+      nowMs: Date.parse('2026-06-01T00:00:00Z'),
+      openIssues: 12,
+      openIssuesAvailable: true,
+    });
+    expect(cachedDetails.budget.cacheHits304).toBe(5);
+    expect(requestedUrls.some((u) => u.includes('pulls'))).toBe(true);
+  });
+
+  it('continues on single endpoint 500 in fetchMaintenanceDetails, halts immediately on 429, and honors AbortSignal', async () => {
+    let issuesOpenCalled = 0;
+    let releasesCalledAfterRateLimit = 0;
+
+    server.use(
+      http.get('https://api.github.com/repos/acme/maint-partial/pulls', () =>
+        new HttpResponse(JSON.stringify({ message: 'Server Error' }), { status: 500 })
+      ),
+      http.get('https://api.github.com/repos/acme/maint-partial/issues', () => {
+        issuesOpenCalled += 1;
+        return HttpResponse.json([]);
+      }),
+      http.get('https://api.github.com/repos/acme/maint-partial/releases', () => HttpResponse.json([])),
+      http.get('https://api.github.com/repos/acme/maint-partial/community/profile', () =>
+        new HttpResponse(null, { status: 404 })
+      )
+    );
+
+    const partial = await fetchMaintenanceDetails('acme', 'maint-partial', {
+      nowMs: Date.parse('2026-06-01T00:00:00Z'),
+      openIssues: 0,
+      openIssuesAvailable: true,
+    });
+    expect(partial.detailsStatus).toBe('partial');
+    expect(partial.endpoints.closedPulls.status).toBe('unavailable');
+    expect(partial.endpoints.closedIssues.status).toBe('available');
+    expect(partial.endpoints.openIssues.status).toBe('available');
+    expect(partial.endpoints.openIssues.reason).toBe('zero_open_issues_confirmed');
+    expect(partial.endpoints.communityProfile.reason).toBe('not_applicable_404');
+    expect(issuesOpenCalled).toBe(1); // closed only; open skipped because openIssues === 0
+
+    server.use(
+      http.get('https://api.github.com/repos/acme/maint-rl/pulls', () =>
+        new HttpResponse(JSON.stringify({ message: 'API rate limit exceeded' }), {
+          status: 429,
+          headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800000000' },
+        })
+      ),
+      http.get('https://api.github.com/repos/acme/maint-rl/releases', () => {
+        releasesCalledAfterRateLimit += 1;
+        return HttpResponse.json([]);
+      })
+    );
+
+    const rlRes = await fetchMaintenanceDetails('acme', 'maint-rl', {
+      nowMs: Date.parse('2026-06-01T00:00:00Z'),
+    });
+    expect(rlRes.detailsStatus).toBe('failed');
+    expect(rlRes.budget.quotaExhausted).toBe(true);
+    expect(rlRes.endpoints.releases.reason).toBe('rate_limit_exhausted');
+    expect(releasesCalledAfterRateLimit).toBe(0);
+
+    const abortController = new AbortController();
+    abortController.abort();
+    await expect(
+      fetchMaintenanceDetails('acme', 'maint-rl', { signal: abortController.signal })
+    ).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

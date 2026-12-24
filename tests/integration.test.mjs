@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   analyzeRepo,
   fetchCommitActivity,
+  fetchMaintenanceDetails,
   classifyGitHubError,
   clearEtagCache,
   createRequestBudget,
@@ -822,6 +823,67 @@ test("M1.8a preserves full commit SHA, accurate contributor availability, reques
     assert.equal(analysisWithOsv.securityScore, null);
     assert.equal(analysisWithOsv.requestBudget.used, 7);
     assert.equal(analysisWithOsv.lastCommitSha, fullSha);
+
+    // M1.3 integration: initial concentration + on-demand maintenance details (budget <= 5) + deterministic buildAnalysis
+    assert.equal(analysisWithOsv.maintenanceMetrics.status, "initial");
+    assert.equal(analysisWithOsv.maintenanceMetrics.contributorConcentration.lifetime.status, "available");
+    assert.equal(analysisWithOsv.maintenanceMetrics.issueFirstResponseLatency.status, "unavailable");
+    assert.equal(
+      analysisWithOsv.maintenanceMetrics.issueFirstResponseLatency.reason,
+      "requires_per_item_comment_fetches"
+    );
+
+    let maintCalls = 0;
+    const maintDetails = await withMockedFetch(
+      (url) => {
+        maintCalls += 1;
+        if (url.includes("/pulls?")) {
+          return jsonResponse(200, [
+            { created_at: "2026-05-01T00:00:00Z", merged_at: "2026-05-01T04:00:00Z" },
+            { created_at: "2026-05-02T00:00:00Z", merged_at: null },
+          ]);
+        }
+        if (url.includes("/issues?") && url.includes("state=closed")) {
+          return jsonResponse(200, [
+            { created_at: "2026-05-01T00:00:00Z", closed_at: "2026-05-01T06:00:00Z" },
+          ]);
+        }
+        if (url.includes("/issues?") && url.includes("state=open")) {
+          return jsonResponse(200, [
+            { id: 1, updated_at: "2026-01-01T00:00:00Z" },
+            { id: 2, updated_at: "2026-05-10T00:00:00Z" },
+          ]);
+        }
+        if (url.includes("/releases?")) {
+          return jsonResponse(200, [
+            { tag_name: "v1.0.0", draft: false, published_at: "2026-05-01T00:00:00Z" },
+          ]);
+        }
+        if (url.includes("/community/profile")) {
+          return jsonResponse(200, { health_percentage: 92, files: { readme: {}, license: {} } });
+        }
+        return jsonResponse(404, { message: "Not Found" });
+      },
+      () =>
+        fetchMaintenanceDetails("acme", "widget", {
+          nowMs: NOW_MS,
+          openIssues: 2,
+          openIssuesAvailable: true,
+        })
+    );
+
+    assert.equal(maintCalls, 5);
+    assert.equal(maintDetails.detailsStatus, "completed");
+    const analysisWithMaint = buildAnalysis(
+      { ...rawLockRes, maintenanceDetails: maintDetails },
+      { nowMs: NOW_MS }
+    );
+    assert.equal(analysisWithMaint.maintenanceMetrics.status, "partial");
+    assert.equal(analysisWithMaint.maintenanceMetrics.pullRequestMetrics.mergeRatePct, 50);
+    assert.equal(analysisWithMaint.maintenanceMetrics.staleIssueRatio.sampleSize, 2);
+    assert.equal(analysisWithMaint.maintenanceMetrics.staleIssueRatio.isLimitedEvidence, true);
+    assert.equal(analysisWithMaint.maintenanceMetrics.communityProfile.healthPercentage, 92);
+    assert.equal(analysisWithMaint.scoringVersion, "v1.0");
     clearOsvCache();
   } finally {
     clearEtagCache();

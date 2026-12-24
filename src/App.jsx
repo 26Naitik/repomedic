@@ -6,7 +6,7 @@ import LoadingScreen from "./components/LoadingScreen";
 import Dashboard from "./components/Dashboard";
 import OnboardingGuide from "./components/OnboardingGuide";
 import ErrorScreen from "./components/ErrorScreen";
-import { parseGitHubUrl, analyzeRepo, fetchCommitActivity, GHError } from "./services/githubApi";
+import { parseGitHubUrl, analyzeRepo, fetchCommitActivity, fetchMaintenanceDetails, GHError } from "./services/githubApi";
 import { buildAnalysis } from "./services/repoInsights";
 import { computeInitialVulnerabilityScan, scanDependenciesWithOsv } from "./services/osvApi";
 
@@ -46,11 +46,13 @@ export default function App() {
   const [commitRetryState, setCommitRetryState] = useState({ loading: false, message: null, error: null });
   const scanGenerationRef = useRef(0);
   const osvAbortRef = useRef(null);
+  const maintenanceAbortRef = useRef(null);
   const rawDataRef = useRef(null);
 
   useEffect(() => {
     return () => {
       osvAbortRef.current?.abort();
+      maintenanceAbortRef.current?.abort();
     };
   }, []);
 
@@ -80,7 +82,9 @@ export default function App() {
         };
         rawDataRef.current = nextRaw;
         setRawData(nextRaw);
-        setAnalysis(buildAnalysis(nextRaw));
+        const rebuildNowMs =
+          nextRaw.maintenanceDetails?.fetchedAtMs ?? nextRaw.fetchedAtMs;
+        setAnalysis(buildAnalysis(nextRaw, { nowMs: rebuildNowMs }));
       }
     }
 
@@ -100,7 +104,9 @@ export default function App() {
       };
       rawDataRef.current = updatedRaw;
       setRawData(updatedRaw);
-      setAnalysis(buildAnalysis(updatedRaw));
+      const rebuildNowMs =
+        updatedRaw.maintenanceDetails?.fetchedAtMs ?? updatedRaw.fetchedAtMs;
+      setAnalysis(buildAnalysis(updatedRaw, { nowMs: rebuildNowMs }));
     } catch (err) {
       if (err?.name === "AbortError" || controller?.signal?.aborted || generation !== scanGenerationRef.current) {
         return;
@@ -121,12 +127,15 @@ export default function App() {
       };
       rawDataRef.current = failedRaw;
       setRawData(failedRaw);
-      setAnalysis(buildAnalysis(failedRaw));
+      const rebuildNowMs =
+        failedRaw.maintenanceDetails?.fetchedAtMs ?? failedRaw.fetchedAtMs;
+      setAnalysis(buildAnalysis(failedRaw, { nowMs: rebuildNowMs }));
     }
   }
 
   async function handleAnalyze(url) {
     osvAbortRef.current?.abort();
+    maintenanceAbortRef.current?.abort();
     const generation = ++scanGenerationRef.current;
 
     const parsed = parseGitHubUrl(url);
@@ -180,7 +189,7 @@ export default function App() {
           }
         : raw;
 
-      const result = buildAnalysis(initialRaw);
+      const result = buildAnalysis(initialRaw, { nowMs: initialRaw.fetchedAtMs });
       rawDataRef.current = initialRaw;
       setRawData(initialRaw);
       setAnalysis(result);
@@ -262,7 +271,9 @@ export default function App() {
       };
       rawDataRef.current = updatedRaw;
       setRawData(updatedRaw);
-      setAnalysis(buildAnalysis(updatedRaw));
+      const rebuildNowMs =
+        updatedRaw.maintenanceDetails?.fetchedAtMs ?? updatedRaw.fetchedAtMs;
+      setAnalysis(buildAnalysis(updatedRaw, { nowMs: rebuildNowMs }));
       if (res.commitActivityDetail === "computing_202") {
         setCommitRetryState({
           loading: false,
@@ -291,8 +302,72 @@ export default function App() {
     void runProgressiveOsvScan(snapshot.dependencyInventory, scanGenerationRef.current);
   }
 
+  async function handleFetchMaintenanceMetrics() {
+    const snapshot = rawDataRef.current || rawData;
+    if (!snapshot?.owner || !snapshot?.repo) return;
+    if (snapshot.maintenanceDetails?.detailsStatus === "loading") return;
+
+    maintenanceAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    maintenanceAbortRef.current = controller;
+    const generation = scanGenerationRef.current;
+
+    const loadingRaw = {
+      ...snapshot,
+      maintenanceDetails: {
+        ...(snapshot.maintenanceDetails || {}),
+        detailsStatus: "loading",
+        detailsError: null,
+      },
+    };
+    rawDataRef.current = loadingRaw;
+    setRawData(loadingRaw);
+    setAnalysis(buildAnalysis(loadingRaw, { nowMs: loadingRaw.fetchedAtMs }));
+
+    try {
+      const details = await fetchMaintenanceDetails(snapshot.owner, snapshot.repo, {
+        isPrivate: Boolean(snapshot.isPrivate),
+        openIssues: snapshot.openIssues,
+        openIssuesAvailable: snapshot.availability?.openIssues === "available",
+        signal: controller?.signal || null,
+      });
+
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current || !rawDataRef.current) {
+        return;
+      }
+
+      const currentRaw = rawDataRef.current;
+      const updatedRaw = {
+        ...currentRaw,
+        maintenanceDetails: details,
+      };
+      rawDataRef.current = updatedRaw;
+      setRawData(updatedRaw);
+      setAnalysis(buildAnalysis(updatedRaw, { nowMs: details.fetchedAtMs ?? updatedRaw.fetchedAtMs }));
+    } catch (err) {
+      if (err?.name === "AbortError" || controller?.signal?.aborted) return;
+      if (generation !== scanGenerationRef.current || !rawDataRef.current) return;
+
+      const currentRaw = rawDataRef.current;
+      const failedRaw = {
+        ...currentRaw,
+        maintenanceDetails: {
+          detailsStatus: "failed",
+          detailsError: err?.message || "Failed to fetch maintenance metrics.",
+          fetchedAtMs: Date.now(),
+          endpoints: {},
+          budget: null,
+        },
+      };
+      rawDataRef.current = failedRaw;
+      setRawData(failedRaw);
+      setAnalysis(buildAnalysis(failedRaw, { nowMs: failedRaw.maintenanceDetails.fetchedAtMs }));
+    }
+  }
+
   function handleReset() {
     osvAbortRef.current?.abort();
+    maintenanceAbortRef.current?.abort();
     scanGenerationRef.current += 1;
     rawDataRef.current = null;
     setState("idle");
@@ -353,6 +428,7 @@ export default function App() {
                   onRetryCommitActivity={handleRetryCommitActivity}
                   commitRetryState={commitRetryState}
                   onRetryOsvScan={handleRetryOsvScan}
+                  onFetchMaintenanceMetrics={handleFetchMaintenanceMetrics}
                 />
               </motion.div>
             )}

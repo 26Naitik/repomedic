@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import App from '../src/App.jsx';
 import Dashboard from '../src/components/Dashboard.jsx';
 import SecurityPanel from '../src/components/SecurityPanel.jsx';
+import MaintenancePanel from '../src/components/MaintenancePanel.jsx';
 import ScorePanel from '../src/components/ScorePanel.jsx';
 import CommitActivity from '../src/components/CommitActivity.jsx';
 import ErrorScreen from '../src/components/ErrorScreen.jsx';
@@ -619,4 +620,241 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     });
     expect(osvCalls).toBe(2);
   }, 10000);
+
+  it('MaintenancePanel renders zero-cost concentration, unavailable first response, and limited-evidence stale disclosure', () => {
+    const onFetchDetails = vi.fn();
+    const initialMetrics = {
+      status: 'initial',
+      detailsStatus: 'not_requested',
+      detailsError: null,
+      budget: null,
+      contributorConcentration: {
+        lifetime: {
+          status: 'available',
+          evidenceLevel: 'VERIFIED',
+          contributorCount: 4,
+          totalContributions: 100,
+          top1SharePct: 55,
+          top3SharePct: 90,
+          busFactor50: 1,
+        },
+        recentSample: {
+          status: 'available',
+          evidenceLevel: 'sampled',
+          sampleSize: 20,
+          uniqueAuthors: 5,
+          top1SharePct: 45,
+          top3SharePct: 80,
+          busFactor50: 2,
+        },
+      },
+      issueFirstResponseLatency: { status: 'unavailable', reason: 'requires_per_item_comment_fetches' },
+      prFirstResponseLatency: { status: 'unavailable', reason: 'requires_per_item_comment_fetches' },
+    };
+
+    const { rerender } = render(
+      <MaintenancePanel maintenanceMetrics={initialMetrics} onFetchDetails={onFetchDetails} />
+    );
+
+    expect(screen.getByText('Maintenance & Contributor Health')).toBeInTheDocument();
+    expect(screen.getByText(/Requires per-item comment\/review fetches/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Fetch Maintenance Metrics/i }));
+    expect(onFetchDetails).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <MaintenancePanel
+        maintenanceMetrics={{
+          ...initialMetrics,
+          status: 'partial',
+          detailsStatus: 'partial',
+          budget: { used: 5, limit: 5, cacheHits304: 0, quotaExhausted: false },
+          issueCloseLatency: {
+            status: 'available',
+            medianHours: 14.5,
+            sampleSize: 12,
+            rawItemsInspected: 14,
+            prItemsExcluded: 2,
+          },
+          staleIssueRatio: {
+            status: 'partial',
+            staleRatioPct: 50,
+            staleCount: 1,
+            sampleSize: 2,
+            rawItemsInspected: 24,
+            prItemsExcluded: 22,
+            isLimitedEvidence: true,
+          },
+          pullRequestMetrics: {
+            status: 'available',
+            mergeRatePct: 80,
+            medianMergeLatencyHours: 6,
+            mergedCount: 4,
+            sampleSize: 5,
+            excludedCount: 1,
+          },
+          releaseCadence: {
+            status: 'available',
+            evidenceLevel: 'VERIFIED',
+            releaseCount: 0,
+            reason: 'no_releases_published',
+          },
+          communityProfile: {
+            status: 'available',
+            healthPercentage: 85,
+            files: { readme: true, license: true, contributing: false, codeOfConduct: false, issueTemplate: true, pullRequestTemplate: false },
+          },
+        }}
+        onFetchDetails={onFetchDetails}
+      />
+    );
+
+    expect(screen.getByText('Sampled: oldest 50 open issues')).toBeInTheDocument();
+    expect(screen.getByText('Limited evidence')).toBeInTheDocument();
+    expect(screen.getByText(/1 stale of 2 non-PR issues \(24 inspected, 22 PRs excluded\)\. Sample only — not repo-wide\./i)).toBeInTheDocument();
+    expect(screen.getByText(/1 excluded: invalid timestamps/i)).toBeInTheDocument();
+    expect(screen.getByText('85%')).toBeInTheDocument();
+  });
+
+  it('App fetches on-demand maintenance metrics, includes them in JSON export, and aborts in-flight fetch on Reset', async () => {
+    let abortObserved = false;
+    let resolveDeferredMaintenance;
+    const deferredMaintenancePromise = new Promise((resolve, reject) => {
+      resolveDeferredMaintenance = { resolve, reject };
+    });
+
+    const sha = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+    const makeRes = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: {
+        get: (name) => (name?.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      text: () => Promise.resolve(typeof body === 'string' ? body : JSON.stringify(body)),
+      json: () => Promise.resolve(body),
+    });
+
+    let maintenancePhase = 'complete';
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init = {}) => {
+      const target = typeof url === 'string' ? url : url.url;
+      if (target.includes('/pulls') || target.includes('/issues') || target.includes('/releases') || target.includes('/community/profile')) {
+        if (maintenancePhase === 'abortable') {
+          if (init.signal) {
+            init.signal.addEventListener('abort', () => {
+              abortObserved = true;
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              resolveDeferredMaintenance.reject(err);
+            });
+          }
+          return deferredMaintenancePromise;
+        }
+        if (target.includes('/pulls')) {
+          return Promise.resolve(makeRes(200, [{ created_at: '2026-05-01T00:00:00Z', merged_at: '2026-05-01T02:00:00Z' }]));
+        }
+        if (target.includes('/issues') && target.includes('state=closed')) {
+          return Promise.resolve(makeRes(200, [{ created_at: '2026-05-01T00:00:00Z', closed_at: '2026-05-01T03:00:00Z' }]));
+        }
+        if (target.includes('/issues') && target.includes('state=open')) {
+          return Promise.resolve(makeRes(200, [{ id: 1, updated_at: '2026-01-01T00:00:00Z' }]));
+        }
+        if (target.includes('/releases')) {
+          return Promise.resolve(makeRes(200, [{ tag_name: 'v1.0.0', draft: false, published_at: '2026-05-01T00:00:00Z' }]));
+        }
+        if (target.includes('/community/profile')) {
+          return Promise.resolve(makeRes(200, { health_percentage: 80, files: { readme: {}, license: {} } }));
+        }
+      }
+      if (target.endsWith('/languages')) return Promise.resolve(makeRes(200, { JavaScript: 1000 }));
+      if (target.includes('/contributors')) return Promise.resolve(makeRes(200, [{ login: 'alice', contributions: 10 }]));
+      if (target.includes('/commits')) return Promise.resolve(makeRes(200, [{ sha, author: { login: 'alice' } }]));
+      if (target.endsWith('/stats/commit_activity')) return Promise.resolve(makeRes(200, []));
+      if (target.endsWith('/readme')) return Promise.resolve(makeRes(404, {}));
+      if (target.includes('/git/trees/')) {
+        return Promise.resolve(makeRes(200, { truncated: false, tree: [{ type: 'blob', path: 'src/index.js', size: 10 }] }));
+      }
+      return Promise.resolve(
+        makeRes(200, {
+          full_name: 'acme/maint-ui',
+          html_url: 'https://github.com/acme/maint-ui',
+          description: 'Maintenance UI test repo.',
+          stargazers_count: 10,
+          forks_count: 2,
+          open_issues_count: 3,
+          watchers_count: 10,
+          language: 'JavaScript',
+          license: { spdx_id: 'MIT' },
+          private: false,
+          fork: false,
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2026-05-20T00:00:00Z',
+          pushed_at: '2026-05-20T00:00:00Z',
+          default_branch: 'main',
+          size: 100,
+          topics: ['maint'],
+          homepage: null,
+          owner: { login: 'acme', avatar_url: null, type: 'Organization' },
+        })
+      );
+    });
+
+    const origCreateObjectURL = globalThis.URL.createObjectURL;
+    const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+    const createObjectUrlMock = vi.fn(() => 'blob:maint-json');
+    const revokeObjectUrlMock = vi.fn();
+    globalThis.URL.createObjectURL = createObjectUrlMock;
+    globalThis.URL.revokeObjectURL = revokeObjectUrlMock;
+
+    try {
+      render(<App />);
+      const input = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+      fireEvent.change(input, { target: { value: 'https://github.com/acme/maint-ui' } });
+      fireEvent.submit(input.closest('form'));
+
+      await waitFor(
+        () => {
+          expect(screen.getByText('Maintenance & Contributor Health')).toBeInTheDocument();
+        },
+        { timeout: 6000 }
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /Fetch Maintenance Metrics/i }));
+      await waitFor(() => {
+        expect(screen.getByText('Deep metrics fetched')).toBeInTheDocument();
+        expect(screen.getByText('80%')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /Export JSON/i }));
+      const exportedBlob = createObjectUrlMock.mock.calls.at(-1)?.[0];
+      const exportedObj = JSON.parse(await exportedBlob.text());
+      expect(exportedObj.maintenanceMetrics.detailsStatus).toBe('completed');
+      expect(exportedObj.maintenanceMetrics.communityProfile.healthPercentage).toBe(80);
+
+      // Re-analyze in abortable mode and verify Reset aborts in-flight fetch cleanly
+      maintenancePhase = 'abortable';
+      fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+      const input2 = await screen.findByPlaceholderText(
+        /github\.com\/owner\/repository/i,
+        {},
+        { timeout: 3000 }
+      );
+      fireEvent.change(input2, { target: { value: 'https://github.com/acme/maint-ui' } });
+      fireEvent.submit(input2.closest('form'));
+
+      await waitFor(
+        () => {
+          expect(screen.getByRole('button', { name: /Fetch Maintenance Metrics/i })).toBeInTheDocument();
+        },
+        { timeout: 6000 }
+      );
+      fireEvent.click(screen.getByRole('button', { name: /Fetch Maintenance Metrics/i }));
+      fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+
+      await waitFor(() => {
+        expect(abortObserved).toBe(true);
+      });
+    } finally {
+      globalThis.URL.createObjectURL = origCreateObjectURL;
+      globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  }, 15000);
 });

@@ -1,6 +1,9 @@
 import { fetchRepoLockfiles } from "./lockfiles.js";
+import { MAINTENANCE_REQUEST_BUDGET } from "./maintenanceMetrics.js";
 
 const BASE = "https://api.github.com";
+export const CONTRIBUTORS_PER_PAGE = 100;
+export const COMMITS_SAMPLE_PER_PAGE = 100;
 
 /** Parse "owner/repo" from any GitHub URL shape */
 export function parseGitHubUrl(url) {
@@ -199,10 +202,11 @@ export function getEtagCacheSize() {
 
 function parsePaginationLink(linkHeader) {
   if (typeof linkHeader !== "string" || !linkHeader.trim()) {
-    return { hasNext: false, lastPage: null };
+    return { hasNext: false, lastPage: null, perPage: null };
   }
   let hasNext = false;
   let lastPage = null;
+  let perPage = null;
 
   for (const part of linkHeader.split(",")) {
     const relMatch = part.match(/;\s*rel=["']?([^"';]+)["']?/i);
@@ -213,17 +217,25 @@ function parsePaginationLink(linkHeader) {
     }
     if (rels.includes("last")) {
       const urlMatch = part.match(/<([^>]+)>/);
-      const pageMatch = urlMatch?.[1]?.match(/[?&]page=(\d+)/i);
+      const urlStr = urlMatch?.[1] || "";
+      const pageMatch = urlStr.match(/[?&]page=(\d+)/i);
       if (pageMatch) {
         const parsed = Number.parseInt(pageMatch[1], 10);
         if (Number.isSafeInteger(parsed) && parsed >= 1) {
           lastPage = parsed;
         }
       }
+      const perPageMatch = urlStr.match(/[?&]per_page=(\d+)/i);
+      if (perPageMatch) {
+        const parsedPerPage = Number.parseInt(perPageMatch[1], 10);
+        if (Number.isSafeInteger(parsedPerPage) && parsedPerPage >= 1) {
+          perPage = parsedPerPage;
+        }
+      }
     }
   }
 
-  return { hasNext, lastPage };
+  return { hasNext, lastPage, perPage };
 }
 
 /** Create a deterministic per-scan GitHub API request budget tracker. */
@@ -438,7 +450,8 @@ async function ghFetchDetailed(path, options = {}) {
     headers["If-None-Match"] = cachedEntry.etag;
   }
 
-  const res = await fetch(`${BASE}${path}`, { headers });
+  const fetchInit = options.signal ? { headers, signal: options.signal } : { headers };
+  const res = await fetch(`${BASE}${path}`, fetchInit);
   const rateLimit = extractRateLimit(res.headers, options.nowMs);
   recordRateLimitSnapshot(rateLimit);
 
@@ -630,8 +643,8 @@ export async function analyzeRepo(owner, repo, options = {}) {
   const readmePath = `/repos/${owner}/${repo}/readme`;
   const languagesPath = `/repos/${owner}/${repo}/languages`;
   const activityPath = `/repos/${owner}/${repo}/stats/commit_activity`;
-  const contributorsPath = `/repos/${owner}/${repo}/contributors?per_page=5&anon=1`;
-  const commitsPath = `/repos/${owner}/${repo}/commits?per_page=1`;
+  const contributorsPath = `/repos/${owner}/${repo}/contributors?per_page=${CONTRIBUTORS_PER_PAGE}&anon=1`;
+  const commitsPath = `/repos/${owner}/${repo}/commits?per_page=${COMMITS_SAMPLE_PER_PAGE}`;
 
   const [treeSettled, readmeRaw, languages, activity, contributors, commits] =
     await Promise.allSettled([
@@ -683,6 +696,7 @@ export async function analyzeRepo(owner, repo, options = {}) {
   let totalContributors = null;
   let contributorsAvailability = "unavailable";
   let contributorCountDetail = "unavailable";
+  let contributorsHasNext = false;
 
   if (contributors.status === "fulfilled") {
     if (contributors.value.skipped) {
@@ -690,13 +704,15 @@ export async function analyzeRepo(owner, repo, options = {}) {
     } else if (contributors.value.status === 200 && Array.isArray(contributors.value.data)) {
       contributorList = contributors.value.data;
       const linkInfo = parsePaginationLink(readHeader(contributors.value.headers, "link"));
+      contributorsHasNext = linkInfo.hasNext || (linkInfo.lastPage !== null && linkInfo.lastPage > 1);
 
       if (!linkInfo.hasNext && (linkInfo.lastPage === null || linkInfo.lastPage === 1)) {
         totalContributors = contributorList.length;
         contributorsAvailability = "available";
         contributorCountDetail = "exact";
       } else if (linkInfo.lastPage !== null && linkInfo.lastPage > 1) {
-        const lastPagePath = `/repos/${owner}/${repo}/contributors?per_page=5&anon=1&page=${linkInfo.lastPage}`;
+        const pageSize = linkInfo.perPage || CONTRIBUTORS_PER_PAGE;
+        const lastPagePath = `/repos/${owner}/${repo}/contributors?per_page=${pageSize}&anon=1&page=${linkInfo.lastPage}`;
         if (budget.tryConsume(lastPagePath)) {
           try {
             const lastRes = await ghFetchDetailed(lastPagePath, {
@@ -705,7 +721,7 @@ export async function analyzeRepo(owner, repo, options = {}) {
               cacheable: allowSubCache,
             });
             if (lastRes.status === 200 && Array.isArray(lastRes.data) && lastRes.data.length > 0) {
-              totalContributors = (linkInfo.lastPage - 1) * 5 + lastRes.data.length;
+              totalContributors = (linkInfo.lastPage - 1) * pageSize + lastRes.data.length;
               contributorsAvailability = "available";
               contributorCountDetail = "exact_paginated";
             } else {
@@ -726,13 +742,14 @@ export async function analyzeRepo(owner, repo, options = {}) {
     }
   }
 
-  // Preserve full commit SHA without truncation
-  const rawCommitSha =
+  // Preserve full commit SHA and retain recent commit list for author concentration sampling
+  const commitsAvailable =
     commits.status === "fulfilled" &&
     !commits.value.skipped &&
-    Array.isArray(commits.value.data)
-      ? commits.value.data[0]?.sha
-      : null;
+    commits.value.status === 200 &&
+    Array.isArray(commits.value.data);
+  const recentCommits = commitsAvailable ? commits.value.data : [];
+  const rawCommitSha = recentCommits[0]?.sha ?? null;
   const lastCommitSha =
     typeof rawCommitSha === "string" && rawCommitSha.trim() ? rawCommitSha.trim() : null;
 
@@ -811,6 +828,7 @@ export async function analyzeRepo(owner, repo, options = {}) {
     fileTree:       fileTreeAvailability,
     commitActivity: commitActivityAvailability,
     contributors:   contributorsAvailability,
+    recentCommits:  commitsAvailable ? "available" : "unavailable",
     techStack:      languagesAvailable ? "available" : "unavailable",
     description:    descriptionAvailable ? "available" : "unavailable",
     license:        licenseAvailable ? "available" : "unavailable",
@@ -823,6 +841,11 @@ export async function analyzeRepo(owner, repo, options = {}) {
     isFork:         typeof data.fork === "boolean" ? "available" : "unavailable",
     pushedAt:       typeof data.pushed_at === "string" && Number.isFinite(Date.parse(data.pushed_at)) ? "available" : "unavailable",
   };
+
+  const fetchedAtMs =
+    typeof options.nowMs === "number" && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
 
   return {
     // Core
@@ -857,6 +880,8 @@ export async function analyzeRepo(owner, repo, options = {}) {
     contributorList,
     totalContributors,
     contributorCountDetail,
+    contributorsHasNext,
+    recentCommits,
     lastCommitSha,
     weeklyActivity,
     commitActivityStatus,
@@ -868,8 +893,244 @@ export async function analyzeRepo(owner, repo, options = {}) {
     availability,
     requestBudget: budget.snapshot(),
     dependencyInventory,
+    fetchedAtMs,
 
     // Raw for extra use
     _raw: data,
+  };
+}
+
+/**
+ * Fetch optional M1.3 maintenance endpoints on demand with a dedicated 5-request budget,
+ * real GitHub quota enforcement, ETag caching, and immediate rate-limit halting.
+ */
+export async function fetchMaintenanceDetails(owner, repo, options = {}) {
+  if (options.signal?.aborted) {
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
+  const fetchedAtMs =
+    typeof options.nowMs === "number" && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
+  const budget = isBudgetTracker(options.budget)
+    ? options.budget
+    : createRequestBudget(options.requestBudget ?? MAINTENANCE_REQUEST_BUDGET);
+
+  const repoKey = `${String(owner).toLowerCase()}/${String(repo).toLowerCase()}`;
+  const hasAuth = Boolean((getStoredPatInfo().token || import.meta?.env?.VITE_GITHUB_TOKEN || "").trim());
+  const cacheable =
+    options.isPrivate === true
+      ? false
+      : !knownPrivateRepos.has(repoKey) && (!hasAuth || knownPublicRepos.has(repoKey));
+
+  const zeroOpenConfirmed =
+    options.openIssuesAvailable === true && options.openIssues === 0;
+
+  const plan = [
+    {
+      key: "closedPulls",
+      path: `/repos/${owner}/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=50`,
+      expectType: "array",
+    },
+    {
+      key: "closedIssues",
+      path: `/repos/${owner}/${repo}/issues?state=closed&sort=updated&direction=desc&per_page=50`,
+      expectType: "array",
+    },
+    {
+      key: "openIssues",
+      path: `/repos/${owner}/${repo}/issues?state=open&sort=updated&direction=asc&per_page=50`,
+      expectType: "array",
+      skipReason: zeroOpenConfirmed ? "zero_open_issues_confirmed" : null,
+    },
+    {
+      key: "releases",
+      path: `/repos/${owner}/${repo}/releases?per_page=20`,
+      expectType: "array",
+    },
+    {
+      key: "communityProfile",
+      path: `/repos/${owner}/${repo}/community/profile`,
+      expectType: "object",
+    },
+  ];
+
+  const endpoints = {};
+  let succeededCount = 0;
+  let errorCount = 0;
+  let detailsError = null;
+
+  const fillRemaining = (startIdx, reason) => {
+    for (let k = startIdx; k < plan.length; k += 1) {
+      const rem = plan[k];
+      if (!endpoints[rem.key]) {
+        endpoints[rem.key] = {
+          status: "unavailable",
+          reason: rem.skipReason || reason,
+          data: rem.skipReason ? [] : null,
+          hasNext: false,
+        };
+      }
+    }
+  };
+
+  if (latestRateLimit?.remaining === 0 || budget.isQuotaExhausted?.()) {
+    budget.markQuotaExhausted();
+    fillRemaining(0, "rate_limit_exhausted");
+    return {
+      detailsStatus: "failed",
+      detailsError: "GitHub API rate limit exhausted (0 remaining). Wait for reset or add a Personal Access Token.",
+      fetchedAtMs,
+      endpoints,
+      budget: budget.snapshot(),
+    };
+  }
+
+  for (let i = 0; i < plan.length; i += 1) {
+    const step = plan[i];
+    if (step.skipReason) {
+      endpoints[step.key] = {
+        status: "available",
+        reason: step.skipReason,
+        data: [],
+        hasNext: false,
+      };
+      succeededCount += 1;
+      continue;
+    }
+
+    if (latestRateLimit?.remaining === 0 || budget.isQuotaExhausted?.()) {
+      budget.markQuotaExhausted();
+      detailsError = "Stopped remaining maintenance requests after GitHub rate limit reached zero.";
+      fillRemaining(i, "rate_limit_exhausted");
+      errorCount += plan.length - i;
+      break;
+    }
+
+    if (!budget.tryConsume(step.path)) {
+      const reason = budget.isQuotaExhausted?.() ? "rate_limit_exhausted" : "budget_exhausted";
+      endpoints[step.key] = { status: "unavailable", reason, data: null, hasNext: false };
+      errorCount += 1;
+      if (reason === "rate_limit_exhausted") {
+        fillRemaining(i + 1, "rate_limit_exhausted");
+        errorCount += plan.length - (i + 1);
+        break;
+      }
+      continue;
+    }
+
+    try {
+      const res = await ghFetchDetailed(step.path, {
+        nowMs: fetchedAtMs,
+        budget,
+        cacheable,
+        signal: options.signal,
+      });
+
+      const validShape =
+        res.status === 200 &&
+        (step.expectType === "array" ? Array.isArray(res.data) : isPlainObject(res.data));
+
+      if (validShape) {
+        const linkInfo = parsePaginationLink(readHeader(res.headers, "link"));
+        endpoints[step.key] = {
+          status: "available",
+          reason: null,
+          data: res.data,
+          hasNext: linkInfo.hasNext || (linkInfo.lastPage !== null && linkInfo.lastPage > 1),
+        };
+        succeededCount += 1;
+      } else {
+        endpoints[step.key] = {
+          status: "unavailable",
+          reason: "fetch_failed",
+          data: null,
+          hasNext: false,
+        };
+        errorCount += 1;
+      }
+
+      if (res.rateLimit?.remaining === 0) {
+        budget.markQuotaExhausted();
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || options.signal?.aborted) {
+        throw err;
+      }
+
+      if (
+        err instanceof GHError &&
+        (err.code === "rate_limit" ||
+          err.code === "secondary_rate_limit" ||
+          err.code === "rate_limit_unknown" ||
+          err.rateLimit?.remaining === 0)
+      ) {
+        budget.markQuotaExhausted();
+        detailsError = err.message || "GitHub rate limit reached while fetching maintenance metrics.";
+        endpoints[step.key] = {
+          status: "unavailable",
+          reason: "rate_limit_exhausted",
+          httpStatus: err.status ?? null,
+          data: null,
+          hasNext: false,
+        };
+        fillRemaining(i + 1, "rate_limit_exhausted");
+        errorCount += plan.length - i;
+        break;
+      }
+
+      if (err instanceof GHError && err.code === "unauthorized") {
+        detailsError = err.message || "GitHub rejected authentication (401).";
+        endpoints[step.key] = {
+          status: "unavailable",
+          reason: "unauthorized",
+          httpStatus: err.status ?? 401,
+          data: null,
+          hasNext: false,
+        };
+        fillRemaining(i + 1, "unauthorized");
+        errorCount += plan.length - i;
+        break;
+      }
+
+      if (err instanceof GHError && step.key === "communityProfile" && err.status === 404) {
+        endpoints[step.key] = {
+          status: "unavailable",
+          reason: "not_applicable_404",
+          httpStatus: 404,
+          data: null,
+          hasNext: false,
+        };
+        continue;
+      }
+
+      endpoints[step.key] = {
+        status: "unavailable",
+        reason: "fetch_failed",
+        httpStatus: err instanceof GHError ? err.status : null,
+        data: null,
+        hasNext: false,
+      };
+      errorCount += 1;
+    }
+  }
+
+  let detailsStatus = "completed";
+  if (succeededCount === 0) {
+    detailsStatus = "failed";
+    detailsError = detailsError || "Could not fetch maintenance metrics from GitHub.";
+  } else if (errorCount > 0) {
+    detailsStatus = "partial";
+    detailsError = detailsError || "Some maintenance endpoints were unavailable.";
+  }
+
+  return {
+    detailsStatus,
+    detailsError,
+    fetchedAtMs,
+    endpoints,
+    budget: budget.snapshot(),
   };
 }

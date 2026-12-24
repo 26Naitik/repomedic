@@ -10,6 +10,35 @@ import SecurityPanel from "./SecurityPanel";
 import CommitActivity from "./CommitActivity";
 
 const KnowledgeGraph = lazy(() => import("./KnowledgeGraph"));
+const MaintenancePanel = lazy(() => import("./MaintenancePanel"));
+
+function MaintenancePanelFallback() {
+  return (
+    <div
+      className="glass-card"
+      style={{
+        padding: "28px",
+        marginBottom: 24,
+        minHeight: 220,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 12,
+        flexWrap: "wrap",
+      }}
+    >
+      <div>
+        <div style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>
+          Maintenance &amp; Contributor Health
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+          Loading maintenance diagnostics…
+        </div>
+      </div>
+      <div className="skeleton" style={{ width: 140, height: 14 }} />
+    </div>
+  );
+}
 
 function KnowledgeGraphFallback() {
   return (
@@ -44,6 +73,7 @@ export default function Dashboard({
   onRetryCommitActivity,
   commitRetryState,
   onRetryOsvScan,
+  onFetchMaintenanceMetrics,
 }) {
   function handleExport() {
     // Export clean version without circular refs
@@ -142,6 +172,13 @@ export default function Dashboard({
             onRetryScan={onRetryOsvScan}
           />
         </div>
+
+        <Suspense fallback={data.maintenanceMetrics ? <MaintenancePanelFallback /> : null}>
+          <MaintenancePanel
+            maintenanceMetrics={data.maintenanceMetrics}
+            onFetchDetails={onFetchMaintenanceMetrics}
+          />
+        </Suspense>
 
         <TechStack techStack={data.techStack} />
         <ArchitectureOverview architecture={data.architecture} />

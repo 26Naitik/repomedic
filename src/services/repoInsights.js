@@ -7,6 +7,7 @@
 import { buildGraphData } from './graphBuilder.js';
 import { computeScores, detectRepoHygiene } from './scoring.js';
 import { computeInitialVulnerabilityScan } from './osvApi.js';
+import { buildMaintenanceMetrics } from './maintenanceMetrics.js';
 
 function resolveTreeState(data = {}, fileTree = []) {
   const availability = data?.availability?.fileTree;
@@ -356,7 +357,12 @@ export function buildAnalysis(rawData = {}, options = {}) {
   const nowMs =
     typeof options?.nowMs === "number" && Number.isFinite(options.nowMs)
       ? options.nowMs
-      : Date.now();
+      : typeof rawData?.maintenanceDetails?.fetchedAtMs === "number" &&
+          Number.isFinite(rawData.maintenanceDetails.fetchedAtMs)
+        ? rawData.maintenanceDetails.fetchedAtMs
+        : typeof rawData?.fetchedAtMs === "number" && Number.isFinite(rawData.fetchedAtMs)
+          ? rawData.fetchedAtMs
+          : Date.now();
 
   const safeFileTree = Array.isArray(rawData.fileTree) ? rawData.fileTree : [];
   const safeTechStack = Array.isArray(rawData.techStack) ? rawData.techStack : [];
@@ -396,6 +402,8 @@ export function buildAnalysis(rawData = {}, options = {}) {
   // Last commit display
   const pushedMs = typeof rawData.pushedAt === "string" ? Date.parse(rawData.pushedAt) : NaN;
   const lastCommit = Number.isFinite(pushedMs) ? timeAgo(pushedMs, nowMs) : "Unknown";
+
+  const maintenanceMetrics = buildMaintenanceMetrics(rawData, nowMs);
 
   return {
     // Identity
@@ -470,6 +478,7 @@ export function buildAnalysis(rawData = {}, options = {}) {
     smartSuggestions,
     vulnerabilities,
     vulnerabilityScan,
+    maintenanceMetrics,
     dependencyInventory: rawData.dependencyInventory || null,
     commitActivity,
     commitActivityStatus,
