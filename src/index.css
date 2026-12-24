@@ -113,8 +113,8 @@ body {
 /* ── Surfaces / Cards ─────────────────────────── */
 .glass {
   background: var(--bg-glass);
-  backdrop-filter: blur(18px) saturate(115%);
-  -webkit-backdrop-filter: blur(18px) saturate(115%);
+  backdrop-filter: blur(10px) saturate(110%);
+  -webkit-backdrop-filter: blur(10px) saturate(110%);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
 }
@@ -126,8 +126,6 @@ body {
 
 .glass-card {
   background: linear-gradient(180deg, rgba(31, 33, 41, 0.94) 0%, rgba(24, 26, 33, 0.96) 100%);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
@@ -168,32 +166,32 @@ body {
   -webkit-text-fill-color: transparent;
 }
 
-/* ── Ambient Glow Orbs ────────────────────────── */
+/* ── Ambient Glow Orbs (pure radial gradients — avoids full-viewport GPU blur) ── */
 .orb {
   position: fixed;
   border-radius: 50%;
-  filter: blur(110px);
   pointer-events: none;
   z-index: 0;
-  opacity: 0.14;
+  opacity: 0.24;
+  transform: translateZ(0);
 }
 
 .orb-amber {
-  width: 560px; height: 560px;
-  background: radial-gradient(circle, rgba(142, 122, 168, 0.28) 0%, transparent 72%);
-  top: -220px; left: -180px;
+  width: 680px; height: 680px;
+  background: radial-gradient(circle, rgba(142, 122, 168, 0.22) 0%, rgba(142, 122, 168, 0.06) 42%, transparent 72%);
+  top: -260px; left: -220px;
 }
 
 .orb-smoke {
-  width: 480px; height: 480px;
-  background: radial-gradient(circle, rgba(255, 212, 59, 0.12) 0%, transparent 74%);
-  bottom: -140px; right: -120px;
+  width: 560px; height: 560px;
+  background: radial-gradient(circle, rgba(255, 212, 59, 0.1) 0%, rgba(255, 212, 59, 0.03) 44%, transparent 74%);
+  bottom: -180px; right: -160px;
 }
 
 .orb-spot {
-  width: 340px; height: 340px;
-  background: radial-gradient(circle, rgba(142, 122, 168, 0.18) 0%, transparent 70%);
-  top: 44%; right: 16%;
+  width: 420px; height: 420px;
+  background: radial-gradient(circle, rgba(142, 122, 168, 0.15) 0%, rgba(142, 122, 168, 0.04) 45%, transparent 72%);
+  top: 40%; right: 12%;
 }
 
 /* ── Buttons ──────────────────────────────────── */
@@ -241,7 +239,6 @@ body {
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.03);
   color: var(--text-secondary);
-  backdrop-filter: blur(12px);
   transition: all 0.2s ease;
   white-space: nowrap;
 }
@@ -433,6 +430,12 @@ code, pre, .mono { font-family: var(--font-mono); }
 /* ── Responsive Hides ─────────────────────────── */
 @media (max-width: 840px) {
   .hide-tablet { display: none !important; }
+}
+@media (max-width: 768px) {
+  .glass {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
 }
 @media (max-width: 580px) {
   .hide-mobile { display: none !important; }

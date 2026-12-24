@@ -36,12 +36,12 @@ export default function OnboardingGuide() {
   if (!visible) return null;
 
   return (
-    <AnimatePresence>
+    <AnimatePresence initial={false}>
       <motion.div
-        initial={{ opacity: 0, y: 30 }}
+        initial={false}
         animate={{ opacity: 1, y: 0 }}
-        exit={{ opacity: 0, y: -20 }}
-        transition={{ duration: 0.5 }}
+        exit={{ opacity: 0, y: -12 }}
+        transition={{ duration: 0.25 }}
         style={{
           position: "relative",
           borderRadius: 20,
@@ -91,9 +91,9 @@ export default function OnboardingGuide() {
             <BookOpen size={16} color="var(--purple-soft)" />
           </div>
           <div>
-            <h3 style={{ fontFamily: "var(--font-head)", fontSize: 17, fontWeight: 700, lineHeight: 1 }}>
+            <h2 style={{ fontFamily: "var(--font-head)", fontSize: 17, fontWeight: 700, lineHeight: 1 }}>
               Getting Started with RepoMedic
-            </h3>
+            </h2>
             <p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>4-step quick guide</p>
           </div>
         </div>
@@ -103,9 +103,7 @@ export default function OnboardingGuide() {
           {STEPS.map((s, i) => (
             <motion.div
               key={s.step}
-              initial={{ opacity: 0, y: 16 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: i * 0.1 }}
+              initial={false}
               onClick={() => setActiveStep(i)}
               style={{
                 padding: "16px",

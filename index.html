@@ -2,16 +2,75 @@
 <html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="RepoMedic — Smart GitHub repository analysis & health dashboard. Get instant risk scores, code metrics, technology stack breakdowns, security vulnerabilities, and actionable diagnostics." />
-    <meta name="theme-color" content="#0a0a0f" />
-    <meta property="og:title" content="RepoMedic — Repository Health Dashboard" />
-    <meta property="og:description" content="Analyze any GitHub repository instantly. Get smart diagnostics of your codebase health." />
+    <title>RepoMedic — GitHub Repository Health &amp; Risk Diagnostics</title>
+    <meta
+      name="description"
+      content="Inspect any public GitHub repository directly in your browser. Get deterministic Health and Risk scores, engineering hygiene checks, commit velocity, and a structural Knowledge Graph."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#141519" />
+    <link rel="canonical" href="https://repomedic-ai-omega.vercel.app/" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="RepoMedic" />
+    <meta property="og:url" content="https://repomedic-ai-omega.vercel.app/" />
+    <meta property="og:title" content="RepoMedic — GitHub Repository Health &amp; Risk Diagnostics" />
+    <meta
+      property="og:description"
+      content="Transparent, client-side GitHub repository diagnostics: deterministic v1.0 scoring, hygiene detection, commit activity, and interactive structural Knowledge Graph."
+    />
+    <meta property="og:image" content="https://repomedic-ai-omega.vercel.app/assets/og-image.png" />
+    <meta property="og:image:width" content="1024" />
+    <meta property="og:image:height" content="1024" />
+    <meta property="og:image:alt" content="RepoMedic repository diagnostics preview" />
+
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="RepoMedic — GitHub Repository Health &amp; Risk Diagnostics" />
+    <meta
+      name="twitter:description"
+      content="Inspect any public GitHub repository directly in your browser with deterministic Health &amp; Risk scores and architecture insights."
+    />
+    <meta name="twitter:image" content="https://repomedic-ai-omega.vercel.app/assets/og-image.png" />
+
+    <!-- Non-blocking Google Fonts (trimmed weights + swap) -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-    <title>RepoMedic — Smart Repository Health Dashboard</title>
+    <link
+      rel="preload"
+      as="style"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      media="print"
+      onload="this.media='all'"
+    />
+    <noscript>
+      <link
+        rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      />
+    </noscript>
+
+    <!-- Structured Data (accurate public metadata only) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "RepoMedic",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Any (Web Browser)",
+        "url": "https://repomedic-ai-omega.vercel.app/",
+        "description": "Client-side GitHub repository diagnostics tool providing deterministic Health and Risk scores, architecture pattern checks, 12-week commit activity charts, and a structural Knowledge Graph.",
+        "license": "https://opensource.org/licenses/MIT",
+        "isAccessibleForFree": true
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

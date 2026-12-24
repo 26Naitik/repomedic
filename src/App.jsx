@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import Navbar from "./components/Navbar";
 import HeroSection from "./components/HeroSection";
 import LoadingScreen from "./components/LoadingScreen";
@@ -181,63 +181,70 @@ export default function App() {
   }
 
   return (
-    <div style={{ minHeight: "100vh", background: "var(--bg-base)", position: "relative" }}>
-      {/* Ambient background layers */}
-      <div className="orb orb-amber" />
-      <div className="orb orb-smoke" />
-      {state !== "idle" && <div className="orb orb-spot" />}
+    <MotionConfig reducedMotion="user">
+      <div style={{ minHeight: "100vh", background: "var(--bg-base)", position: "relative", display: "flex", flexDirection: "column" }}>
+        {/* Ambient background layers */}
+        <div className="orb orb-amber" aria-hidden="true" />
+        <div className="orb orb-smoke" aria-hidden="true" />
+        {state !== "idle" && <div className="orb orb-spot" aria-hidden="true" />}
 
-      <Navbar onReset={handleReset} hasResults={state === "results"} />
+        <Navbar onReset={handleReset} hasResults={state === "results"} />
 
-      <AnimatePresence mode="wait">
-        {state === "idle" && (
-          <motion.div key="idle"
-            initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-            exit={{ opacity: 0, y: -20 }} transition={{ duration: 0.3 }}
-          >
-            <HeroSection onAnalyze={handleAnalyze} />
-            <div className="container" style={{ paddingBottom: 80 }}>
-              <OnboardingGuide />
-              <FeatureGrid />
-            </div>
-          </motion.div>
-        )}
+        <main style={{ flex: 1 }}>
+          <AnimatePresence mode="wait" initial={false}>
+            {state === "idle" && (
+              <motion.div
+                key="idle"
+                initial={false}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0, y: -12 }}
+                transition={{ duration: 0.2 }}
+              >
+                <HeroSection onAnalyze={handleAnalyze} />
+                <div className="container" style={{ paddingBottom: 80 }}>
+                  <OnboardingGuide />
+                  <FeatureGrid />
+                </div>
+              </motion.div>
+            )}
 
-        {state === "loading" && (
-          <motion.div key="loading"
-            initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }} transition={{ duration: 0.3 }}
-          >
-            <LoadingScreen repoUrl={repoUrl} currentStep={loadingStep} />
-          </motion.div>
-        )}
+            {state === "loading" && (
+              <motion.div key="loading"
+                initial={{ opacity: 0 }} animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }} transition={{ duration: 0.25 }}
+              >
+                <LoadingScreen repoUrl={repoUrl} currentStep={loadingStep} />
+              </motion.div>
+            )}
 
-        {state === "results" && analysis && (
-          <motion.div key="results"
-            initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-            transition={{ duration: 0.4 }}
-          >
-            <Dashboard
-              data={analysis}
-              onReset={handleReset}
-              onRetryCommitActivity={handleRetryCommitActivity}
-              commitRetryState={commitRetryState}
-            />
-          </motion.div>
-        )}
+            {state === "results" && analysis && (
+              <motion.div key="results"
+                initial={{ opacity: 0 }} animate={{ opacity: 1 }}
+                transition={{ duration: 0.3 }}
+              >
+                <Dashboard
+                  data={analysis}
+                  onReset={handleReset}
+                  onRetryCommitActivity={handleRetryCommitActivity}
+                  commitRetryState={commitRetryState}
+                />
+              </motion.div>
+            )}
 
-        {state === "error" && (
-          <motion.div key="error"
-            initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0 }} transition={{ duration: 0.3 }}
-          >
-            <ErrorScreen error={error} onReset={handleReset} lastUrl={repoUrl} />
-          </motion.div>
-        )}
-      </AnimatePresence>
+            {state === "error" && (
+              <motion.div key="error"
+                initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0 }} transition={{ duration: 0.25 }}
+              >
+                <ErrorScreen error={error} onReset={handleReset} lastUrl={repoUrl} />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </main>
 
-      <Footer />
-    </div>
+        <Footer />
+      </div>
+    </MotionConfig>
   );
 }
 
@@ -254,12 +261,7 @@ const FEATURES = [
 function FeatureGrid() {
   return (
     <section style={{ marginTop: 24 }}>
-      <motion.div
-        initial={{ opacity: 0, y: 16 }}
-        whileInView={{ opacity: 1, y: 0 }}
-        viewport={{ once: true }}
-        style={{ textAlign: "center", marginBottom: 40 }}
-      >
+      <div style={{ textAlign: "center", marginBottom: 40 }}>
         <h2 style={{ fontFamily: "var(--font-head)", fontSize: "clamp(24px, 4vw, 36px)", fontWeight: 800, marginBottom: 12 }}>
           Everything you need to ship{" "}
           <span className="gradient-text">healthier code</span>
@@ -267,16 +269,12 @@ function FeatureGrid() {
         <p style={{ fontSize: 16, color: "var(--text-secondary)", maxWidth: 520, margin: "0 auto" }}>
           Real GitHub data. Smart diagnostic metrics. Beautifully packaged for open-source analysis.
         </p>
-      </motion.div>
+      </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gap: 16 }}>
-        {FEATURES.map((f, i) => (
-          <motion.div
+        {FEATURES.map((f) => (
+          <div
             key={f.title}
-            initial={{ opacity: 0, y: 20 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: true }}
-            transition={{ delay: i * 0.06 }}
             className="glass-card"
             style={{ padding: "24px" }}
           >
@@ -293,7 +291,7 @@ function FeatureGrid() {
               {f.title}
             </h3>
             <p style={{ fontSize: 13.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>{f.desc}</p>
-          </motion.div>
+          </div>
         ))}
       </div>
     </section>

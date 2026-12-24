@@ -52,49 +52,29 @@ export default function HeroSection({ onAnalyze }) {
 
       <div className="container" style={{ position: "relative", zIndex: 1, textAlign: "center" }}>
         {/* Pill badge */}
-        <motion.div
-          initial={{ opacity: 0, y: 18 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.1, duration: 0.45 }}
-          style={{ display: "flex", justifyContent: "center", marginBottom: 28 }}
-        >
+        <div style={{ display: "flex", justifyContent: "center", marginBottom: 28 }}>
           <div className="badge badge-purple" style={{ fontSize: 12, padding: "6px 16px", gap: 6, textTransform: "none", letterSpacing: "0.02em" }}>
             <Sparkles size={13} color="var(--gold)" />
             Smart Repository Intelligence
           </div>
-        </motion.div>
+        </div>
 
-        {/* Headline */}
-        <motion.h1
-          initial={{ opacity: 0, y: 24 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.18, duration: 0.55 }}
-          style={{ fontFamily: "var(--font-head)", fontSize: "clamp(38px, 6.5vw, 68px)", fontWeight: 800, letterSpacing: "-1.8px", lineHeight: 1.06, marginBottom: 20 }}
-        >
+        {/* Headline — immediate visibility for optimal LCP */}
+        <h1 style={{ fontFamily: "var(--font-head)", fontSize: "clamp(38px, 6.5vw, 68px)", fontWeight: 800, letterSpacing: "-1.8px", lineHeight: 1.06, marginBottom: 20 }}>
           Analyze Any{" "}
           <span className="gradient-text">GitHub Repository</span>
           <br />
           Instantly
-        </motion.h1>
+        </h1>
 
         {/* Subhead */}
-        <motion.p
-          initial={{ opacity: 0, y: 18 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.3, duration: 0.45 }}
-          style={{ fontSize: "clamp(15.5px, 2vw, 18.5px)", color: "var(--text-secondary)", maxWidth: 620, margin: "0 auto 40px", lineHeight: 1.65 }}
-        >
+        <p style={{ fontSize: "clamp(15.5px, 2vw, 18.5px)", color: "var(--text-secondary)", maxWidth: 620, margin: "0 auto 40px", lineHeight: 1.65 }}>
           Drop any public GitHub URL or type <code style={{ color: "var(--gold)", background: "var(--purple-bg)", border: "1px solid var(--purple-border)", padding: "1px 7px", borderRadius: 6, fontSize: "0.9em" }}>owner/repo</code>. Get an instant health report — risk scores,
           architecture &amp; activity signals, technology stack breakdown, and actionable diagnostics.
-        </motion.p>
+        </p>
 
         {/* Input form */}
-        <motion.div
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.4, duration: 0.45 }}
-          style={{ maxWidth: 680, margin: "0 auto" }}
-        >
+        <div style={{ maxWidth: 680, margin: "0 auto" }}>
           <form onSubmit={handleSubmit}>
             <div
               className="hero-search-box"
@@ -144,12 +124,7 @@ export default function HeroSection({ onAnalyze }) {
           </form>
 
           {/* Example repos */}
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ delay: 0.7 }}
-            style={{ marginTop: 20, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, flexWrap: "wrap" }}
-          >
+          <div style={{ marginTop: 20, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, flexWrap: "wrap" }}>
             <span style={{ fontSize: 12, color: "var(--text-muted)", fontWeight: 500 }}>Try:</span>
             {EXAMPLE_REPOS.map(repo => {
               const name = repo.replace("https://github.com/", "");
@@ -172,17 +147,14 @@ export default function HeroSection({ onAnalyze }) {
                 </button>
               );
             })}
-          </motion.div>
-        </motion.div>
+          </div>
+        </div>
 
         {/* Floating Mascot Illustration */}
         <motion.div
-          initial={{ opacity: 0, y: 24 }}
-          animate={{ opacity: 1, y: [0, -6, 0] }}
-          transition={{
-            opacity: { duration: 0.55, delay: 0.55 },
-            y: { repeat: Infinity, duration: 4.5, ease: "easeInOut" }
-          }}
+          initial={false}
+          animate={{ y: [0, -6, 0] }}
+          transition={{ repeat: Infinity, duration: 4.5, ease: "easeInOut" }}
           style={{ display: "flex", justifyContent: "center", marginTop: 44, marginBottom: 8 }}
         >
           <div style={{
@@ -191,26 +163,31 @@ export default function HeroSection({ onAnalyze }) {
             background: "linear-gradient(145deg, rgba(142,122,168,0.22), rgba(255,212,59,0.12))",
             boxShadow: "0 20px 44px rgba(0,0,0,0.45)",
           }}>
-            <img
-              src="/medic_robot.png"
-              alt="RepoMedic Mascot"
-              style={{
-                display: "block",
-                width: "100%",
-                maxWidth: 190,
-                height: "auto",
-                borderRadius: 19,
-                border: "1px solid rgba(255,255,255,0.08)",
-              }}
-            />
+            <picture>
+              <source srcSet="/medic_robot.webp" type="image/webp" />
+              <img
+                src="/medic_robot.png"
+                alt="RepoMedic Mascot"
+                width={190}
+                height={190}
+                decoding="async"
+                fetchPriority="high"
+                style={{
+                  display: "block",
+                  width: 190,
+                  maxWidth: "100%",
+                  aspectRatio: "1 / 1",
+                  height: "auto",
+                  borderRadius: 19,
+                  border: "1px solid rgba(255,255,255,0.08)",
+                }}
+              />
+            </picture>
           </div>
         </motion.div>
 
         {/* Stats row */}
-        <motion.div
-          initial={{ opacity: 0, y: 18 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.75, duration: 0.45 }}
+        <div
           style={{
             display: "grid",
             gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
@@ -241,7 +218,7 @@ export default function HeroSection({ onAnalyze }) {
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4, fontWeight: 500 }}>{stat.label}</div>
             </div>
           ))}
-        </motion.div>
+        </div>
       </div>
     </section>
   );

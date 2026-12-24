@@ -80,22 +80,31 @@ export default function ErrorScreen({ error, onReset, lastUrl }) {
       <div className="glass-card" style={{ maxWidth: 540, width: "100%", textAlign: "center", padding: "36px 28px" }}>
         {/* Error mascot */}
         <motion.div
+          initial={false}
           animate={{ y: [0, -4, 0] }}
           transition={{ repeat: Infinity, duration: 3, ease: "easeInOut" }}
           style={{ display: "flex", justifyContent: "center", marginBottom: 24 }}
         >
-          <img
-            src="/sad_medic.png"
-            alt="Sad Mascot"
-            style={{
-              width: "100%",
-              maxWidth: 136,
-              height: "auto",
-              filter: "drop-shadow(0 12px 24px rgba(0, 0, 0, 0.42))",
-              borderRadius: 16,
-              border: "1px solid var(--purple-border)",
-            }}
-          />
+          <picture>
+            <source srcSet="/sad_medic.webp" type="image/webp" />
+            <img
+              src="/sad_medic.png"
+              alt="Sad Mascot"
+              width={136}
+              height={136}
+              decoding="async"
+              style={{
+                display: "block",
+                width: 136,
+                maxWidth: "100%",
+                aspectRatio: "1 / 1",
+                height: "auto",
+                filter: "drop-shadow(0 12px 24px rgba(0, 0, 0, 0.42))",
+                borderRadius: 16,
+                border: "1px solid var(--purple-border)",
+              }}
+            />
+          </picture>
         </motion.div>
 
         <div style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 52, height: 52, borderRadius: 14, background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", marginBottom: 14 }}>

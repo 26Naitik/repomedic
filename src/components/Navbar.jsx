@@ -75,9 +75,8 @@ export default function Navbar({ onReset, quota: quotaOverride = null }) {
   return (
     <>
       <motion.nav
-        initial={{ y: -60, opacity: 0 }}
+        initial={false}
         animate={{ y: 0, opacity: 1 }}
-        transition={{ duration: 0.5, ease: "easeOut" }}
         style={{
           position: "sticky",
           top: 0,
