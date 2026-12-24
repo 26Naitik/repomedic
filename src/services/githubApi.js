@@ -1,3 +1,5 @@
+import { fetchRepoLockfiles } from "./lockfiles.js";
+
 const BASE = "https://api.github.com";
 
 /** Parse "owner/repo" from any GitHub URL shape */
@@ -791,6 +793,19 @@ export async function analyzeRepo(owner, repo, options = {}) {
     data.topics.every((t) => typeof t === "string" && t.trim().length > 0);
   const homepageAvailable = data.homepage === null || typeof data.homepage === "string";
 
+  // Bounded raw.githubusercontent.com lockfile ingestion (0 api.github.com budget calls)
+  const dependencyInventory = await fetchRepoLockfiles({
+    owner,
+    repo,
+    lastCommitSha,
+    defaultBranch: data.default_branch,
+    fileTree,
+    fileTreeState,
+    isPrivate: data.private,
+    maxBytes: options.maxLockfileBytes,
+    maxFiles: options.maxLockfileFiles,
+  });
+
   const availability = {
     readme:         readmeAvailability,
     fileTree:       fileTreeAvailability,
@@ -852,6 +867,7 @@ export async function analyzeRepo(owner, repo, options = {}) {
     readmeText,
     availability,
     requestBudget: budget.snapshot(),
+    dependencyInventory,
 
     // Raw for extra use
     _raw: data,

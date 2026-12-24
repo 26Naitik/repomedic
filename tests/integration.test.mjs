@@ -33,6 +33,10 @@ function jsonResponse(status, body, headerMap = {}) {
       }
       return body;
     },
+    async text() {
+      if (status === 204 || body === null || body === undefined) return "";
+      return typeof body === "string" ? body : JSON.stringify(body);
+    },
   };
 }
 
@@ -730,6 +734,48 @@ test("M1.8a preserves full commit SHA, accurate contributor availability, reques
     assert.equal(retrySkipped.skippedByBudget, true);
     assert.equal(retrySkipped.skipReason, "rate_limit_exhausted");
     assert.equal(retrySkipped.commitActivityStatus, "unavailable");
+
+    // M1.1 integration check: raw lockfiles fetched via SHA without consuming API budget
+    clearEtagCache();
+    let apiCalls = 0;
+    const rawLockRes = await withMockedFetch(
+      (url) => {
+        if (url.startsWith("https://raw.githubusercontent.com/")) {
+          if (url.endsWith(`/acme/widget/${fullSha}/package-lock.json`)) {
+            return jsonResponse(200, {
+              lockfileVersion: 3,
+              packages: {
+                "": { dependencies: { lodash: "^4.17.21" } },
+                "node_modules/lodash": { version: "4.17.21" },
+              },
+            });
+          }
+          return jsonResponse(404, "Not Found");
+        }
+        apiCalls += 1;
+        if (url.includes("/commits?")) {
+          return jsonResponse(200, [{ sha: fullSha }]);
+        }
+        if (url.includes("/git/trees/")) {
+          return jsonResponse(200, {
+            truncated: false,
+            tree: [
+              { path: "package-lock.json", type: "blob", size: 120 },
+              { path: "src/index.js", type: "blob", size: 40 },
+            ],
+          });
+        }
+        return makeStandardRouter()(url);
+      },
+      () => analyzeRepo("acme", "widget")
+    );
+    assert.equal(apiCalls, 7);
+    assert.equal(rawLockRes.requestBudget.used, 7);
+    assert.equal(rawLockRes.dependencyInventory.status, "parsed");
+    assert.equal(rawLockRes.dependencyInventory.scannableDependencies.length, 1);
+    const analysisWithLockfiles = buildAnalysis(rawLockRes, { nowMs: NOW_MS });
+    assert.equal(analysisWithLockfiles.vulnerabilityScan.status, "not_scanned");
+    assert.equal(analysisWithLockfiles.dependencyInventory.scannableDependencies[0].name, "lodash");
   } finally {
     clearEtagCache();
   }

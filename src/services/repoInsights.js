@@ -469,6 +469,7 @@ export function buildAnalysis(rawData = {}, options = {}) {
       source: null,
       message: "Dependency vulnerability scanning is not implemented yet.",
     },
+    dependencyInventory: rawData.dependencyInventory || null,
     commitActivity,
     commitActivityStatus,
     commitActivityDetail,
