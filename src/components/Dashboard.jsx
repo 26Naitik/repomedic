@@ -38,7 +38,13 @@ function KnowledgeGraphFallback() {
   );
 }
 
-export default function Dashboard({ data, onReset, onRetryCommitActivity, commitRetryState }) {
+export default function Dashboard({
+  data,
+  onReset,
+  onRetryCommitActivity,
+  commitRetryState,
+  onRetryOsvScan,
+}) {
   function handleExport() {
     // Export clean version without circular refs
     const exportData = { ...data };
@@ -131,6 +137,9 @@ export default function Dashboard({ data, onReset, onRetryCommitActivity, commit
           <SecurityPanel
             vulnerabilities={data.vulnerabilities}
             scanStatus={data.vulnerabilityScan?.status}
+            vulnerabilityScan={data.vulnerabilityScan}
+            dependencyInventory={data.dependencyInventory}
+            onRetryScan={onRetryOsvScan}
           />
         </div>
 

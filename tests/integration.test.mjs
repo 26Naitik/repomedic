@@ -10,6 +10,7 @@ import {
 } from "../src/services/githubApi.js";
 import { analyzeArchitecture, buildAnalysis } from "../src/services/repoInsights.js";
 import { detectRepoHygiene } from "../src/services/scoring.js";
+import { clearOsvCache, scanDependenciesWithOsv } from "../src/services/osvApi.js";
 
 const NOW_MS = Date.UTC(2026, 11, 17, 12, 0, 0);
 const daysAgoIso = (days) => new Date(NOW_MS - days * 86400000).toISOString();
@@ -776,6 +777,52 @@ test("M1.8a preserves full commit SHA, accurate contributor availability, reques
     const analysisWithLockfiles = buildAnalysis(rawLockRes, { nowMs: NOW_MS });
     assert.equal(analysisWithLockfiles.vulnerabilityScan.status, "not_scanned");
     assert.equal(analysisWithLockfiles.dependencyInventory.scannableDependencies[0].name, "lodash");
+
+    // M1.2 end-to-end integration: OSV scan updates analysis without mutating GitHub budget or scoring v1
+    clearOsvCache();
+    const osvRes = await withMockedFetch(
+      (url) => {
+        if (url === "https://api.osv.dev/v1/querybatch") {
+          return jsonResponse(200, {
+            results: [{ vulns: [{ id: "GHSA-node-int-1", modified: "2026-05-01T00:00:00Z" }] }],
+          });
+        }
+        if (url === "https://api.osv.dev/v1/vulns/GHSA-node-int-1") {
+          return jsonResponse(200, {
+            id: "GHSA-node-int-1",
+            aliases: ["CVE-2026-0001"],
+            summary: "Verified integration advisory",
+            database_specific: { severity: "HIGH" },
+            affected: [
+              {
+                package: { ecosystem: "npm", name: "lodash" },
+                ranges: [{ type: "SEMVER", events: [{ introduced: "0" }, { fixed: "4.17.22" }] }],
+              },
+            ],
+          });
+        }
+        return makeStandardRouter()(url);
+      },
+      () => scanDependenciesWithOsv(rawLockRes.dependencyInventory, { nowMs: NOW_MS })
+    );
+
+    assert.equal(osvRes.vulnerabilityScan.status, "completed");
+    assert.equal(osvRes.vulnerabilities.length, 1);
+    const analysisWithOsv = buildAnalysis(
+      {
+        ...rawLockRes,
+        vulnerabilities: osvRes.vulnerabilities,
+        vulnerabilityScan: osvRes.vulnerabilityScan,
+      },
+      { nowMs: NOW_MS }
+    );
+    assert.equal(analysisWithOsv.vulnerabilityScan.status, "completed");
+    assert.equal(analysisWithOsv.vulnerabilities[0].cveIds[0], "CVE-2026-0001");
+    assert.equal(analysisWithOsv.scoringVersion, "v1.0");
+    assert.equal(analysisWithOsv.securityScore, null);
+    assert.equal(analysisWithOsv.requestBudget.used, 7);
+    assert.equal(analysisWithOsv.lastCommitSha, fullSha);
+    clearOsvCache();
   } finally {
     clearEtagCache();
   }

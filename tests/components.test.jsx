@@ -1,15 +1,25 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import App from '../src/App.jsx';
+import Dashboard from '../src/components/Dashboard.jsx';
 import SecurityPanel from '../src/components/SecurityPanel.jsx';
 import ScorePanel from '../src/components/ScorePanel.jsx';
 import CommitActivity from '../src/components/CommitActivity.jsx';
 import ErrorScreen from '../src/components/ErrorScreen.jsx';
 import Navbar from '../src/components/Navbar.jsx';
-import { clearStoredPat, resetLatestRateLimit } from '../src/services/githubApi.js';
+import { clearEtagCache, clearStoredPat, resetLatestRateLimit } from '../src/services/githubApi.js';
+import { clearOsvCache } from '../src/services/osvApi.js';
 
 beforeEach(() => {
   clearStoredPat();
+  clearEtagCache();
+  clearOsvCache();
   resetLatestRateLimit();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe('RepoMedic UI components (React Testing Library)', () => {
@@ -18,6 +28,96 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     expect(screen.getByText('Dependency Vulnerabilities — Not scanned yet')).toBeInTheDocument();
     expect(screen.getByText('Not scanned yet')).toBeInTheDocument();
     expect(screen.queryByText(/CVE-/i)).not.toBeInTheDocument();
+  });
+
+  it('SecurityPanel handles scanning, verified advisories, partial, failed retry, and not_scanned reasons accurately', () => {
+    const { rerender } = render(
+      <SecurityPanel
+        vulnerabilities={[]}
+        vulnerabilityScan={{ status: 'scanning', queriedPackages: 0, message: 'Scanning 12 exact dependencies via OSV.dev…' }}
+      />
+    );
+    expect(screen.getByText('Scanning OSV…')).toBeInTheDocument();
+    expect(screen.getByText(/Checking lockfile dependencies against OSV\.dev/i)).toBeInTheDocument();
+
+    rerender(
+      <SecurityPanel
+        vulnerabilities={[]}
+        vulnerabilityScan={{ status: 'completed', queriedPackages: 12, unpinnedPackages: 2, advisoryCount: 0 }}
+      />
+    );
+    expect(screen.getByText('0 known advisories in OSV for parsed lockfile')).toBeInTheDocument();
+    expect(screen.getByText(/2 unpinned or non-registry dependencies were skipped/i)).toBeInTheDocument();
+
+    rerender(
+      <SecurityPanel
+        vulnerabilities={[
+          {
+            findingKey: 'GHSA-1111::npm::lodash@4.17.20',
+            id: 'GHSA-1111',
+            cveIds: ['CVE-2020-8203'],
+            severity: 'HIGH',
+            cvssScore: 7.4,
+            ecosystem: 'npm',
+            package: 'lodash',
+            installedVersion: '4.17.20',
+            isDirect: true,
+            summary: 'Prototype pollution vulnerability.',
+            fixedVersions: ['4.17.21'],
+            advisoryUrl: 'https://osv.dev/vulnerability/GHSA-1111',
+            detailStatus: 'loaded',
+            evidenceLevel: 'VERIFIED',
+          },
+          {
+            findingKey: 'GHSA-2222::PyPI::urllib3@1.26.0',
+            id: 'GHSA-2222',
+            cveIds: [],
+            severity: 'UNKNOWN',
+            cvssScore: null,
+            ecosystem: 'PyPI',
+            package: 'urllib3',
+            installedVersion: '1.26.0',
+            isDirect: false,
+            summary: null,
+            fixedVersions: [],
+            detailStatus: 'partial_detail_unavailable',
+            evidenceLevel: 'VERIFIED',
+          },
+        ]}
+        vulnerabilityScan={{ status: 'partial', reason: 'partial_detail_failures', queriedPackages: 12, advisoryCount: 2, message: 'Partial coverage due to detail error.' }}
+      />
+    );
+    expect(screen.getByText('Partial coverage:')).toBeInTheDocument();
+    expect(screen.getByText('VERIFIED · OSV.dev')).toBeInTheDocument();
+    expect(screen.getByText('CVE-2020-8203')).toBeInTheDocument();
+    expect(screen.getByText('npm: lodash@4.17.20')).toBeInTheDocument();
+    expect(screen.getByText('Direct')).toBeInTheDocument();
+    expect(screen.getByText('Transitive')).toBeInTheDocument();
+    expect(screen.getByText('Unknown')).toBeInTheDocument();
+    expect(screen.getByText('Fixed in 4.17.21')).toBeInTheDocument();
+    expect(screen.getByText('No fixed version listed')).toBeInTheDocument();
+
+    // Partial with 0 advisories must never show green "0 known advisories" message
+    rerender(
+      <SecurityPanel
+        vulnerabilities={[]}
+        vulnerabilityScan={{ status: 'partial', reason: 'tree_truncated', queriedPackages: 5, advisoryCount: 0, message: 'Tree truncated.' }}
+      />
+    );
+    expect(screen.getByText('0 advisories matched in partial scope')).toBeInTheDocument();
+    expect(screen.queryByText('0 known advisories in OSV for parsed lockfile')).not.toBeInTheDocument();
+
+    const onRetry = vi.fn();
+    rerender(
+      <SecurityPanel
+        vulnerabilities={[]}
+        vulnerabilityScan={{ status: 'failed', reason: 'osv_request_failed', message: 'OSV query failed.' }}
+        onRetryScan={onRetry}
+      />
+    );
+    expect(screen.getByText('Scan unavailable')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Retry OSV Scan/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
   it('ScorePanel handles insufficient/null data without NaN and toggles breakdown cleanly', () => {
@@ -133,4 +233,390 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     expect(sessionStorage.getItem('repomedic_pat')).toBe('ghp_test_session_token');
     expect(localStorage.getItem('repomedic_pat')).toBeNull();
   });
+
+  it('App renders Dashboard immediately and updates SecurityPanel progressively with OSV results', async () => {
+    let resolveOsvBatch;
+    const sha = 'e'.repeat(40);
+
+    const makeRes = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: `HTTP ${status}`,
+      headers: { get: () => null },
+      async json() {
+        return body;
+      },
+      async text() {
+        return typeof body === 'string' ? body : JSON.stringify(body);
+      },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init = {}) => {
+      const target = String(url);
+      if (target === 'https://api.osv.dev/v1/querybatch') {
+        return new Promise((resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+          resolveOsvBatch = (payload) => resolve(makeRes(200, payload));
+        });
+      }
+      if (target === 'https://api.osv.dev/v1/vulns/GHSA-app-test-1') {
+        return Promise.resolve(
+          makeRes(200, {
+            id: 'GHSA-app-test-1',
+            aliases: ['CVE-2026-9999'],
+            summary: 'Progressive OSV finding.',
+            database_specific: { severity: 'CRITICAL' },
+            affected: [
+              {
+                package: { ecosystem: 'npm', name: 'lodash' },
+                ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '4.17.21' }] }],
+              },
+            ],
+          })
+        );
+      }
+      if (target.startsWith('https://raw.githubusercontent.com/')) {
+        return Promise.resolve(
+          makeRes(200, {
+            lockfileVersion: 3,
+            packages: {
+              '': { dependencies: { lodash: '^4.17.20' } },
+              'node_modules/lodash': { version: '4.17.20' },
+            },
+          })
+        );
+      }
+      if (target.endsWith('/languages')) return Promise.resolve(makeRes(200, { JavaScript: 1000 }));
+      if (target.includes('/contributors')) return Promise.resolve(makeRes(200, [{ login: 'alice', contributions: 5 }]));
+      if (target.includes('/commits')) return Promise.resolve(makeRes(200, [{ sha }]));
+      if (target.endsWith('/stats/commit_activity')) return Promise.resolve(makeRes(200, []));
+      if (target.endsWith('/readme')) return Promise.resolve(makeRes(404, {}));
+      if (target.includes('/git/trees/')) {
+        return Promise.resolve(
+          makeRes(200, {
+            truncated: false,
+            tree: [{ type: 'blob', path: 'package-lock.json', size: 120 }],
+          })
+        );
+      }
+      return Promise.resolve(
+        makeRes(200, {
+          full_name: 'acme/prog-repo',
+          html_url: 'https://github.com/acme/prog-repo',
+          description: 'Progressive scan repo.',
+          stargazers_count: 10,
+          forks_count: 2,
+          open_issues_count: 0,
+          watchers_count: 10,
+          language: 'JavaScript',
+          license: { spdx_id: 'MIT' },
+          private: false,
+          fork: false,
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2026-12-20T00:00:00Z',
+          pushed_at: '2026-12-20T00:00:00Z',
+          default_branch: 'main',
+          size: 100,
+          topics: ['osv'],
+          homepage: null,
+          owner: { login: 'acme', avatar_url: 'https://example.com/a.png', type: 'Organization' },
+        })
+      );
+    });
+
+    render(<App />);
+    const input = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(input, { target: { value: 'https://github.com/acme/prog-repo' } });
+    fireEvent.submit(input.closest('form'));
+
+    // Dashboard renders immediately in scanning state while OSV querybatch is still pending
+    await waitFor(
+      () => {
+        expect(screen.getByText('Repository Dashboard')).toBeInTheDocument();
+        expect(screen.getByText('Scanning OSV…')).toBeInTheDocument();
+      },
+      { timeout: 5000 }
+    );
+
+    // Resolve OSV batch and verify SecurityPanel progressively updates
+    await act(async () => {
+      resolveOsvBatch({ results: [{ vulns: [{ id: 'GHSA-app-test-1', modified: '2026-01-01T00:00:00Z' }] }] });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('CVE-2026-9999')).toBeInTheDocument();
+      expect(screen.getByText('1 advisory found')).toBeInTheDocument();
+    });
+
+    // Verify Reset aborts an in-flight OSV scan cleanly on a fresh run
+  }, 10000);
+
+  it('App aborts an in-flight OSV scan when Reset is clicked and ignores stale updates', async () => {
+    let osvAborted = false;
+    const sha = 'f'.repeat(40);
+    const makeRes = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: `HTTP ${status}`,
+      headers: { get: () => null },
+      async json() {
+        return body;
+      },
+      async text() {
+        return typeof body === 'string' ? body : JSON.stringify(body);
+      },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init = {}) => {
+      const target = String(url);
+      if (target === 'https://api.osv.dev/v1/querybatch') {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            osvAborted = true;
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      if (target.startsWith('https://raw.githubusercontent.com/')) {
+        return Promise.resolve(
+          makeRes(200, {
+            lockfileVersion: 3,
+            packages: {
+              '': { dependencies: { lodash: '^4.17.20' } },
+              'node_modules/lodash': { version: '4.17.20' },
+            },
+          })
+        );
+      }
+      if (target.endsWith('/languages')) return Promise.resolve(makeRes(200, { JavaScript: 1000 }));
+      if (target.includes('/contributors')) return Promise.resolve(makeRes(200, [{ login: 'alice', contributions: 5 }]));
+      if (target.includes('/commits')) return Promise.resolve(makeRes(200, [{ sha }]));
+      if (target.endsWith('/stats/commit_activity')) return Promise.resolve(makeRes(200, []));
+      if (target.endsWith('/readme')) return Promise.resolve(makeRes(404, {}));
+      if (target.includes('/git/trees/')) {
+        return Promise.resolve(
+          makeRes(200, {
+            truncated: false,
+            tree: [{ type: 'blob', path: 'package-lock.json', size: 120 }],
+          })
+        );
+      }
+      return Promise.resolve(
+        makeRes(200, {
+          full_name: 'acme/abort-repo',
+          html_url: 'https://github.com/acme/abort-repo',
+          description: 'Abort scan repo.',
+          stargazers_count: 10,
+          forks_count: 2,
+          open_issues_count: 0,
+          watchers_count: 10,
+          language: 'JavaScript',
+          license: { spdx_id: 'MIT' },
+          private: false,
+          fork: false,
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2026-12-20T00:00:00Z',
+          pushed_at: '2026-12-20T00:00:00Z',
+          default_branch: 'main',
+          size: 100,
+          topics: ['osv'],
+          homepage: null,
+          owner: { login: 'acme', avatar_url: null, type: 'Organization' },
+        })
+      );
+    });
+
+    render(<App />);
+    const input2 = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(input2, { target: { value: 'https://github.com/acme/abort-repo' } });
+    fireEvent.submit(input2.closest('form'));
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('Scanning OSV…')).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
+    fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+    expect(osvAborted).toBe(true);
+  }, 10000);
+
+  it('Dashboard Export JSON serializes latest vulnerabilityScan and vulnerabilities while omitting _raw', async () => {
+    let capturedBlob = null;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((blob) => {
+      capturedBlob = blob;
+      return 'blob:mock-url';
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      render(
+        <Dashboard
+          onReset={vi.fn()}
+          data={{
+            repoName: 'acme/export-test',
+            repoUrl: 'https://github.com/acme/export-test',
+            description: 'Test repo',
+            ownerLogin: 'acme',
+            ownerAvatar: null,
+            ownerType: 'Organization',
+            stars: 1,
+            forks: 0,
+            openIssues: 0,
+            watchers: 1,
+            topics: [],
+            defaultBranch: 'main',
+            lastCommit: 'Today',
+            createdAt: '2025',
+            size: 10,
+            techStack: [],
+            architecture: { topDirs: [], strengths: [], concerns: [] },
+            smartSuggestions: [],
+            commitActivity: [],
+            knowledgeGraph: { nodes: [], edges: [], stats: {} },
+            vulnerabilities: [{ findingKey: 'k1', id: 'GHSA-exp-1', severity: 'HIGH', package: 'lodash', installedVersion: '4.17.20', fixedVersions: ['4.17.21'], evidenceLevel: 'VERIFIED' }],
+            vulnerabilityScan: { status: 'completed', source: 'osv.dev', queriedPackages: 1, advisoryCount: 1 },
+            scoreDetails: { health: { factors: [] }, risk: { factors: [] } },
+            scoreStatus: { health: 'measured', risk: 'measured' },
+            codeMetrics: { status: {} },
+            _raw: { secretInternalField: true },
+          }}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /Export JSON/i }));
+      expect(capturedBlob).not.toBeNull();
+      const exported = JSON.parse(await capturedBlob.text());
+      expect(exported._raw).toBeUndefined();
+      expect(exported.vulnerabilityScan).toMatchObject({ status: 'completed', source: 'osv.dev', advisoryCount: 1 });
+      expect(exported.vulnerabilities[0].id).toBe('GHSA-exp-1');
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it('App keeps Dashboard visible on initial OSV 500 failure and recovers via Retry OSV Scan', async () => {
+    let osvCalls = 0;
+    const sha = '1'.repeat(40);
+    const makeRes = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: `HTTP ${status}`,
+      headers: { get: () => null },
+      async json() {
+        return body;
+      },
+      async text() {
+        return typeof body === 'string' ? body : JSON.stringify(body);
+      },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+      const target = String(url);
+      if (target === 'https://api.osv.dev/v1/querybatch') {
+        osvCalls += 1;
+        if (osvCalls === 1) {
+          return Promise.resolve(makeRes(500, { error: 'OSV outage' }));
+        }
+        return Promise.resolve(
+          makeRes(200, {
+            results: [{ vulns: [{ id: 'GHSA-retry-1', modified: '2026-04-01T00:00:00Z' }] }],
+          })
+        );
+      }
+      if (target === 'https://api.osv.dev/v1/vulns/GHSA-retry-1') {
+        return Promise.resolve(
+          makeRes(200, {
+            id: 'GHSA-retry-1',
+            aliases: ['CVE-2026-7777'],
+            summary: 'Recovered OSV advisory.',
+            database_specific: { severity: 'HIGH' },
+            affected: [
+              {
+                package: { ecosystem: 'npm', name: 'lodash' },
+                ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '4.17.21' }] }],
+              },
+            ],
+          })
+        );
+      }
+      if (target.startsWith('https://raw.githubusercontent.com/')) {
+        return Promise.resolve(
+          makeRes(200, {
+            lockfileVersion: 3,
+            packages: {
+              '': { dependencies: { lodash: '^4.17.20' } },
+              'node_modules/lodash': { version: '4.17.20' },
+            },
+          })
+        );
+      }
+      if (target.endsWith('/languages')) return Promise.resolve(makeRes(200, { JavaScript: 1000 }));
+      if (target.includes('/contributors')) return Promise.resolve(makeRes(200, [{ login: 'alice', contributions: 5 }]));
+      if (target.includes('/commits')) return Promise.resolve(makeRes(200, [{ sha }]));
+      if (target.endsWith('/stats/commit_activity')) return Promise.resolve(makeRes(200, []));
+      if (target.endsWith('/readme')) return Promise.resolve(makeRes(404, {}));
+      if (target.includes('/git/trees/')) {
+        return Promise.resolve(
+          makeRes(200, {
+            truncated: false,
+            tree: [{ type: 'blob', path: 'package-lock.json', size: 120 }],
+          })
+        );
+      }
+      return Promise.resolve(
+        makeRes(200, {
+          full_name: 'acme/retry-osv',
+          html_url: 'https://github.com/acme/retry-osv',
+          description: 'Retry OSV repo.',
+          stargazers_count: 10,
+          forks_count: 2,
+          open_issues_count: 0,
+          watchers_count: 10,
+          language: 'JavaScript',
+          license: { spdx_id: 'MIT' },
+          private: false,
+          fork: false,
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2026-12-20T00:00:00Z',
+          pushed_at: '2026-12-20T00:00:00Z',
+          default_branch: 'main',
+          size: 100,
+          topics: ['osv'],
+          homepage: null,
+          owner: { login: 'acme', avatar_url: null, type: 'Organization' },
+        })
+      );
+    });
+
+    render(<App />);
+    const input = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(input, { target: { value: 'https://github.com/acme/retry-osv' } });
+    fireEvent.submit(input.closest('form'));
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('Repository Dashboard')).toBeInTheDocument();
+        expect(screen.getByText('Scan unavailable')).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry OSV Scan/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('CVE-2026-7777')).toBeInTheDocument();
+      expect(screen.getByText('1 advisory found')).toBeInTheDocument();
+    });
+    expect(osvCalls).toBe(2);
+  }, 10000);
 });

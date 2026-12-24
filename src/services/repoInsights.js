@@ -6,6 +6,7 @@
 
 import { buildGraphData } from './graphBuilder.js';
 import { computeScores, detectRepoHygiene } from './scoring.js';
+import { computeInitialVulnerabilityScan } from './osvApi.js';
 
 function resolveTreeState(data = {}, fileTree = []) {
   const availability = data?.availability?.fileTree;
@@ -368,7 +369,11 @@ export function buildAnalysis(rawData = {}, options = {}) {
   const techStack = enrichTechStack(safeTechStack);
   const readmeSummary = generateReadmeSummary(safeReadmeText, rawData);
   const smartSuggestions = generateSuggestions(rawData, arch, nowMs);
-  const vulnerabilities = [];
+  const vulnerabilities = Array.isArray(rawData.vulnerabilities) ? rawData.vulnerabilities : [];
+  const vulnerabilityScan =
+    rawData.vulnerabilityScan && typeof rawData.vulnerabilityScan === "object"
+      ? rawData.vulnerabilityScan
+      : computeInitialVulnerabilityScan(rawData.dependencyInventory);
   const commitActivity = processCommitActivity(rawData.weeklyActivity);
   const commitActivityStatus =
     rawData.availability?.commitActivity === "available" || commitActivity.length > 0
@@ -464,11 +469,7 @@ export function buildAnalysis(rawData = {}, options = {}) {
     architecture: arch,
     smartSuggestions,
     vulnerabilities,
-    vulnerabilityScan: {
-      status: "not_scanned",
-      source: null,
-      message: "Dependency vulnerability scanning is not implemented yet.",
-    },
+    vulnerabilityScan,
     dependencyInventory: rawData.dependencyInventory || null,
     commitActivity,
     commitActivityStatus,

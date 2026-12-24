@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import Navbar from "./components/Navbar";
 import HeroSection from "./components/HeroSection";
@@ -8,6 +8,7 @@ import OnboardingGuide from "./components/OnboardingGuide";
 import ErrorScreen from "./components/ErrorScreen";
 import { parseGitHubUrl, analyzeRepo, fetchCommitActivity, GHError } from "./services/githubApi";
 import { buildAnalysis } from "./services/repoInsights";
+import { computeInitialVulnerabilityScan, scanDependenciesWithOsv } from "./services/osvApi";
 
 // App state machine: "idle" | "loading" | "results" | "error"
 function formatRetryTiming(rateLimit) {
@@ -43,8 +44,91 @@ export default function App() {
   const [error, setError]       = useState(null);
   const [loadingStep, setLoadingStep] = useState(0);
   const [commitRetryState, setCommitRetryState] = useState({ loading: false, message: null, error: null });
+  const scanGenerationRef = useRef(0);
+  const osvAbortRef = useRef(null);
+  const rawDataRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      osvAbortRef.current?.abort();
+    };
+  }, []);
+
+  async function runProgressiveOsvScan(targetInventory, generation, { emitScanningState = true } = {}) {
+    osvAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    osvAbortRef.current = controller;
+
+    const scannableCount = targetInventory?.scannableDependencies?.length ?? 0;
+    const baseScan = computeInitialVulnerabilityScan(targetInventory);
+    if (scannableCount === 0) return;
+
+    if (emitScanningState) {
+      const scanningState = {
+        ...baseScan,
+        status: "scanning",
+        source: "osv.dev",
+        message: `Scanning ${scannableCount} exact lockfile dependencies via OSV.dev…`,
+      };
+
+      const currentRaw = rawDataRef.current;
+      if (currentRaw && generation === scanGenerationRef.current) {
+        const nextRaw = {
+          ...currentRaw,
+          vulnerabilities: [],
+          vulnerabilityScan: scanningState,
+        };
+        rawDataRef.current = nextRaw;
+        setRawData(nextRaw);
+        setAnalysis(buildAnalysis(nextRaw));
+      }
+    }
+
+    try {
+      const osvResult = await scanDependenciesWithOsv(targetInventory, {
+        signal: controller?.signal || null,
+      });
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
+      const latestRaw = rawDataRef.current;
+      if (!latestRaw) return;
+      const updatedRaw = {
+        ...latestRaw,
+        vulnerabilities: osvResult.vulnerabilities,
+        vulnerabilityScan: osvResult.vulnerabilityScan,
+      };
+      rawDataRef.current = updatedRaw;
+      setRawData(updatedRaw);
+      setAnalysis(buildAnalysis(updatedRaw));
+    } catch (err) {
+      if (err?.name === "AbortError" || controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
+      const latestRaw = rawDataRef.current;
+      if (!latestRaw) return;
+      const failedRaw = {
+        ...latestRaw,
+        vulnerabilities: [],
+        vulnerabilityScan: {
+          ...baseScan,
+          status: "failed",
+          reason: "osv_request_failed",
+          source: "osv.dev",
+          scannedAt: new Date().toISOString(),
+          message: "OSV vulnerability scan failed unexpectedly.",
+        },
+      };
+      rawDataRef.current = failedRaw;
+      setRawData(failedRaw);
+      setAnalysis(buildAnalysis(failedRaw));
+    }
+  }
 
   async function handleAnalyze(url) {
+    osvAbortRef.current?.abort();
+    const generation = ++scanGenerationRef.current;
+
     const parsed = parseGitHubUrl(url);
     if (!parsed) {
       setError({ type: "invalid_url", message: "Could not parse a GitHub repository from that URL. Make sure it looks like: https://github.com/owner/repo" });
@@ -53,6 +137,7 @@ export default function App() {
     }
 
     setRepoUrl(url);
+    rawDataRef.current = null;
     setRawData(null);
     setAnalysis(null);
     setState("loading");
@@ -70,19 +155,43 @@ export default function App() {
 
       // Clear pending step timers
       stepTimers.forEach(clearTimeout);
+      if (generation !== scanGenerationRef.current) return;
       setLoadingStep(6);
 
       // Short pause so final "diagnostic assessments" step shows
       await new Promise(r => setTimeout(r, 600));
+      if (generation !== scanGenerationRef.current) return;
       setLoadingStep(7);
       await new Promise(r => setTimeout(r, 400));
+      if (generation !== scanGenerationRef.current) return;
 
-      const result = buildAnalysis(raw);
-      setRawData(raw);
+      const hasScannableDeps = (raw.dependencyInventory?.scannableDependencies?.length ?? 0) > 0;
+      const initialScan = computeInitialVulnerabilityScan(raw.dependencyInventory);
+      const initialRaw = hasScannableDeps
+        ? {
+            ...raw,
+            vulnerabilities: [],
+            vulnerabilityScan: {
+              ...initialScan,
+              status: "scanning",
+              source: "osv.dev",
+              message: `Scanning ${raw.dependencyInventory.scannableDependencies.length} exact lockfile dependencies via OSV.dev…`,
+            },
+          }
+        : raw;
+
+      const result = buildAnalysis(initialRaw);
+      rawDataRef.current = initialRaw;
+      setRawData(initialRaw);
       setAnalysis(result);
       setState("results");
 
+      if (hasScannableDeps) {
+        void runProgressiveOsvScan(raw.dependencyInventory, generation, { emitScanningState: false });
+      }
+
     } catch (err) {
+      if (generation !== scanGenerationRef.current) return;
       let type = "unknown";
       let message = "An unexpected error occurred. Please try again.";
 
@@ -133,20 +242,25 @@ export default function App() {
   }
 
   async function handleRetryCommitActivity() {
-    if (!rawData || commitRetryState.loading) return;
+    const snapshot = rawDataRef.current || rawData;
+    if (!snapshot || commitRetryState.loading) return;
+    const generation = scanGenerationRef.current;
     setCommitRetryState({ loading: true, message: null, error: null });
     try {
-      const res = await fetchCommitActivity(rawData.owner, rawData.repo);
+      const res = await fetchCommitActivity(snapshot.owner, snapshot.repo);
+      if (generation !== scanGenerationRef.current) return;
+      const latest = rawDataRef.current || snapshot;
       const updatedRaw = {
-        ...rawData,
+        ...latest,
         weeklyActivity: res.weeklyActivity,
         commitActivityStatus: res.commitActivityStatus,
         commitActivityDetail: res.commitActivityDetail,
         availability: {
-          ...rawData.availability,
+          ...latest.availability,
           commitActivity: res.commitActivityAvailability,
         },
       };
+      rawDataRef.current = updatedRaw;
       setRawData(updatedRaw);
       setAnalysis(buildAnalysis(updatedRaw));
       if (res.commitActivityDetail === "computing_202") {
@@ -159,6 +273,7 @@ export default function App() {
         setCommitRetryState({ loading: false, message: null, error: null });
       }
     } catch (err) {
+      if (generation !== scanGenerationRef.current) return;
       const msg =
         err instanceof GHError
           ? err.code === "rate_limit" || err.code === "secondary_rate_limit" || err.code === "rate_limit_unknown"
@@ -169,7 +284,17 @@ export default function App() {
     }
   }
 
+  function handleRetryOsvScan() {
+    const snapshot = rawDataRef.current || rawData;
+    if (!snapshot?.dependencyInventory) return;
+    if (snapshot.vulnerabilityScan?.status === "scanning") return;
+    void runProgressiveOsvScan(snapshot.dependencyInventory, scanGenerationRef.current);
+  }
+
   function handleReset() {
+    osvAbortRef.current?.abort();
+    scanGenerationRef.current += 1;
+    rawDataRef.current = null;
     setState("idle");
     setRepoUrl("");
     setRawData(null);
@@ -227,6 +352,7 @@ export default function App() {
                   onReset={handleReset}
                   onRetryCommitActivity={handleRetryCommitActivity}
                   commitRetryState={commitRetryState}
+                  onRetryOsvScan={handleRetryOsvScan}
                 />
               </motion.div>
             )}
