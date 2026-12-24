@@ -9,6 +9,7 @@ import ErrorScreen from "./components/ErrorScreen";
 import { parseGitHubUrl, analyzeRepo, fetchCommitActivity, fetchMaintenanceDetails, GHError } from "./services/githubApi";
 import { buildAnalysis } from "./services/repoInsights";
 import { computeInitialVulnerabilityScan, scanDependenciesWithOsv } from "./services/osvApi";
+import { computeInitialScorecardState, fetchOpenSSFScorecard } from "./services/scorecardApi";
 
 // App state machine: "idle" | "loading" | "results" | "error"
 function formatRetryTiming(rateLimit) {
@@ -47,12 +48,14 @@ export default function App() {
   const scanGenerationRef = useRef(0);
   const osvAbortRef = useRef(null);
   const maintenanceAbortRef = useRef(null);
+  const scorecardAbortRef = useRef(null);
   const rawDataRef = useRef(null);
 
   useEffect(() => {
     return () => {
       osvAbortRef.current?.abort();
       maintenanceAbortRef.current?.abort();
+      scorecardAbortRef.current?.abort();
     };
   }, []);
 
@@ -133,9 +136,91 @@ export default function App() {
     }
   }
 
+  async function runProgressiveScorecardFetch(
+    owner,
+    repo,
+    { isPrivate = false, bypassCache = false } = {},
+    generation,
+    { emitLoadingState = true } = {}
+  ) {
+    scorecardAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    scorecardAbortRef.current = controller;
+
+    if (emitLoadingState) {
+      const currentRaw = rawDataRef.current;
+      if (currentRaw && generation === scanGenerationRef.current) {
+        const loadingRaw = {
+          ...currentRaw,
+          scorecard: {
+            ...computeInitialScorecardState({ isPrivate }),
+            status: isPrivate ? "not_scored" : "loading",
+            message: isPrivate
+              ? "OpenSSF Scorecard lookup skipped for private repository."
+              : "Fetching OpenSSF Scorecard evaluation…",
+          },
+        };
+        rawDataRef.current = loadingRaw;
+        setRawData(loadingRaw);
+        const rebuildNowMs =
+          loadingRaw.maintenanceDetails?.fetchedAtMs ?? loadingRaw.fetchedAtMs;
+        setAnalysis(buildAnalysis(loadingRaw, { nowMs: rebuildNowMs }));
+      }
+    }
+
+    try {
+      const scorecardResult = await fetchOpenSSFScorecard(owner, repo, {
+        isPrivate,
+        bypassCache,
+        signal: controller?.signal || null,
+      });
+
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
+      const latestRaw = rawDataRef.current;
+      if (!latestRaw) return;
+      const updatedRaw = {
+        ...latestRaw,
+        scorecard: scorecardResult,
+      };
+      rawDataRef.current = updatedRaw;
+      setRawData(updatedRaw);
+      const rebuildNowMs =
+        updatedRaw.maintenanceDetails?.fetchedAtMs ?? updatedRaw.fetchedAtMs;
+      setAnalysis(buildAnalysis(updatedRaw, { nowMs: rebuildNowMs }));
+    } catch (err) {
+      if (
+        err?.name === "AbortError" ||
+        controller?.signal?.aborted ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      const latestRaw = rawDataRef.current;
+      if (!latestRaw) return;
+      const failedRaw = {
+        ...latestRaw,
+        scorecard: {
+          ...computeInitialScorecardState({ isPrivate }),
+          status: "unavailable",
+          reason: "network_error",
+          message: "OpenSSF Scorecard lookup failed unexpectedly.",
+          fetchedAt: new Date().toISOString(),
+        },
+      };
+      rawDataRef.current = failedRaw;
+      setRawData(failedRaw);
+      const rebuildNowMs =
+        failedRaw.maintenanceDetails?.fetchedAtMs ?? failedRaw.fetchedAtMs;
+      setAnalysis(buildAnalysis(failedRaw, { nowMs: rebuildNowMs }));
+    }
+  }
+
   async function handleAnalyze(url) {
     osvAbortRef.current?.abort();
     maintenanceAbortRef.current?.abort();
+    scorecardAbortRef.current?.abort();
     const generation = ++scanGenerationRef.current;
 
     const parsed = parseGitHubUrl(url);
@@ -176,18 +261,28 @@ export default function App() {
 
       const hasScannableDeps = (raw.dependencyInventory?.scannableDependencies?.length ?? 0) > 0;
       const initialScan = computeInitialVulnerabilityScan(raw.dependencyInventory);
-      const initialRaw = hasScannableDeps
-        ? {
-            ...raw,
-            vulnerabilities: [],
-            vulnerabilityScan: {
-              ...initialScan,
-              status: "scanning",
-              source: "osv.dev",
-              message: `Scanning ${raw.dependencyInventory.scannableDependencies.length} exact lockfile dependencies via OSV.dev…`,
-            },
-          }
-        : raw;
+      const initialScorecard = raw.isPrivate
+        ? computeInitialScorecardState({ isPrivate: true })
+        : {
+            ...computeInitialScorecardState({ isPrivate: false }),
+            status: "loading",
+            message: "Fetching OpenSSF Scorecard evaluation…",
+          };
+      const initialRaw = {
+        ...raw,
+        ...(hasScannableDeps
+          ? {
+              vulnerabilities: [],
+              vulnerabilityScan: {
+                ...initialScan,
+                status: "scanning",
+                source: "osv.dev",
+                message: `Scanning ${raw.dependencyInventory.scannableDependencies.length} exact lockfile dependencies via OSV.dev…`,
+              },
+            }
+          : {}),
+        scorecard: initialScorecard,
+      };
 
       const result = buildAnalysis(initialRaw, { nowMs: initialRaw.fetchedAtMs });
       rawDataRef.current = initialRaw;
@@ -197,6 +292,15 @@ export default function App() {
 
       if (hasScannableDeps) {
         void runProgressiveOsvScan(raw.dependencyInventory, generation, { emitScanningState: false });
+      }
+      if (!raw.isPrivate) {
+        void runProgressiveScorecardFetch(
+          parsed.owner,
+          parsed.repo,
+          { isPrivate: false },
+          generation,
+          { emitLoadingState: false }
+        );
       }
 
     } catch (err) {
@@ -302,6 +406,18 @@ export default function App() {
     void runProgressiveOsvScan(snapshot.dependencyInventory, scanGenerationRef.current);
   }
 
+  function handleRetryScorecard() {
+    const snapshot = rawDataRef.current || rawData;
+    if (!snapshot?.owner || !snapshot?.repo) return;
+    if (snapshot.scorecard?.status === "loading") return;
+    void runProgressiveScorecardFetch(
+      snapshot.owner,
+      snapshot.repo,
+      { isPrivate: Boolean(snapshot.isPrivate), bypassCache: true },
+      scanGenerationRef.current
+    );
+  }
+
   async function handleFetchMaintenanceMetrics() {
     const snapshot = rawDataRef.current || rawData;
     if (!snapshot?.owner || !snapshot?.repo) return;
@@ -368,6 +484,7 @@ export default function App() {
   function handleReset() {
     osvAbortRef.current?.abort();
     maintenanceAbortRef.current?.abort();
+    scorecardAbortRef.current?.abort();
     scanGenerationRef.current += 1;
     rawDataRef.current = null;
     setState("idle");
@@ -429,6 +546,7 @@ export default function App() {
                   commitRetryState={commitRetryState}
                   onRetryOsvScan={handleRetryOsvScan}
                   onFetchMaintenanceMetrics={handleFetchMaintenanceMetrics}
+                  onRetryScorecard={handleRetryScorecard}
                 />
               </motion.div>
             )}

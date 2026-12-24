@@ -11,6 +11,35 @@ import CommitActivity from "./CommitActivity";
 
 const KnowledgeGraph = lazy(() => import("./KnowledgeGraph"));
 const MaintenancePanel = lazy(() => import("./MaintenancePanel"));
+const ScorecardPanel = lazy(() => import("./ScorecardPanel"));
+
+function ScorecardPanelFallback() {
+  return (
+    <div
+      className="glass-card"
+      style={{
+        padding: "28px",
+        marginBottom: 24,
+        minHeight: 160,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 12,
+        flexWrap: "wrap",
+      }}
+    >
+      <div>
+        <div style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>
+          OpenSSF Scorecard
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+          Loading OpenSSF Scorecard panel…
+        </div>
+      </div>
+      <div className="skeleton" style={{ width: 140, height: 14 }} />
+    </div>
+  );
+}
 
 function MaintenancePanelFallback() {
   return (
@@ -74,6 +103,7 @@ export default function Dashboard({
   commitRetryState,
   onRetryOsvScan,
   onFetchMaintenanceMetrics,
+  onRetryScorecard,
 }) {
   function handleExport() {
     // Export clean version without circular refs
@@ -172,6 +202,10 @@ export default function Dashboard({
             onRetryScan={onRetryOsvScan}
           />
         </div>
+
+        <Suspense fallback={data.scorecard ? <ScorecardPanelFallback /> : null}>
+          <ScorecardPanel scorecard={data.scorecard} onRetry={onRetryScorecard} />
+        </Suspense>
 
         <Suspense fallback={data.maintenanceMetrics ? <MaintenancePanelFallback /> : null}>
           <MaintenancePanel

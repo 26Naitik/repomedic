@@ -8,6 +8,7 @@ import { buildGraphData } from './graphBuilder.js';
 import { computeScores, detectRepoHygiene } from './scoring.js';
 import { computeInitialVulnerabilityScan } from './osvApi.js';
 import { buildMaintenanceMetrics } from './maintenanceMetrics.js';
+import { computeInitialScorecardState } from './scorecardApi.js';
 
 function resolveTreeState(data = {}, fileTree = []) {
   const availability = data?.availability?.fileTree;
@@ -404,6 +405,12 @@ export function buildAnalysis(rawData = {}, options = {}) {
   const lastCommit = Number.isFinite(pushedMs) ? timeAgo(pushedMs, nowMs) : "Unknown";
 
   const maintenanceMetrics = buildMaintenanceMetrics(rawData, nowMs);
+  const scorecard =
+    rawData.scorecard &&
+    typeof rawData.scorecard === "object" &&
+    typeof rawData.scorecard.status === "string"
+      ? rawData.scorecard
+      : computeInitialScorecardState({ isPrivate: Boolean(rawData.isPrivate) });
 
   return {
     // Identity
@@ -479,6 +486,7 @@ export function buildAnalysis(rawData = {}, options = {}) {
     vulnerabilities,
     vulnerabilityScan,
     maintenanceMetrics,
+    scorecard,
     dependencyInventory: rawData.dependencyInventory || null,
     commitActivity,
     commitActivityStatus,

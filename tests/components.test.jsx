@@ -4,17 +4,20 @@ import App from '../src/App.jsx';
 import Dashboard from '../src/components/Dashboard.jsx';
 import SecurityPanel from '../src/components/SecurityPanel.jsx';
 import MaintenancePanel from '../src/components/MaintenancePanel.jsx';
+import ScorecardPanel from '../src/components/ScorecardPanel.jsx';
 import ScorePanel from '../src/components/ScorePanel.jsx';
 import CommitActivity from '../src/components/CommitActivity.jsx';
 import ErrorScreen from '../src/components/ErrorScreen.jsx';
 import Navbar from '../src/components/Navbar.jsx';
 import { clearEtagCache, clearStoredPat, resetLatestRateLimit } from '../src/services/githubApi.js';
 import { clearOsvCache } from '../src/services/osvApi.js';
+import { clearScorecardCache } from '../src/services/scorecardApi.js';
 
 beforeEach(() => {
   clearStoredPat();
   clearEtagCache();
   clearOsvCache();
+  clearScorecardCache();
   resetLatestRateLimit();
 });
 
@@ -851,6 +854,230 @@ describe('RepoMedic UI components (React Testing Library)', () => {
 
       await waitFor(() => {
         expect(abortObserved).toBe(true);
+      });
+    } finally {
+      globalThis.URL.createObjectURL = origCreateObjectURL;
+      globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  }, 15000);
+
+  it('ScorecardPanel displays loading, not_scored, VERIFIED, partial (-1 inconclusive), and unavailable retry states cleanly', () => {
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <ScorecardPanel scorecard={{ status: 'loading' }} onRetry={onRetry} />
+    );
+    expect(screen.getByText('Fetching Scorecard…')).toBeInTheDocument();
+
+    rerender(
+      <ScorecardPanel
+        scorecard={{
+          status: 'not_scored',
+          reason: 'not_scored_404',
+          score: null,
+          checks: [],
+          message: 'Not scored yet — OpenSSF Scorecard has not indexed this repository.',
+        }}
+        onRetry={onRetry}
+      />
+    );
+    expect(screen.getByText('Not scored yet')).toBeInTheDocument();
+    expect(screen.queryByText(/\/ 10/i)).not.toBeInTheDocument();
+
+    rerender(
+      <ScorecardPanel
+        scorecard={{
+          status: 'partial',
+          score: 7.2,
+          evaluatedChecks: 1,
+          inconclusiveChecks: 1,
+          totalChecks: 2,
+          date: '2026-12-20',
+          indexedCommit: '1234567890abcdef',
+          scorecardVersion: 'v5.1.0',
+          checks: [
+            {
+              name: 'Maintained',
+              score: 10,
+              status: 'verified',
+              reason: 'Active commits',
+              details: [],
+              documentationUrl: 'https://github.com/ossf/scorecard/blob/main/docs/checks.md#maintained',
+            },
+            {
+              name: 'Branch-Protection',
+              score: null,
+              rawScore: -1,
+              status: 'inconclusive',
+              reason: 'Resource not accessible',
+              details: [],
+              documentationUrl: null,
+            },
+          ],
+        }}
+        onRetry={onRetry}
+      />
+    );
+    expect(screen.getByText('Partial · 1/2 checks scored')).toBeInTheDocument();
+    expect(screen.getByText('10/10')).toBeInTheDocument();
+    expect(screen.getByText('Inconclusive (-1)')).toBeInTheDocument();
+    expect(screen.getByText('Commit: 1234567')).toBeInTheDocument();
+
+    rerender(
+      <ScorecardPanel
+        scorecard={{
+          status: 'unavailable',
+          reason: 'server_error',
+          score: null,
+          checks: [],
+          message: 'OpenSSF Scorecard API returned HTTP 503.',
+        }}
+        onRetry={onRetry}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Retry Scorecard/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('App fetches OpenSSF Scorecard progressively, supports Retry Scorecard, includes it in JSON export, and aborts on Reset', async () => {
+    let scorecardAttempts = 0;
+    let scorecardAbortObserved = false;
+    let resolveDeferredScorecard;
+    const deferredScorecardPromise = new Promise((resolve, reject) => {
+      resolveDeferredScorecard = { resolve, reject };
+    });
+
+    const sha = 'c1d2e3f4a5b60718293a4b5c6d7e8f9012345678';
+    const makeRes = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: {
+        get: (name) => (name?.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      text: () => Promise.resolve(typeof body === 'string' ? body : JSON.stringify(body)),
+      json: () => Promise.resolve(body),
+    });
+
+    let mode = 'retry-then-pass';
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init = {}) => {
+      const target = typeof url === 'string' ? url : url.url;
+      if (target.startsWith('https://api.securityscorecards.dev/')) {
+        if (mode === 'abortable') {
+          if (init.signal) {
+            init.signal.addEventListener('abort', () => {
+              scorecardAbortObserved = true;
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              resolveDeferredScorecard.reject(err);
+            });
+          }
+          return deferredScorecardPromise;
+        }
+        scorecardAttempts += 1;
+        if (scorecardAttempts === 1) {
+          return Promise.resolve(makeRes(503, 'Service Unavailable'));
+        }
+        return Promise.resolve(
+          makeRes(200, {
+            date: '2026-12-22',
+            repo: { name: 'github.com/acme/sc-ui', commit: sha },
+            scorecard: { version: 'v5.1.0' },
+            score: 8.8,
+            checks: [
+              {
+                name: 'Maintained',
+                score: 10,
+                reason: 'Active repository',
+                documentation: { url: 'https://github.com/ossf/scorecard#maintained' },
+              },
+            ],
+          })
+        );
+      }
+      if (target.endsWith('/languages')) return Promise.resolve(makeRes(200, { JavaScript: 1000 }));
+      if (target.includes('/contributors')) return Promise.resolve(makeRes(200, [{ login: 'alice', contributions: 10 }]));
+      if (target.includes('/commits')) return Promise.resolve(makeRes(200, [{ sha, author: { login: 'alice' } }]));
+      if (target.endsWith('/stats/commit_activity')) return Promise.resolve(makeRes(200, []));
+      if (target.endsWith('/readme')) return Promise.resolve(makeRes(404, {}));
+      if (target.includes('/git/trees/')) {
+        return Promise.resolve(makeRes(200, { truncated: false, tree: [{ type: 'blob', path: 'src/index.js', size: 10 }] }));
+      }
+      return Promise.resolve(
+        makeRes(200, {
+          full_name: 'acme/sc-ui',
+          html_url: 'https://github.com/acme/sc-ui',
+          description: 'Scorecard UI repo.',
+          stargazers_count: 10,
+          forks_count: 2,
+          open_issues_count: 0,
+          watchers_count: 10,
+          language: 'JavaScript',
+          license: { spdx_id: 'MIT' },
+          private: false,
+          fork: false,
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2026-12-20T00:00:00Z',
+          pushed_at: '2026-12-20T00:00:00Z',
+          default_branch: 'main',
+          size: 100,
+          topics: ['scorecard'],
+          homepage: null,
+          owner: { login: 'acme', avatar_url: null, type: 'Organization' },
+        })
+      );
+    });
+
+    const origCreateObjectURL = globalThis.URL.createObjectURL;
+    const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+    const createObjectUrlMock = vi.fn(() => 'blob:sc-json');
+    globalThis.URL.createObjectURL = createObjectUrlMock;
+    globalThis.URL.revokeObjectURL = vi.fn();
+
+    try {
+      render(<App />);
+      const input = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+      fireEvent.change(input, { target: { value: 'https://github.com/acme/sc-ui' } });
+      fireEvent.submit(input.closest('form'));
+
+      await waitFor(
+        () => {
+          expect(screen.getByText('OpenSSF Scorecard unavailable')).toBeInTheDocument();
+        },
+        { timeout: 6000 }
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /Retry Scorecard/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText('VERIFIED · OpenSSF')).toBeInTheDocument();
+        expect(screen.getByText('10/10')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /Export JSON/i }));
+      const exportedBlob = createObjectUrlMock.mock.calls.at(-1)?.[0];
+      const exportedObj = JSON.parse(await exportedBlob.text());
+      expect(exportedObj.scorecard.status).toBe('completed');
+      expect(exportedObj.scorecard.score).toBe(8.8);
+      expect(exportedObj._raw).toBeUndefined();
+
+      mode = 'abortable';
+      fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+      const input2 = await screen.findByPlaceholderText(
+        /github\.com\/owner\/repository/i,
+        {},
+        { timeout: 3000 }
+      );
+      fireEvent.change(input2, { target: { value: 'https://github.com/acme/sc-abort' } });
+      fireEvent.submit(input2.closest('form'));
+
+      await waitFor(
+        () => {
+          expect(screen.getByText('Fetching Scorecard…')).toBeInTheDocument();
+        },
+        { timeout: 6000 }
+      );
+      fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+      await waitFor(() => {
+        expect(scorecardAbortObserved).toBe(true);
       });
     } finally {
       globalThis.URL.createObjectURL = origCreateObjectURL;

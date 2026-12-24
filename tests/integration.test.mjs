@@ -12,6 +12,7 @@ import {
 import { analyzeArchitecture, buildAnalysis } from "../src/services/repoInsights.js";
 import { detectRepoHygiene } from "../src/services/scoring.js";
 import { clearOsvCache, scanDependenciesWithOsv } from "../src/services/osvApi.js";
+import { clearScorecardCache, fetchOpenSSFScorecard } from "../src/services/scorecardApi.js";
 
 const NOW_MS = Date.UTC(2026, 11, 17, 12, 0, 0);
 const daysAgoIso = (days) => new Date(NOW_MS - days * 86400000).toISOString();
@@ -884,6 +885,39 @@ test("M1.8a preserves full commit SHA, accurate contributor availability, reques
     assert.equal(analysisWithMaint.maintenanceMetrics.staleIssueRatio.isLimitedEvidence, true);
     assert.equal(analysisWithMaint.maintenanceMetrics.communityProfile.healthPercentage, 92);
     assert.equal(analysisWithMaint.scoringVersion, "v1.0");
+
+    // M1.4 integration: OpenSSF Scorecard integrates into buildAnalysis without altering Scoring v1 or M1.3
+    clearScorecardCache();
+    const scRes = await withMockedFetch(
+      (url) => {
+        if (url === "https://api.securityscorecards.dev/projects/github.com/acme/widget") {
+          return jsonResponse(200, {
+            date: "2026-12-21",
+            repo: { name: "github.com/acme/widget", commit: fullSha },
+            scorecard: { version: "v5.1.0" },
+            score: 8.1,
+            checks: [
+              { name: "Maintained", score: 9, reason: "Active maintenance" },
+              { name: "Branch-Protection", score: -1, reason: "Token lacks permission" },
+            ],
+          });
+        }
+        return makeStandardRouter()(url);
+      },
+      () => fetchOpenSSFScorecard("acme", "widget", { nowMs: NOW_MS })
+    );
+    assert.equal(scRes.status, "partial");
+    assert.equal(scRes.score, 8.1);
+    const analysisWithScorecard = buildAnalysis(
+      { ...rawLockRes, maintenanceDetails: maintDetails, scorecard: scRes },
+      { nowMs: NOW_MS }
+    );
+    assert.equal(analysisWithScorecard.scorecard.status, "partial");
+    assert.equal(analysisWithScorecard.scorecard.inconclusiveChecks, 1);
+    assert.equal(analysisWithScorecard.scoringVersion, "v1.0");
+    assert.equal(analysisWithScorecard.securityScore, null);
+    assert.equal(analysisWithScorecard.maintenanceMetrics.communityProfile.healthPercentage, 92);
+    clearScorecardCache();
     clearOsvCache();
   } finally {
     clearEtagCache();
