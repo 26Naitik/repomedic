@@ -5,7 +5,7 @@
  */
 
 import { buildGraphData } from './graphBuilder.js';
-import { computeScores, detectRepoHygiene } from './scoring.js';
+import { computeScores, computeScoresV2, detectRepoHygiene } from './scoring.js';
 import { computeInitialVulnerabilityScan } from './osvApi.js';
 import { buildMaintenanceMetrics } from './maintenanceMetrics.js';
 import { computeInitialScorecardState } from './scorecardApi.js';
@@ -371,8 +371,6 @@ export function buildAnalysis(rawData = {}, options = {}) {
   const safeReadmeText = typeof rawData.readmeText === "string" ? rawData.readmeText : "";
 
   const arch = analyzeArchitecture(safeFileTree, rawData, nowMs);
-  const scores = computeScores(rawData, arch, { nowMs });
-
   const techStack = enrichTechStack(safeTechStack);
   const readmeSummary = generateReadmeSummary(safeReadmeText, rawData);
   const smartSuggestions = generateSuggestions(rawData, arch, nowMs);
@@ -381,6 +379,29 @@ export function buildAnalysis(rawData = {}, options = {}) {
     rawData.vulnerabilityScan && typeof rawData.vulnerabilityScan === "object"
       ? rawData.vulnerabilityScan
       : computeInitialVulnerabilityScan(rawData.dependencyInventory);
+  const maintenanceMetrics = buildMaintenanceMetrics(rawData, nowMs);
+  const scorecard =
+    rawData.scorecard &&
+    typeof rawData.scorecard === "object" &&
+    typeof rawData.scorecard.status === "string"
+      ? rawData.scorecard
+      : computeInitialScorecardState({ isPrivate: Boolean(rawData.isPrivate) });
+
+  const scoringVersionRequested = options?.scoringVersion;
+  const scores =
+    scoringVersionRequested === "v1.0"
+      ? computeScores(rawData, arch, { nowMs })
+      : computeScoresV2(
+          {
+            ...rawData,
+            vulnerabilities,
+            vulnerabilityScan,
+            maintenanceMetrics,
+            scorecard,
+          },
+          arch,
+          { nowMs }
+        );
   const commitActivity = processCommitActivity(rawData.weeklyActivity);
   const commitActivityStatus =
     rawData.availability?.commitActivity === "available" || commitActivity.length > 0
@@ -403,14 +424,6 @@ export function buildAnalysis(rawData = {}, options = {}) {
   // Last commit display
   const pushedMs = typeof rawData.pushedAt === "string" ? Date.parse(rawData.pushedAt) : NaN;
   const lastCommit = Number.isFinite(pushedMs) ? timeAgo(pushedMs, nowMs) : "Unknown";
-
-  const maintenanceMetrics = buildMaintenanceMetrics(rawData, nowMs);
-  const scorecard =
-    rawData.scorecard &&
-    typeof rawData.scorecard === "object" &&
-    typeof rawData.scorecard.status === "string"
-      ? rawData.scorecard
-      : computeInitialScorecardState({ isPrivate: Boolean(rawData.isPrivate) });
 
   return {
     // Identity

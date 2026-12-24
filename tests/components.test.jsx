@@ -183,6 +183,124 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     expect(screen.getByText('Documentation & Clarity')).toBeInTheDocument();
   });
 
+  it('ScorePanel renders v2.0 Security Calculating state without 0/100 and displays Security ring, confidence, and source badges', () => {
+    const { rerender } = render(
+      <ScorePanel
+        data={{
+          healthScore: 84,
+          riskScore: 18,
+          securityScore: null,
+          riskLevel: 'Low Risk',
+          scoringVersion: 'v2.0',
+          onboardingComplexity: 2,
+          scoreStatus: { health: 'measured', risk: 'partial', security: 'not_measured' },
+          scoreDetails: {
+            health: {
+              score: 84,
+              status: 'measured',
+              earnedPoints: 63,
+              availableWeight: 75,
+              eligibleMaxWeight: 75,
+              maxWeight: 100,
+              optionalRequested: false,
+              confidencePct: 100,
+              confidenceLabel: 'High',
+              factors: [
+                { key: 'readme', label: 'README Documentation', status: 'measured', earned: 14, max: 14, reason: 'Comprehensive README', source: 'github' },
+              ],
+            },
+            risk: {
+              score: 18,
+              status: 'partial',
+              baseLevel: 'Low Risk',
+              earnedPoints: 12,
+              availableWeight: 65,
+              maxWeight: 100,
+              confidencePct: 65,
+              factors: [],
+            },
+            security: {
+              score: null,
+              status: 'not_measured',
+              isUpdating: true,
+              factors: [
+                { key: 'osv_vulnerabilities', label: 'Dependency Vulnerabilities', status: 'calculating', earned: null, max: 60, reason: 'Scanning', source: 'osv' },
+              ],
+            },
+          },
+          codeMetrics: { totalFiles: 25, status: { totalFiles: 'available' } },
+        }}
+      />
+    );
+
+    expect(screen.getByText(/Scoring v2\.0/)).toBeInTheDocument();
+    expect(screen.getByText('Core 75/100 weights')).toBeInTheDocument();
+    expect(screen.getByText('Confidence 100% (High)')).toBeInTheDocument();
+    expect(screen.getAllByText('Calculating…').length).toBeGreaterThan(0);
+
+    rerender(
+      <ScorePanel
+        data={{
+          healthScore: 84,
+          riskScore: 18,
+          securityScore: 91,
+          riskLevel: 'Low Risk',
+          scoringVersion: 'v2.0',
+          onboardingComplexity: 2,
+          scoreStatus: { health: 'measured', risk: 'measured', security: 'measured' },
+          scoreDetails: {
+            health: {
+              score: 84,
+              status: 'measured',
+              earnedPoints: 63,
+              availableWeight: 75,
+              eligibleMaxWeight: 75,
+              maxWeight: 100,
+              optionalRequested: false,
+              confidencePct: 100,
+              confidenceLabel: 'High',
+              factors: [
+                { key: 'readme', label: 'README Documentation', status: 'measured', earned: 14, max: 14, reason: 'Comprehensive README', source: 'github' },
+              ],
+            },
+            risk: {
+              score: 18,
+              status: 'measured',
+              baseLevel: 'Low Risk',
+              earnedPoints: 18,
+              availableWeight: 100,
+              maxWeight: 100,
+              confidencePct: 100,
+              factors: [],
+            },
+            security: {
+              score: 91,
+              status: 'measured',
+              isUpdating: false,
+              earnedPoints: 91,
+              availableWeight: 100,
+              eligibleMaxWeight: 100,
+              maxWeight: 100,
+              confidencePct: 100,
+              factors: [
+                { key: 'osv_vulnerabilities', label: 'Dependency Vulnerabilities', status: 'measured', earned: 55, max: 60, reason: '1 low advisory', source: 'osv' },
+                { key: 'openssf_scorecard', label: 'OpenSSF Scorecard', status: 'measured', earned: 36, max: 40, reason: 'Score 9/10', source: 'scorecard' },
+              ],
+            },
+          },
+          codeMetrics: { totalFiles: 25, status: { totalFiles: 'available' } },
+        }}
+      />
+    );
+
+    expect(screen.getByText('Security Score')).toBeInTheDocument();
+    expect(screen.getByText('91')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /How this is calculated/i }));
+    expect(screen.getByText(/Optional M1\.3 metrics are excluded until requested/i)).toBeInTheDocument();
+    expect(screen.getByText('Security Score Factors')).toBeInTheDocument();
+    expect(screen.getAllByText('OpenSSF Scorecard').length).toBeGreaterThanOrEqual(2);
+  });
+
   it('CommitActivity renders HTTP 202 computing state and triggers manual retry callback once', () => {
     const onRetry = vi.fn();
     render(

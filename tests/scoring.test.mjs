@@ -2,9 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   SCORING_VERSION,
+  SCORING_VERSION_V2,
   scoreHealth,
   scoreRisk,
   computeScores,
+  scoreHealthV1,
+  scoreRiskV1,
+  computeScoresV1,
+  scoreSecurityV2,
+  scoreHealthV2,
+  scoreRiskV2,
+  computeScoresV2,
   detectRepoHygiene,
 } from "../src/services/scoring.js";
 
@@ -853,4 +861,297 @@ test("scoreHealth discloses truncated file tree in engineering_hygiene without c
   assert.equal(res.status, "measured");
   const factor = res.factors.find((f) => f.key === "engineering_hygiene");
   assert.match(factor.reason, /truncated/i);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// M1.5 — Deterministic Scoring v2 (`v2.0`) Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+function makeV2HealthyRepo(overrides = {}) {
+  return makeHealthyRepo({
+    contributorList: [
+      { login: "alice", contributions: 30 },
+      { login: "bob", contributions: 25 },
+      { login: "carol", contributions: 25 },
+      { login: "dave", contributions: 20 },
+    ],
+    availability: {
+      ...DEFAULT_AVAILABILITY,
+      contributors: "available",
+      recentCommits: "available",
+    },
+    vulnerabilityScan: {
+      status: "completed",
+      queriedPackages: 25,
+      unpinnedPackages: 0,
+      advisoryCount: 0,
+    },
+    vulnerabilities: [],
+    scorecard: {
+      status: "completed",
+      score: 9.0,
+      evaluatedChecks: 15,
+      inconclusiveChecks: 0,
+      totalChecks: 15,
+      date: "2026-12-20",
+      checks: [{ name: "Maintained", score: 10, status: "verified" }],
+    },
+    maintenanceMetrics: {
+      detailsStatus: "completed",
+      contributorConcentration: {
+        lifetime: { status: "available", busFactor50: 4, top1SharePct: 30, contributorCount: 4 },
+        recentSample: { status: "available", busFactor50: 3, top1SharePct: 35, sampleSize: 20 },
+      },
+      pullRequestMetrics: { status: "available", mergeRatePct: 90, medianMergeLatencyHours: 12, sampleSize: 20 },
+      staleIssueRatio: { status: "available", reason: null, evidenceLevel: "sampled", staleRatioPct: 5, sampleSize: 20, isLimitedEvidence: false },
+      communityProfile: {
+        status: "available",
+        files: {
+          readme: true,
+          license: true,
+          contributing: true,
+          codeOfConduct: true,
+          issueTemplate: true,
+          pullRequestTemplate: true,
+        },
+      },
+    },
+    ...overrides,
+  });
+}
+
+test("v2.0 preserves v1.0 aliases and computes deterministic full Health, Risk, and Security scores", () => {
+  assert.equal(SCORING_VERSION, "v1.0");
+  assert.equal(SCORING_VERSION_V2, "v2.0");
+  assert.equal(scoreHealthV1, scoreHealth);
+  assert.equal(scoreRiskV1, scoreRisk);
+  assert.equal(computeScoresV1, computeScores);
+
+  const repo = makeV2HealthyRepo();
+  const a = computeScoresV2(repo, null, { nowMs: NOW_MS });
+  const b = computeScoresV2(repo, null, { nowMs: NOW_MS });
+
+  assert.deepEqual(a, b);
+  assert.equal(a.scoringVersion, "v2.0");
+  assert.equal(a.health.score, 99); // 100 minus truncated-free? Wait: readme 14+desc 6+hy 25+vel 15+bf 15+pr 9+stale 8+comm 7 = 99
+  assert.equal(a.health.availableWeight, 100);
+  assert.equal(a.health.eligibleMaxWeight, 100);
+  assert.equal(a.health.confidencePct, 100);
+  assert.equal(a.security.score, 96); // OSV 60/60 + Scorecard 9/10*40 = 36 -> 96/100
+  assert.equal(a.security.confidencePct, 100);
+  assert.equal(a.risk.score, 1); // Scorecard 9/10 -> 1 risk pt out of 100
+  assert.equal(a.risk.baseLevel, "Low Risk");
+  assert.equal(a.maintainability.status, "not_measured");
+  assert.equal(a.performance.status, "not_measured");
+
+  // Weight & earned point sum invariants for all 3 v2 dimensions
+  for (const dim of [a.health, a.risk, a.security]) {
+    const sumAllMax = dim.factors.reduce((s, f) => s + f.max, 0);
+    const sumAvailMax = dim.factors
+      .filter((f) => f.status === "measured" || f.status === "partial")
+      .reduce((s, f) => s + f.max, 0);
+    const sumEarned = dim.factors
+      .filter((f) => typeof f.earned === "number")
+      .reduce((s, f) => s + f.earned, 0);
+    assert.equal(sumAllMax, 100);
+    assert.equal(sumAvailMax, dim.availableWeight);
+    assert.equal(sumEarned, dim.earnedPoints);
+    assert.ok(dim.factors.every((f) => typeof f.source === "string" && f.source.length > 0));
+  }
+});
+
+test("v2.0 excludes optional M1.3 from confidence denominator when not_requested, then includes honestly when requested", () => {
+  const unrequestedRepo = makeV2HealthyRepo({
+    maintenanceMetrics: {
+      detailsStatus: "not_requested",
+      contributorConcentration: {
+        lifetime: { status: "available", busFactor50: 4, top1SharePct: 30, contributorCount: 4 },
+        recentSample: { status: "unavailable" },
+      },
+    },
+  });
+  const initialRes = scoreHealthV2(unrequestedRepo);
+  assert.equal(initialRes.optionalRequested, false);
+  assert.equal(initialRes.eligibleMaxWeight, 75);
+  assert.equal(initialRes.availableWeight, 75);
+  assert.equal(initialRes.confidencePct, 100);
+  assert.equal(initialRes.score, 100);
+  assert.equal(initialRes.status, "measured");
+
+  const failedOptionalRepo = makeV2HealthyRepo({
+    maintenanceMetrics: {
+      detailsStatus: "failed",
+      contributorConcentration: {
+        lifetime: { status: "available", busFactor50: 4, top1SharePct: 30, contributorCount: 4 },
+      },
+      pullRequestMetrics: { status: "unavailable" },
+      staleIssueRatio: { status: "unavailable" },
+      communityProfile: { status: "unavailable" },
+    },
+  });
+  const afterFailedRes = scoreHealthV2(failedOptionalRepo);
+  assert.equal(afterFailedRes.optionalRequested, true);
+  assert.equal(afterFailedRes.eligibleMaxWeight, 100);
+  assert.equal(afterFailedRes.availableWeight, 75);
+  assert.equal(afterFailedRes.confidencePct, 75);
+  assert.equal(afterFailedRes.status, "partial");
+});
+
+test("v2.0 community_docs scores strictly 4 non-overlapping files (ignores readme & license)", () => {
+  const repoOnlyReadmeLicense = makeV2HealthyRepo({
+    maintenanceMetrics: {
+      detailsStatus: "completed",
+      contributorConcentration: {
+        lifetime: { status: "available", busFactor50: 4, top1SharePct: 30, contributorCount: 4 },
+      },
+      pullRequestMetrics: { status: "available", mergeRatePct: 100, medianMergeLatencyHours: 10, sampleSize: 10 },
+      staleIssueRatio: { status: "available", staleRatioPct: 0, sampleSize: 10, isLimitedEvidence: false },
+      communityProfile: {
+        status: "available",
+        files: {
+          readme: true,
+          license: true,
+          contributing: false,
+          codeOfConduct: false,
+          issueTemplate: false,
+          pullRequestTemplate: false,
+        },
+      },
+    },
+  });
+
+  const h = scoreHealthV2(repoOnlyReadmeLicense);
+  const commFactor = h.factors.find((f) => f.key === "community_docs");
+  assert.equal(commFactor.status, "measured");
+  assert.equal(commFactor.earned, 0);
+  assert.match(commFactor.reason, /0\/4 governance files/i);
+});
+
+test("v2.0 scoreSecurityV2 handles UNKNOWN OSV severity uncertainty, progressive calculating, 404 Scorecard, and no_lockfiles", () => {
+  // Progressive calculating while scanning/loading: never 0 or 100
+  const updating = scoreSecurityV2({
+    vulnerabilityScan: { status: "scanning", queriedPackages: 0 },
+    scorecard: { status: "loading" },
+  });
+  assert.equal(updating.score, null);
+  assert.equal(updating.isUpdating, true);
+  assert.match(updating.reason, /Calculating/i);
+
+  // no_lockfiles + Scorecard 404 -> not_measured (never 100/100 clean!)
+  const neither = scoreSecurityV2({
+    vulnerabilityScan: { status: "not_scanned", reason: "no_lockfiles", queriedPackages: 0 },
+    scorecard: { status: "not_scored", reason: "not_scored_404", score: null, evaluatedChecks: 0 },
+  });
+  assert.equal(neither.score, null);
+  assert.equal(neither.status, "not_measured");
+
+  // UNKNOWN OSV severity reduces confidence and is disclosed without equating to CRITICAL/HIGH
+  const unknownOsv = scoreSecurityV2({
+    vulnerabilityScan: { status: "completed", queriedPackages: 10, unpinnedPackages: 0 },
+    vulnerabilities: [{ id: "GHSA-unk-1", severity: "UNKNOWN", isDirect: true }],
+    scorecard: { status: "not_scored", reason: "not_scored_404", score: null, evaluatedChecks: 0 },
+  });
+  assert.equal(unknownOsv.status, "partial");
+  assert.equal(unknownOsv.unknownSeverityCount, 1);
+  assert.equal(unknownOsv.score, 95); // (60 - 3)/60 * 100 = 95 (matches LOW penalty with uncertainty disclosed)
+  assert.equal(unknownOsv.confidencePct, 50); // 60% base - 10 UNKNOWN penalty = 50
+  assert.ok(unknownOsv.confidencePenalties.some((p) => /UNKNOWN severity/i.test(p)));
+
+  // Critical direct OSV advisories reduce score significantly without affecting all-inconclusive Scorecard
+  const criticalOsv = scoreSecurityV2({
+    vulnerabilityScan: { status: "completed", queriedPackages: 10, unpinnedPackages: 0 },
+    vulnerabilities: [
+      { id: "CVE-1", severity: "CRITICAL", isDirect: true },
+      { id: "CVE-2", severity: "HIGH", isDirect: false },
+    ],
+    scorecard: {
+      status: "unavailable",
+      reason: "all_checks_inconclusive",
+      score: null,
+      evaluatedChecks: 0,
+      inconclusiveChecks: 4,
+    },
+  });
+  assert.equal(criticalOsv.score, 48); // (60 - (22 + 9)) / 60 * 100 = 29/60*100 = 48
+  assert.equal(criticalOsv.status, "partial");
+});
+
+test("v2.0 Risk & Health handle busFactor=1, private repos, and all-missing data safely without NaN", () => {
+  const highRisk = scoreRiskV2(
+    makeV2HealthyRepo({
+      pushedAt: daysAgoIso(800),
+      license: "None",
+      vulnerabilityScan: { status: "completed", queriedPackages: 5, unpinnedPackages: 0 },
+      vulnerabilities: [{ id: "CVE-crit", severity: "CRITICAL", isDirect: true }],
+      scorecard: { status: "completed", score: 2.0, evaluatedChecks: 10, inconclusiveChecks: 0, totalChecks: 10 },
+      maintenanceMetrics: {
+        contributorConcentration: { lifetime: { status: "available", busFactor50: 1, top1SharePct: 95, contributorCount: 2 } },
+      },
+    }),
+    { nowMs: NOW_MS }
+  );
+  assert.ok(highRisk.score >= 55);
+  assert.equal(highRisk.baseLevel, "High Risk");
+
+  const privateMinimal = computeScoresV2({ isPrivate: true, availability: {} }, null, { nowMs: NOW_MS });
+  assert.equal(privateMinimal.health.score, null);
+  assert.equal(privateMinimal.risk.score, null);
+  assert.equal(privateMinimal.security.score, null);
+  assert.equal(privateMinimal.security.status, "not_measured");
+});
+
+test("v2.0 direct callers fall back to recentCommits bus factor when >100 contributors and Risk deducts confidence for >25% inconclusive Scorecard checks", () => {
+  // Direct scoreHealthV2 call without prebuilt maintenanceMetrics uses recentCommits fallback cleanly
+  const paginatedDirect = scoreHealthV2(
+    makeHealthyRepo({
+      contributorList: [{ login: "only-page1", contributions: 10 }],
+      contributorsHasNext: true,
+      contributorCountDetail: "exact_paginated",
+      recentCommits: [
+        { author: { login: "alice" } },
+        { author: { login: "bob" } },
+        { author: { login: "carol" } },
+        { author: { login: "dave" } },
+      ],
+      availability: {
+        ...DEFAULT_AVAILABILITY,
+        contributors: "available",
+        recentCommits: "available",
+      },
+    })
+  );
+  const bfFactor = paginatedDirect.factors.find((f) => f.key === "contributor_bus_factor");
+  assert.equal(bfFactor.status, "partial");
+  assert.equal(bfFactor.earned, 8); // busFactor50=2 (alice+bob reach 50% of 4 commits)
+  assert.match(bfFactor.reason, /sampled fallback/i);
+
+  // Risk deducts -5 confidence cleanly when >25% of Scorecard checks are inconclusive without changing risk points
+  const withHighInconclusive = scoreRiskV2(
+    makeV2HealthyRepo({
+      scorecard: {
+        status: "partial",
+        score: 8.0,
+        evaluatedChecks: 2,
+        inconclusiveChecks: 4,
+        totalChecks: 6,
+      },
+    }),
+    { nowMs: NOW_MS }
+  );
+  const withCleanScorecard = scoreRiskV2(
+    makeV2HealthyRepo({
+      scorecard: {
+        status: "completed",
+        score: 8.0,
+        evaluatedChecks: 6,
+        inconclusiveChecks: 0,
+        totalChecks: 6,
+      },
+    }),
+    { nowMs: NOW_MS }
+  );
+  assert.equal(withHighInconclusive.earnedPoints, withCleanScorecard.earnedPoints);
+  assert.equal(withHighInconclusive.score, withCleanScorecard.score);
+  assert.equal(withHighInconclusive.confidencePct, withCleanScorecard.confidencePct - 5);
+  assert.ok(withHighInconclusive.confidencePenalties.some((p) => /inconclusive/i.test(p)));
 });

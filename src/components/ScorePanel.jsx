@@ -33,6 +33,25 @@ const STATUS_META = {
     bg: "rgba(255,255,255,0.05)",
     border: "rgba(255,255,255,0.1)",
   },
+  calculating: {
+    label: "Calculating…",
+    color: "var(--purple-soft)",
+    bg: "var(--purple-bg)",
+    border: "1px solid var(--purple-border)",
+  },
+  not_requested: {
+    label: "Not requested",
+    color: "var(--text-muted)",
+    bg: "rgba(255,255,255,0.04)",
+    border: "rgba(255,255,255,0.1)",
+  },
+};
+
+const SOURCE_LABELS = {
+  github: "GitHub",
+  osv: "OSV",
+  maintenance: "Maintenance",
+  scorecard: "OpenSSF Scorecard",
 };
 
 function isFiniteNumber(value) {
@@ -60,24 +79,33 @@ function getStatusMeta(status) {
 }
 
 function formatWeightSubtitle(status, details) {
+  const maxDenom = isFiniteNumber(details?.eligibleMaxWeight)
+    ? details.eligibleMaxWeight
+    : details?.maxWeight;
   const hasWeights =
     details &&
     isFiniteNumber(details.availableWeight) &&
-    isFiniteNumber(details.maxWeight);
+    isFiniteNumber(maxDenom);
+  const confSuffix = isFiniteNumber(details?.confidencePct)
+    ? ` · ${details.confidencePct}% conf`
+    : "";
 
+  if (details?.isUpdating && !isFiniteNumber(details?.score)) {
+    return "Calculating…";
+  }
   if (status === "insufficient_data") {
     return hasWeights
-      ? `Insufficient (${details.availableWeight}/${details.maxWeight} weight)`
+      ? `Insufficient (${details.availableWeight}/${maxDenom} weight)`
       : "Insufficient data";
   }
   if (status === "partial") {
     return hasWeights
-      ? `Partial · ${details.availableWeight}/${details.maxWeight} weight`
+      ? `Partial · ${details.availableWeight}/${maxDenom} weight${confSuffix}`
       : "Partial signals";
   }
   if (status === "measured") {
     return hasWeights
-      ? `Measured · ${details.availableWeight}/${details.maxWeight} weight`
+      ? `Measured · ${details.availableWeight}/${maxDenom} weight${confSuffix}`
       : "Measured · GitHub signals";
   }
   return "Not measured yet";
@@ -91,7 +119,7 @@ function StatusPill({ status, text }) {
       style={{
         background: meta.bg,
         color: meta.color,
-        border: `1px solid ${meta.border}`,
+        border: meta.border?.startsWith("1px") ? meta.border : `1px solid ${meta.border}`,
         textTransform: "none",
         letterSpacing: "0.02em",
       }}
@@ -352,9 +380,10 @@ function RiskGauge({ score, riskLevel, riskStatus, riskDetails }) {
         {label}
       </div>
 
-      {hasWeights && (resolvedStatus === "partial" || resolvedStatus === "insufficient_data") && (
+      {hasWeights && (resolvedStatus === "partial" || resolvedStatus === "insufficient_data" || isFiniteNumber(riskDetails?.confidencePct)) && (
         <div style={{ fontSize: 11, color: "var(--text-secondary)", textAlign: "center" }}>
           {riskDetails.availableWeight}/{riskDetails.maxWeight} signal weight
+          {isFiniteNumber(riskDetails?.confidencePct) ? ` · ${riskDetails.confidencePct}% confidence` : ""}
         </div>
       )}
 
@@ -392,8 +421,8 @@ function RiskGauge({ score, riskLevel, riskStatus, riskDetails }) {
 }
 
 // ── Unmeasured Diagnostics Summary ───────────────────────────────────────────
-function UnmeasuredDiagnostics({ scoreDetails }) {
-  const items = [
+function UnmeasuredDiagnostics({ scoreDetails, hideSecurity = false }) {
+  const allItems = [
     {
       key: "maintainability",
       label: "Maintainability",
@@ -402,7 +431,7 @@ function UnmeasuredDiagnostics({ scoreDetails }) {
     {
       key: "security",
       label: "Security",
-      fallbackReason: "Requires vulnerability & secret scanning (planned in Phase 1 / 3).",
+      fallbackReason: "Requires lockfile OSV scan or OpenSSF Scorecard.",
     },
     {
       key: "performance",
@@ -410,6 +439,7 @@ function UnmeasuredDiagnostics({ scoreDetails }) {
       fallbackReason: "Runtime performance cannot be measured from repository metadata.",
     },
   ];
+  const items = hideSecurity ? allItems.filter((item) => item.key !== "security") : allItems;
 
   return (
     <div
@@ -468,7 +498,8 @@ function UnmeasuredDiagnostics({ scoreDetails }) {
 
 // ── Factor Breakdown ─────────────────────────────────────────────────────────
 function FactorRow({ factor, isRisk }) {
-  const isMeasured = factor.status === "measured" && isFiniteNumber(factor.earned);
+  const isMeasured =
+    (factor.status === "measured" || factor.status === "partial") && isFiniteNumber(factor.earned);
   const max = isFiniteNumber(factor.max) && factor.max > 0 ? factor.max : 1;
   const pct = isMeasured ? Math.min(100, Math.max(0, (factor.earned / max) * 100)) : 0;
 
@@ -497,6 +528,14 @@ function FactorRow({ factor, isRisk }) {
       : `${factor.earned} / ${factor.max} pts`
     : `— / ${factor.max} ${isRisk ? "risk pts" : "pts"}`;
 
+  const pillStatus =
+    factor.status === "not_requested" || factor.status === "calculating" || factor.status === "partial"
+      ? factor.status
+      : isMeasured
+        ? "measured"
+        : "unavailable";
+  const sourceLabel = factor.source ? SOURCE_LABELS[factor.source] || factor.source : null;
+
   return (
     <div
       style={{
@@ -519,11 +558,25 @@ function FactorRow({ factor, isRisk }) {
           flexWrap: "wrap",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
             {factor.label}
           </span>
-          <StatusPill status={isMeasured ? "measured" : "unavailable"} />
+          <StatusPill status={pillStatus} />
+          {sourceLabel && (
+            <span
+              style={{
+                fontSize: 10.5,
+                padding: "1px 7px",
+                borderRadius: 999,
+                background: "var(--purple-bg)",
+                color: "var(--purple-soft)",
+                border: "1px solid var(--purple-border)",
+              }}
+            >
+              {sourceLabel}
+            </span>
+          )}
         </div>
         <span
           style={{
@@ -621,6 +674,7 @@ export default function ScorePanel({ data }) {
 
   const healthDetails = scoreDetails.health || null;
   const riskDetails = scoreDetails.risk || null;
+  const securityDetails = scoreDetails.security || null;
 
   const healthStatus =
     scoreStatus.health ||
@@ -630,9 +684,17 @@ export default function ScorePanel({ data }) {
     scoreStatus.risk ||
     riskDetails?.status ||
     (isFiniteNumber(safeData.riskScore) ? "measured" : "insufficient_data");
+  const securityStatus =
+    scoreStatus.security ||
+    securityDetails?.status ||
+    (isFiniteNumber(safeData.securityScore) ? "measured" : "not_measured");
+
+  const securityUpdating = Boolean(securityDetails?.isUpdating);
+  const showSecurityRing = isFiniteNumber(safeData.securityScore) || securityUpdating;
 
   const scoringVersion = safeData.scoringVersion || "v1.0";
-  const isAnyPartial = healthStatus === "partial" || riskStatus === "partial";
+  const isAnyPartial =
+    healthStatus === "partial" || riskStatus === "partial" || securityStatus === "partial";
 
   const isTreeTruncated =
     codeMetrics.status?.totalFiles === "truncated" ||
@@ -651,6 +713,12 @@ export default function ScorePanel({ data }) {
     riskDetails && isFiniteNumber(riskDetails.earnedPoints) && isFiniteNumber(riskDetails.availableWeight)
       ? `Risk ${riskDetails.earnedPoints}/${riskDetails.availableWeight}`
       : "Risk —";
+  const securitySummary =
+    isFiniteNumber(safeData.securityScore)
+      ? `Security ${safeData.securityScore}/100`
+      : securityUpdating
+        ? "Security Calculating…"
+        : null;
 
   return (
     <div style={{ marginBottom: 24, minWidth: 0 }}>
@@ -694,6 +762,35 @@ export default function ScorePanel({ data }) {
             </h3>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <StatusPill status={healthStatus} />
+              {healthDetails?.optionalRequested === false &&
+                isFiniteNumber(healthDetails?.eligibleMaxWeight) &&
+                isFiniteNumber(healthDetails?.maxWeight) && (
+                <span
+                  className="badge"
+                  title="Optional on-demand M1.3 metrics are excluded until fetched"
+                  style={{
+                    background: "rgba(255,255,255,0.04)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border)",
+                    textTransform: "none",
+                  }}
+                >
+                  Core {healthDetails.eligibleMaxWeight}/{healthDetails.maxWeight} weights
+                </span>
+              )}
+              {isFiniteNumber(healthDetails?.confidencePct) && (
+                <span
+                  className="badge"
+                  style={{
+                    background: "rgba(255,212,59,0.1)",
+                    color: "var(--gold)",
+                    border: "1px solid var(--gold-border)",
+                    textTransform: "none",
+                  }}
+                >
+                  Confidence {healthDetails.confidencePct}% ({healthDetails.confidenceLabel || "Measured"})
+                </span>
+              )}
               <span
                 className="badge"
                 style={{
@@ -739,6 +836,16 @@ export default function ScorePanel({ data }) {
                 delay={0.1}
               />
 
+              {showSecurityRing && (
+                <ScoreRing
+                  score={isFiniteNumber(safeData.securityScore) ? safeData.securityScore : null}
+                  label="Security Score"
+                  subtitle={formatWeightSubtitle(securityStatus, securityDetails)}
+                  emptyText={securityUpdating ? "Calculating…" : "Not measured yet"}
+                  delay={0.2}
+                />
+              )}
+
               <motion.div
                 initial={{ opacity: 0, scale: 0.85 }}
                 animate={{ opacity: 1, scale: 1 }}
@@ -749,7 +856,7 @@ export default function ScorePanel({ data }) {
               </motion.div>
             </div>
 
-            <UnmeasuredDiagnostics scoreDetails={scoreDetails} />
+            <UnmeasuredDiagnostics scoreDetails={scoreDetails} hideSecurity={showSecurityRing} />
           </div>
 
           {healthStatus === "insufficient_data" && healthDetails?.reason && (
@@ -881,7 +988,8 @@ export default function ScorePanel({ data }) {
               How this is calculated
             </span>
             <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              {healthSummary} · {riskSummary} · {scoringVersion}
+              {healthSummary} · {riskSummary}
+              {securitySummary ? ` · ${securitySummary}` : ""} · {scoringVersion}
             </span>
           </div>
 
@@ -943,6 +1051,23 @@ export default function ScorePanel({ data }) {
                   </div>
                 )}
 
+                {healthDetails?.optionalRequested === false && (
+                  <div
+                    style={{
+                      padding: "10px 14px",
+                      borderRadius: "var(--radius-md)",
+                      background: "var(--purple-bg)",
+                      border: "1px solid var(--purple-border)",
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    <strong style={{ color: "var(--purple-soft)" }}>Current coverage:</strong>{" "}
+                    Health is evaluated on {healthDetails.availableWeight}/{healthDetails.eligibleMaxWeight} core weights (of {healthDetails.maxWeight} max). Optional M1.3 metrics are excluded until requested.
+                  </div>
+                )}
+
                 <div className="grid-2" style={{ gap: 24 }}>
                   <FactorColumn
                     title="Health Score Factors"
@@ -959,6 +1084,16 @@ export default function ScorePanel({ data }) {
                     isRisk={true}
                   />
                 </div>
+
+                {Array.isArray(securityDetails?.factors) && securityDetails.factors.length > 0 && (
+                  <FactorColumn
+                    title="Security Score Factors"
+                    polarityNote="Higher points = stronger dependency & OpenSSF security posture"
+                    details={securityDetails}
+                    score={safeData.securityScore}
+                    isRisk={false}
+                  />
+                )}
               </div>
             </motion.div>
           )}

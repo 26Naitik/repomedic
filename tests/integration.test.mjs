@@ -253,38 +253,40 @@ test("analyzeRepo distinguishes README 404 vs 500, missing vs null license, and 
   assert.equal(nullVsUndefinedFields.availability.techStack, "unavailable");
 });
 
-test("buildAnalysis integrates Scoring v1 deterministically with injected nowMs and Export JSON compatibility", async () => {
+test("buildAnalysis preserves v1.0 compatibility while defaulting to deterministic v2.0", async () => {
   const raw = await withMockedFetch(makeStandardRouter(), () => analyzeRepo("acme", "widget"));
-  const a = buildAnalysis(raw, { nowMs: NOW_MS });
-  const b = buildAnalysis(raw, { nowMs: NOW_MS });
+  const v1A = buildAnalysis(raw, { nowMs: NOW_MS, scoringVersion: "v1.0" });
+  const v1B = buildAnalysis(raw, { nowMs: NOW_MS, scoringVersion: "v1.0" });
 
-  assert.deepEqual(a, b);
-  assert.equal(a.scoringVersion, "v1.0");
-  assert.equal(a.analyzedAt, new Date(NOW_MS).toISOString());
-  assert.equal(a.healthScore, 95);
-  assert.equal(a.riskScore, 0);
-  assert.equal(a.riskLevel, "Low Risk");
-  assert.equal(a.maintainabilityScore, null);
-  assert.equal(a.securityScore, null);
-  assert.equal(a.performanceScore, null);
-  assert.equal(a.scoreStatus.health, "measured");
-  assert.equal(a.scoreStatus.risk, "measured");
-  assert.equal(a.scoreDetails.health.factors.length, 6);
-  assert.equal(a.scoreDetails.risk.factors.length, 6);
-  assert.equal(a.vulnerabilityScan.status, "not_scanned");
-  assert.deepEqual(a.vulnerabilities, []);
+  assert.deepEqual(v1A, v1B);
+  assert.equal(v1A.scoringVersion, "v1.0");
+  assert.equal(v1A.analyzedAt, new Date(NOW_MS).toISOString());
+  assert.equal(v1A.healthScore, 95);
+  assert.equal(v1A.riskScore, 0);
+  assert.equal(v1A.riskLevel, "Low Risk");
+  assert.equal(v1A.maintainabilityScore, null);
+  assert.equal(v1A.securityScore, null);
+  assert.equal(v1A.performanceScore, null);
+  assert.equal(v1A.scoreStatus.health, "measured");
+  assert.equal(v1A.scoreStatus.risk, "measured");
+  assert.equal(v1A.scoreDetails.health.factors.length, 6);
+  assert.equal(v1A.scoreDetails.risk.factors.length, 6);
 
-  // Verify default options call without nowMs works cleanly
-  const defaultCall = buildAnalysis(raw);
-  assert.equal(defaultCall.scoringVersion, "v1.0");
+  // Default buildAnalysis switches to v2.0 cleanly
+  const defaultCall = buildAnalysis(raw, { nowMs: NOW_MS });
+  assert.equal(defaultCall.scoringVersion, "v2.0");
   assert.equal(typeof defaultCall.healthScore, "number");
+  assert.equal(defaultCall.securityScore, null);
+  assert.equal(defaultCall.scoreStatus.security, "not_measured");
+  assert.equal(defaultCall.vulnerabilityScan.status, "not_scanned");
+  assert.deepEqual(defaultCall.vulnerabilities, []);
 
   // Verify Export JSON shape (stripping _raw)
-  const exported = { ...a };
+  const exported = { ...defaultCall };
   delete exported._raw;
   const serialized = JSON.stringify(exported);
   assert.equal(/CVE-2024|CVE-2023/.test(serialized), false);
-  assert.ok(serialized.includes('"scoringVersion":"v1.0"'));
+  assert.ok(serialized.includes('"scoringVersion":"v2.0"'));
 });
 
 test("buildAnalysis propagates partial and empty_repo states end-to-end", async () => {
@@ -297,12 +299,13 @@ test("buildAnalysis propagates partial and empty_repo states end-to-end", async 
     () => analyzeRepo("acme", "widget")
   );
   const partial = buildAnalysis(partialRaw, { nowMs: NOW_MS });
+  assert.equal(partial.scoringVersion, "v2.0");
   assert.equal(partial.scoreStatus.health, "partial");
   assert.ok(partial.scoreDetails.health.missingSignals.includes("commit_activity"));
   assert.ok(partial.scoreDetails.health.missingSignals.includes("readme"));
   assert.equal(partial.commitActivityStatus, "unavailable");
-  assert.equal(partial.scoreStatus.risk, "measured");
-  assert.equal(partial.riskLevel, "High Risk");
+  assert.equal(partial.scoreStatus.risk, "partial");
+  assert.match(partial.riskLevel, /Risk \(Partial\)/);
 
   const emptyRaw = await withMockedFetch(
     makeStandardRouter({
@@ -329,9 +332,12 @@ test("buildAnalysis propagates partial and empty_repo states end-to-end", async 
   const emptyAnalysis = buildAnalysis(emptyRaw, { nowMs: NOW_MS });
   assert.equal(emptyAnalysis.healthScore, null);
   assert.equal(emptyAnalysis.scoreStatus.health, "insufficient_data");
-  assert.equal(emptyAnalysis.riskScore, 58);
-  assert.equal(emptyAnalysis.scoreStatus.risk, "partial");
-  assert.equal(emptyAnalysis.riskLevel, "High Risk (Partial)");
+  assert.equal(emptyAnalysis.riskScore, null);
+  assert.equal(emptyAnalysis.scoreStatus.risk, "insufficient_data");
+
+  const emptyV1 = buildAnalysis(emptyRaw, { nowMs: NOW_MS, scoringVersion: "v1.0" });
+  assert.equal(emptyV1.riskScore, 58);
+  assert.equal(emptyV1.riskLevel, "High Risk (Partial)");
 });
 
 test("GitHub HTTP error classification and conflicting rate-limit precedence", async () => {
@@ -820,8 +826,10 @@ test("M1.8a preserves full commit SHA, accurate contributor availability, reques
     );
     assert.equal(analysisWithOsv.vulnerabilityScan.status, "completed");
     assert.equal(analysisWithOsv.vulnerabilities[0].cveIds[0], "CVE-2026-0001");
-    assert.equal(analysisWithOsv.scoringVersion, "v1.0");
-    assert.equal(analysisWithOsv.securityScore, null);
+    assert.equal(analysisWithOsv.scoringVersion, "v2.0");
+    assert.equal(typeof analysisWithOsv.securityScore, "number");
+    assert.ok(analysisWithOsv.securityScore < 100);
+    assert.equal(analysisWithOsv.scoreStatus.security, "partial");
     assert.equal(analysisWithOsv.requestBudget.used, 7);
     assert.equal(analysisWithOsv.lastCommitSha, fullSha);
 
@@ -884,9 +892,10 @@ test("M1.8a preserves full commit SHA, accurate contributor availability, reques
     assert.equal(analysisWithMaint.maintenanceMetrics.staleIssueRatio.sampleSize, 2);
     assert.equal(analysisWithMaint.maintenanceMetrics.staleIssueRatio.isLimitedEvidence, true);
     assert.equal(analysisWithMaint.maintenanceMetrics.communityProfile.healthPercentage, 92);
-    assert.equal(analysisWithMaint.scoringVersion, "v1.0");
+    assert.equal(analysisWithMaint.scoringVersion, "v2.0");
+    assert.equal(analysisWithMaint.scoreDetails.health.eligibleMaxWeight, 100);
 
-    // M1.4 integration: OpenSSF Scorecard integrates into buildAnalysis without altering Scoring v1 or M1.3
+    // M1.4 & M1.5 integration: OpenSSF Scorecard + OSV combine into full v2.0 Security Score
     clearScorecardCache();
     const scRes = await withMockedFetch(
       (url) => {
@@ -909,13 +918,20 @@ test("M1.8a preserves full commit SHA, accurate contributor availability, reques
     assert.equal(scRes.status, "partial");
     assert.equal(scRes.score, 8.1);
     const analysisWithScorecard = buildAnalysis(
-      { ...rawLockRes, maintenanceDetails: maintDetails, scorecard: scRes },
+      {
+        ...rawLockRes,
+        vulnerabilities: osvRes.vulnerabilities,
+        vulnerabilityScan: osvRes.vulnerabilityScan,
+        maintenanceDetails: maintDetails,
+        scorecard: scRes,
+      },
       { nowMs: NOW_MS }
     );
     assert.equal(analysisWithScorecard.scorecard.status, "partial");
     assert.equal(analysisWithScorecard.scorecard.inconclusiveChecks, 1);
-    assert.equal(analysisWithScorecard.scoringVersion, "v1.0");
-    assert.equal(analysisWithScorecard.securityScore, null);
+    assert.equal(analysisWithScorecard.scoringVersion, "v2.0");
+    assert.equal(typeof analysisWithScorecard.securityScore, "number");
+    assert.equal(analysisWithScorecard.scoreDetails.security.availableWeight, 100);
     assert.equal(analysisWithScorecard.maintenanceMetrics.communityProfile.healthPercentage, 92);
     clearScorecardCache();
     clearOsvCache();
