@@ -12,6 +12,35 @@ import CommitActivity from "./CommitActivity";
 const KnowledgeGraph = lazy(() => import("./KnowledgeGraph"));
 const MaintenancePanel = lazy(() => import("./MaintenancePanel"));
 const ScorecardPanel = lazy(() => import("./ScorecardPanel"));
+const HistoryPanel = lazy(() => import("./HistoryPanel"));
+
+function HistoryPanelFallback() {
+  return (
+    <div
+      className="glass-card"
+      style={{
+        padding: "28px",
+        marginBottom: 24,
+        minHeight: 140,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 12,
+        flexWrap: "wrap",
+      }}
+    >
+      <div>
+        <div style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>
+          Local Scan History
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+          Loading browser scan history…
+        </div>
+      </div>
+      <div className="skeleton" style={{ width: 140, height: 14 }} />
+    </div>
+  );
+}
 
 function ScorecardPanelFallback() {
   return (
@@ -98,6 +127,11 @@ function KnowledgeGraphFallback() {
 
 export default function Dashboard({
   data,
+  isPrivate = false,
+  historyState = null,
+  activeScanId = null,
+  onDeleteHistorySnapshot = null,
+  onClearRepoHistory = null,
   onReset,
   onRetryCommitActivity,
   commitRetryState,
@@ -220,6 +254,19 @@ export default function Dashboard({
           <KnowledgeGraph key={data.repoName || data.analyzedAt || "knowledge-graph"} data={data} />
         </Suspense>
         <SmartSuggestions suggestions={data.smartSuggestions} />
+
+        {historyState && (
+          <Suspense fallback={<HistoryPanelFallback />}>
+            <HistoryPanel
+              repoName={data.repoName}
+              isPrivate={isPrivate}
+              historyState={historyState}
+              activeScanId={activeScanId}
+              onDeleteSnapshot={onDeleteHistorySnapshot}
+              onClearRepoHistory={onClearRepoHistory}
+            />
+          </Suspense>
+        )}
       </div>
     </motion.div>
   );

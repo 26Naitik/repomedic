@@ -5,6 +5,7 @@ import Dashboard from '../src/components/Dashboard.jsx';
 import SecurityPanel from '../src/components/SecurityPanel.jsx';
 import MaintenancePanel from '../src/components/MaintenancePanel.jsx';
 import ScorecardPanel from '../src/components/ScorecardPanel.jsx';
+import HistoryPanel from '../src/components/HistoryPanel.jsx';
 import ScorePanel from '../src/components/ScorePanel.jsx';
 import CommitActivity from '../src/components/CommitActivity.jsx';
 import ErrorScreen from '../src/components/ErrorScreen.jsx';
@@ -12,6 +13,7 @@ import Navbar from '../src/components/Navbar.jsx';
 import { clearEtagCache, clearStoredPat, resetLatestRateLimit } from '../src/services/githubApi.js';
 import { clearOsvCache } from '../src/services/osvApi.js';
 import { clearScorecardCache } from '../src/services/scorecardApi.js';
+import { listRepoSnapshots } from '../src/services/historyDb.js';
 
 beforeEach(() => {
   clearStoredPat();
@@ -1200,6 +1202,505 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     } finally {
       globalThis.URL.createObjectURL = origCreateObjectURL;
       globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  }, 15000);
+
+  it('HistoryPanel renders private, unsupported, error, corrupted, and side-by-side comparison with version mismatch and blocked vuln diff', () => {
+    const onDelete = vi.fn();
+    const onClear = vi.fn();
+
+    const { rerender } = render(
+      <HistoryPanel
+        repoName="acme/secret"
+        isPrivate={true}
+        historyState={{ status: 'skipped_private', snapshots: [], corruptedCount: 0, error: null }}
+      />
+    );
+    expect(screen.getByText(/disabled for private repositories/i)).toBeInTheDocument();
+
+    rerender(
+      <HistoryPanel
+        repoName="acme/app"
+        isPrivate={false}
+        historyState={{ status: 'unsupported', snapshots: [], corruptedCount: 0, error: null }}
+      />
+    );
+    expect(screen.getByText(/IndexedDB local storage is unavailable/i)).toBeInTheDocument();
+
+    const snapNew = {
+      id: 'acme/app@2000#2',
+      schemaVersion: 1,
+      repoKey: 'acme/app',
+      repoName: 'acme/app',
+      commitSha: '2222222222222222222222222222222222222222',
+      analyzedAtMs: 1700002000000,
+      scoringVersion: 'v2.0',
+      healthScore: 86,
+      riskScore: 14,
+      securityScore: 90,
+      vulnerabilityScan: { status: 'completed', queriedPackages: 5, advisoryCount: 1 },
+      vulnerabilities: [{ id: 'CVE-2026-9', ecosystem: 'npm', package: 'pkg', version: '2.0.0', severity: 'HIGH' }],
+      scorecard: { status: 'completed', score: 8.5 },
+      maintenanceSummary: { busFactor50: 3 },
+      stats: { openIssues: 2 },
+    };
+    const snapOld = {
+      id: 'acme/app@1000#1',
+      schemaVersion: 1,
+      repoKey: 'acme/app',
+      repoName: 'acme/app',
+      commitSha: '1111111111111111111111111111111111111111',
+      analyzedAtMs: 1700001000000,
+      scoringVersion: 'v1.0',
+      healthScore: 76,
+      riskScore: 24,
+      securityScore: null,
+      vulnerabilityScan: { status: 'completed', queriedPackages: 5, advisoryCount: 1 },
+      vulnerabilities: [{ id: 'CVE-2026-1', ecosystem: 'npm', package: 'pkg', version: '1.0.0', severity: 'LOW' }],
+      scorecard: { status: 'not_scored', score: null },
+      maintenanceSummary: { busFactor50: 2 },
+      stats: { openIssues: 5 },
+    };
+
+    rerender(
+      <HistoryPanel
+        repoName="acme/app"
+        isPrivate={false}
+        activeScanId={snapNew.id}
+        onDeleteSnapshot={onDelete}
+        onClearRepoHistory={onClear}
+        historyState={{
+          status: 'ready',
+          snapshots: [snapNew, snapOld],
+          corruptedCount: 2,
+          error: null,
+        }}
+      />
+    );
+
+    expect(screen.getByText(/Skipped 2 corrupted or incompatible history records/i)).toBeInTheDocument();
+    expect(screen.getByText(/Scoring version mismatch:/i)).toBeInTheDocument();
+    expect(screen.getByText('+10')).toBeInTheDocument();
+    expect(screen.getByText('-10')).toBeInTheDocument();
+    expect(screen.getByText('1 newly detected')).toBeInTheDocument();
+    expect(screen.getByText('1 resolved')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText(`Delete snapshot ${snapOld.id}`));
+    expect(onDelete).toHaveBeenCalledWith(snapOld.id);
+
+    fireEvent.click(screen.getByRole('button', { name: /Clear Repo History/i }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+
+    // Incomplete OSV scan must block vulnerability diff cleanly
+    rerender(
+      <HistoryPanel
+        repoName="acme/app"
+        isPrivate={false}
+        activeScanId={snapNew.id}
+        historyState={{
+          status: 'ready',
+          snapshots: [
+            { ...snapNew, vulnerabilityScan: { status: 'failed', queriedPackages: 0 }, vulnerabilities: [] },
+            snapOld,
+          ],
+          corruptedCount: 0,
+        }}
+      />
+    );
+    expect(screen.getByText('Diff Unavailable')).toBeInTheDocument();
+  });
+
+  it('App saves one snapshot per scan across progressive updates, creates a new entry on second Analyze, and skips private repos', async () => {
+    const sha = 'e1e2e3e4e5e60718293a4b5c6d7e8f9012345678';
+    const makeRes = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: {
+        get: (name) => (name?.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      text: () => Promise.resolve(typeof body === 'string' ? body : JSON.stringify(body)),
+      json: () => Promise.resolve(body),
+    });
+
+    let repoIsPrivate = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+      const target = typeof url === 'string' ? url : url.url;
+      if (target.startsWith('https://api.securityscorecards.dev/')) {
+        return Promise.resolve(
+          makeRes(200, {
+            date: '2026-12-24',
+            repo: { name: 'github.com/acme/hist', commit: sha },
+            score: 8.5,
+            checks: [{ name: 'Maintained', score: 9, reason: 'Active' }],
+          })
+        );
+      }
+      if (target === 'https://api.osv.dev/v1/querybatch') {
+        return Promise.resolve(makeRes(200, { results: [{ vulns: [] }] }));
+      }
+      if (target.startsWith('https://raw.githubusercontent.com/')) {
+        return Promise.resolve(
+          makeRes(200, {
+            lockfileVersion: 3,
+            packages: {
+              '': { dependencies: { ms: '2.1.2' } },
+              'node_modules/ms': { version: '2.1.2' },
+            },
+          })
+        );
+      }
+      if (target.endsWith('/languages')) return Promise.resolve(makeRes(200, { JavaScript: 1000 }));
+      if (target.includes('/contributors')) return Promise.resolve(makeRes(200, [{ login: 'alice', contributions: 10 }]));
+      if (target.includes('/commits')) return Promise.resolve(makeRes(200, [{ sha, author: { login: 'alice' } }]));
+      if (target.endsWith('/stats/commit_activity')) return Promise.resolve(makeRes(200, []));
+      if (target.endsWith('/readme')) return Promise.resolve(makeRes(404, {}));
+      if (target.includes('/git/trees/')) {
+        return Promise.resolve(
+          makeRes(200, { truncated: false, tree: [{ type: 'blob', path: 'package-lock.json', size: 120 }] })
+        );
+      }
+      return Promise.resolve(
+        makeRes(200, {
+          full_name: repoIsPrivate ? 'acme/priv' : 'acme/hist',
+          html_url: 'https://github.com/acme/hist',
+          description: 'History test repo.',
+          stargazers_count: 10,
+          forks_count: 2,
+          open_issues_count: 0,
+          watchers_count: 10,
+          language: 'JavaScript',
+          license: { spdx_id: 'MIT' },
+          private: repoIsPrivate,
+          fork: false,
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2026-12-20T00:00:00Z',
+          pushed_at: '2026-12-20T00:00:00Z',
+          default_branch: 'main',
+          size: 100,
+          topics: ['history'],
+          homepage: null,
+          owner: { login: 'acme', avatar_url: null, type: 'Organization' },
+        })
+      );
+    });
+
+    render(<App />);
+    const input = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(input, { target: { value: 'https://github.com/acme/hist' } });
+    fireEvent.submit(input.closest('form'));
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('1 saved scan')).toBeInTheDocument();
+        expect(screen.getByText('VERIFIED · OpenSSF')).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
+
+    const firstList = await listRepoSnapshots('acme/hist');
+    expect(firstList.snapshots).toHaveLength(1);
+
+    // Trigger second Analyze on the same repo -> must add a 2nd scan entry and enable Snapshot Comparison
+    fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+    const input2 = await screen.findByPlaceholderText(/github\.com\/owner\/repository/i, {}, { timeout: 3000 });
+    fireEvent.change(input2, { target: { value: 'https://github.com/acme/hist' } });
+    fireEvent.submit(input2.closest('form'));
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('2 saved scans')).toBeInTheDocument();
+        expect(screen.getByText('Snapshot Comparison')).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
+
+    // Private repo -> zero IndexedDB writes
+    repoIsPrivate = true;
+    fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+    const input3 = await screen.findByPlaceholderText(/github\.com\/owner\/repository/i, {}, { timeout: 3000 });
+    fireEvent.change(input3, { target: { value: 'https://github.com/acme/priv' } });
+    fireEvent.submit(input3.closest('form'));
+
+    await waitFor(
+      () => {
+        expect(screen.getByText(/Local scan history is disabled for private repositories/i)).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
+    const privList = await listRepoSnapshots('acme/priv');
+    expect(privList.snapshots).toHaveLength(0);
+  }, 15000);
+
+  it('HistoryPanel keeps Baseline <= Target chronologically when selectors change independently', () => {
+    const makeSnap = (id, ts, health, risk) => ({
+      id,
+      schemaVersion: 1,
+      repoKey: 'acme/chron',
+      repoName: 'acme/chron',
+      commitSha: `${id.padEnd(40, '0')}`.slice(0, 40),
+      analyzedAtMs: ts,
+      scoringVersion: 'v2.0',
+      healthScore: health,
+      riskScore: risk,
+      securityScore: 80,
+      vulnerabilityScan: { status: 'completed', queriedPackages: 5, advisoryCount: 0 },
+      vulnerabilities: [],
+      scorecard: { status: 'completed', score: 8 },
+      maintenanceSummary: { busFactor50: 3 },
+      stats: { openIssues: 1 },
+    });
+
+    const s3 = makeSnap('s3', 3000000, 90, 10);
+    const s2 = makeSnap('s2', 2000000, 80, 20);
+    const s1 = makeSnap('s1', 1000000, 65, 35);
+
+    render(
+      <HistoryPanel
+        repoName="acme/chron"
+        isPrivate={false}
+        activeScanId={s3.id}
+        historyState={{ status: 'ready', snapshots: [s3, s2, s1], corruptedCount: 0 }}
+      />
+    );
+
+    const baselineSelect = screen.getByLabelText('Baseline snapshot');
+    const targetSelect = screen.getByLabelText('Target snapshot');
+
+    // Selecting oldest s1 as Baseline keeps s3 as Target and computes +25 Health / -25 Risk
+    fireEvent.change(baselineSelect, { target: { value: 's1' } });
+    expect(baselineSelect.value).toBe('s1');
+    expect(targetSelect.value).toBe('s3');
+    expect(screen.getByText('+25')).toBeInTheDocument();
+    expect(screen.getByText('-25')).toBeInTheDocument();
+    // Changing Baseline to s2 keeps Baseline <= Target
+    fireEvent.change(baselineSelect, { target: { value: 's2' } });
+    expect(screen.getByText('+10')).toBeInTheDocument();
+    expect(screen.getByText('-10')).toBeInTheDocument();
+  });
+
+  it('App serializes Clear Repo History cleanly while OSV write is pending and ignores invalidated writes after second Analyze', async () => {
+    const sha = 'f1f2f3f4e5e60718293a4b5c6d7e8f9012345678';
+    const makeRes = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: {
+        get: (name) => (name?.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      text: () => Promise.resolve(typeof body === 'string' ? body : JSON.stringify(body)),
+      json: () => Promise.resolve(body),
+    });
+
+    let resolveDeferredOsv;
+    let osvRound = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+      const target = typeof url === 'string' ? url : url.url;
+      if (target.startsWith('https://api.securityscorecards.dev/')) {
+        return Promise.resolve(new HttpResponseMock());
+      }
+      if (target === 'https://api.osv.dev/v1/querybatch') {
+        osvRound += 1;
+        if (osvRound === 1) {
+          return new Promise((resolve) => {
+            resolveDeferredOsv = resolve;
+          });
+        }
+        return Promise.resolve(makeRes(200, { results: [{ vulns: [] }] }));
+      }
+      if (target.startsWith('https://raw.githubusercontent.com/')) {
+        return Promise.resolve(
+          makeRes(200, {
+            lockfileVersion: 3,
+            packages: {
+              '': { dependencies: { ms: '2.1.2' } },
+              'node_modules/ms': { version: '2.1.2' },
+            },
+          })
+        );
+      }
+      if (target.endsWith('/languages')) return Promise.resolve(makeRes(200, { JavaScript: 1000 }));
+      if (target.includes('/contributors')) return Promise.resolve(makeRes(200, [{ login: 'alice', contributions: 10 }]));
+      if (target.includes('/commits')) return Promise.resolve(makeRes(200, [{ sha, author: { login: 'alice' } }]));
+      if (target.endsWith('/stats/commit_activity')) return Promise.resolve(makeRes(200, []));
+      if (target.endsWith('/readme')) return Promise.resolve(makeRes(404, {}));
+      if (target.includes('/git/trees/')) {
+        return Promise.resolve(
+          makeRes(200, { truncated: false, tree: [{ type: 'blob', path: 'package-lock.json', size: 120 }] })
+        );
+      }
+      const isSecondRepo = target.includes('/acme/second-repo');
+      return Promise.resolve(
+        makeRes(200, {
+          full_name: isSecondRepo ? 'acme/second-repo' : 'acme/race-repo',
+          html_url: 'https://github.com/acme/race-repo',
+          description: 'Race guard test repo.',
+          stargazers_count: 10,
+          forks_count: 2,
+          open_issues_count: 0,
+          watchers_count: 10,
+          language: 'JavaScript',
+          license: { spdx_id: 'MIT' },
+          private: false,
+          fork: false,
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2026-12-20T00:00:00Z',
+          pushed_at: '2026-12-20T00:00:00Z',
+          default_branch: 'main',
+          size: 100,
+          topics: ['race'],
+          homepage: null,
+          owner: { login: 'acme', avatar_url: null, type: 'Organization' },
+        })
+      );
+    });
+
+    function HttpResponseMock() {
+      return makeRes(404, { message: 'Not Found' });
+    }
+
+    render(<App />);
+    const input = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(input, { target: { value: 'https://github.com/acme/race-repo' } });
+    fireEvent.submit(input.closest('form'));
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('1 saved scan')).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
+
+    // Trigger Clear Repo History WHILE initial OSV request is still pending; then resolve OSV late
+    fireEvent.click(screen.getByRole('button', { name: /Clear Repo History/i }));
+    if (resolveDeferredOsv) {
+      resolveDeferredOsv(makeRes(200, { results: [{ vulns: [] }] }));
+    }
+
+    await waitFor(() => {
+      expect(screen.getByText(/No local scan history recorded for this repository yet\./i)).toBeInTheDocument();
+    });
+    const afterClear = await listRepoSnapshots('acme/race-repo');
+    expect(afterClear.snapshots).toHaveLength(0);
+
+    // Reset + start second Analyze; any late activity on race-repo cannot re-create cleared snapshots
+    fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+    const input2 = await screen.findByPlaceholderText(/github\.com\/owner\/repository/i, {}, { timeout: 3000 });
+    fireEvent.change(input2, { target: { value: 'https://github.com/acme/second-repo' } });
+    fireEvent.submit(input2.closest('form'));
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('1 saved scan')).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
+    expect((await listRepoSnapshots('acme/race-repo')).snapshots).toHaveLength(0);
+    expect((await listRepoSnapshots('acme/second-repo')).snapshots).toHaveLength(1);
+  }, 15000);
+
+  it('App surfaces IndexedDB delete and clear failures cleanly without overwriting error state with a successful refresh', async () => {
+    const sha = '1234567890abcdef1234567890abcdef12345678';
+    const makeRes = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: {
+        get: (name) => (name?.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      text: () => Promise.resolve(typeof body === 'string' ? body : JSON.stringify(body)),
+      json: () => Promise.resolve(body),
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+      const target = typeof url === 'string' ? url : url.url;
+      if (target.startsWith('https://api.securityscorecards.dev/')) {
+        return Promise.resolve(makeRes(404, { message: 'Not Found' }));
+      }
+      if (target.endsWith('/languages')) return Promise.resolve(makeRes(200, { JavaScript: 1000 }));
+      if (target.includes('/contributors')) return Promise.resolve(makeRes(200, [{ login: 'alice', contributions: 10 }]));
+      if (target.includes('/commits')) return Promise.resolve(makeRes(200, [{ sha, author: { login: 'alice' } }]));
+      if (target.endsWith('/stats/commit_activity')) return Promise.resolve(makeRes(200, []));
+      if (target.endsWith('/readme')) return Promise.resolve(makeRes(404, {}));
+      if (target.includes('/git/trees/')) {
+        return Promise.resolve(makeRes(200, { truncated: false, tree: [{ type: 'blob', path: 'package.json', size: 10 }] }));
+      }
+      return Promise.resolve(
+        makeRes(200, {
+          full_name: 'acme/fail-history',
+          html_url: 'https://github.com/acme/fail-history',
+          description: 'History delete/clear error propagation test repo.',
+          stargazers_count: 10,
+          forks_count: 2,
+          open_issues_count: 0,
+          watchers_count: 10,
+          language: 'JavaScript',
+          license: { spdx_id: 'MIT' },
+          private: false,
+          fork: false,
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2026-12-20T00:00:00Z',
+          pushed_at: '2026-12-20T00:00:00Z',
+          default_branch: 'main',
+          size: 100,
+          topics: ['history'],
+          homepage: null,
+          owner: { login: 'acme', avatar_url: null, type: 'Organization' },
+        })
+      );
+    });
+
+    render(<App />);
+    const input = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(input, { target: { value: 'https://github.com/acme/fail-history' } });
+    fireEvent.submit(input.closest('form'));
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('1 saved scan')).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
+
+    const origDelete = globalThis.IDBObjectStore.prototype.delete;
+    const origGetAllKeys = globalThis.IDBIndex.prototype.getAllKeys;
+
+    try {
+      // 1. Delete failure must preserve existing list and surface delete error in HistoryPanel
+      globalThis.IDBObjectStore.prototype.delete = function failDelete() {
+        throw new Error('Delete write blocked');
+      };
+
+      const deleteBtn = screen.getByRole('button', { name: /Delete snapshot/i });
+      fireEvent.click(deleteBtn);
+
+      await waitFor(() => {
+        expect(screen.getByText(/Delete write blocked/i)).toBeInTheDocument();
+      });
+      expect(screen.getByRole('button', { name: /Delete snapshot/i })).toBeInTheDocument();
+
+      // 2. Clear failure must preserve existing list and surface clear error in HistoryPanel
+      globalThis.IDBObjectStore.prototype.delete = origDelete;
+      globalThis.IDBIndex.prototype.getAllKeys = function failClearKeys() {
+        throw new Error('Clear index read blocked');
+      };
+
+      fireEvent.click(screen.getByRole('button', { name: /Clear Repo History/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/Clear index read blocked/i)).toBeInTheDocument();
+      });
+      expect(screen.getByRole('button', { name: /Clear Repo History/i })).toBeInTheDocument();
+
+      // 3. Recovery: restoring normal IndexedDB operations lets Clear Repo History succeed cleanly
+      globalThis.IDBIndex.prototype.getAllKeys = origGetAllKeys;
+      fireEvent.click(screen.getByRole('button', { name: /Clear Repo History/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/No local scan history recorded for this repository yet\./i)).toBeInTheDocument();
+      });
+      expect(screen.queryByText(/Clear index read blocked/i)).not.toBeInTheDocument();
+      expect((await listRepoSnapshots('acme/fail-history')).snapshots).toHaveLength(0);
+    } finally {
+      globalThis.IDBObjectStore.prototype.delete = origDelete;
+      globalThis.IDBIndex.prototype.getAllKeys = origGetAllKeys;
     }
   }, 15000);
 });

@@ -1,6 +1,8 @@
+import 'fake-indexeddb/auto';
 import '@testing-library/jest-dom/vitest';
 import { cleanup } from '@testing-library/react';
 import { afterEach } from 'vitest';
+import { clearAllHistory, closeHistoryDb } from '../src/services/historyDb.js';
 
 if (typeof window !== 'undefined') {
   if (!window.IntersectionObserver) {
@@ -19,6 +21,8 @@ if (typeof window !== 'undefined') {
   }
 }
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await clearAllHistory();
+  await closeHistoryDb();
 });

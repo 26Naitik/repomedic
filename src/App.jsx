@@ -10,6 +10,13 @@ import { parseGitHubUrl, analyzeRepo, fetchCommitActivity, fetchMaintenanceDetai
 import { buildAnalysis } from "./services/repoInsights";
 import { computeInitialVulnerabilityScan, scanDependenciesWithOsv } from "./services/osvApi";
 import { computeInitialScorecardState, fetchOpenSSFScorecard } from "./services/scorecardApi";
+import { createScanId } from "./services/historyDiff";
+import {
+  clearRepoHistory,
+  deleteHistorySnapshot,
+  listRepoSnapshots,
+  saveHistorySnapshot,
+} from "./services/historyDb";
 
 // App state machine: "idle" | "loading" | "results" | "error"
 function formatRetryTiming(rateLimit) {
@@ -45,7 +52,16 @@ export default function App() {
   const [error, setError]       = useState(null);
   const [loadingStep, setLoadingStep] = useState(0);
   const [commitRetryState, setCommitRetryState] = useState({ loading: false, message: null, error: null });
+  const [activeScanId, setActiveScanId] = useState(null);
+  const [historyState, setHistoryState] = useState({
+    status: "idle",
+    snapshots: [],
+    corruptedCount: 0,
+    error: null,
+  });
   const scanGenerationRef = useRef(0);
+  const activeScanIdRef = useRef(null);
+  const historyQueueRef = useRef(Promise.resolve());
   const osvAbortRef = useRef(null);
   const maintenanceAbortRef = useRef(null);
   const scorecardAbortRef = useRef(null);
@@ -58,6 +74,58 @@ export default function App() {
       scorecardAbortRef.current?.abort();
     };
   }, []);
+
+  function enqueueHistoryWork(taskFn) {
+    const wrapped = async () => {
+      try {
+        await taskFn();
+      } catch {
+        // Keep history queue alive cleanly without unhandled rejections or deadlocks
+      }
+    };
+    historyQueueRef.current = historyQueueRef.current.then(wrapped, wrapped);
+    return historyQueueRef.current;
+  }
+
+  function queueHistoryUpsert(analysisObj, rawObj, generation, scanId) {
+    if (!analysisObj || !scanId) return;
+    const isPrivateRepo = Boolean(rawObj?.isPrivate || analysisObj?.isPrivate);
+    enqueueHistoryWork(async () => {
+      if (generation !== scanGenerationRef.current || scanId !== activeScanIdRef.current) {
+        return;
+      }
+      if (isPrivateRepo) {
+        setHistoryState({ status: "skipped_private", snapshots: [], corruptedCount: 0, error: null });
+        return;
+      }
+      const saveRes = await saveHistorySnapshot(analysisObj, {
+        scanId,
+        isPrivate: false,
+        analyzedAtMs: rawObj?.fetchedAtMs,
+      });
+      if (generation !== scanGenerationRef.current || scanId !== activeScanIdRef.current) {
+        return;
+      }
+      const listRes = await listRepoSnapshots(analysisObj.repoName, { activeScanId: scanId });
+      if (generation !== scanGenerationRef.current || scanId !== activeScanIdRef.current) {
+        return;
+      }
+      if (saveRes.status === "unsupported" || listRes.status === "unsupported") {
+        setHistoryState({ status: "unsupported", snapshots: [], corruptedCount: 0, error: null });
+        return;
+      }
+      if (saveRes.status === "quota_exceeded" || saveRes.status === "error") {
+        setHistoryState({
+          status: saveRes.status,
+          snapshots: listRes.snapshots || [],
+          corruptedCount: listRes.corruptedCount || 0,
+          error: saveRes.error || null,
+        });
+        return;
+      }
+      setHistoryState(listRes);
+    });
+  }
 
   async function runProgressiveOsvScan(targetInventory, generation, { emitScanningState = true } = {}) {
     osvAbortRef.current?.abort();
@@ -109,7 +177,9 @@ export default function App() {
       setRawData(updatedRaw);
       const rebuildNowMs =
         updatedRaw.maintenanceDetails?.fetchedAtMs ?? updatedRaw.fetchedAtMs;
-      setAnalysis(buildAnalysis(updatedRaw, { nowMs: rebuildNowMs }));
+      const nextAnalysis = buildAnalysis(updatedRaw, { nowMs: rebuildNowMs });
+      setAnalysis(nextAnalysis);
+      queueHistoryUpsert(nextAnalysis, updatedRaw, generation, activeScanIdRef.current);
     } catch (err) {
       if (err?.name === "AbortError" || controller?.signal?.aborted || generation !== scanGenerationRef.current) {
         return;
@@ -132,7 +202,9 @@ export default function App() {
       setRawData(failedRaw);
       const rebuildNowMs =
         failedRaw.maintenanceDetails?.fetchedAtMs ?? failedRaw.fetchedAtMs;
-      setAnalysis(buildAnalysis(failedRaw, { nowMs: rebuildNowMs }));
+      const failedAnalysis = buildAnalysis(failedRaw, { nowMs: rebuildNowMs });
+      setAnalysis(failedAnalysis);
+      queueHistoryUpsert(failedAnalysis, failedRaw, generation, activeScanIdRef.current);
     }
   }
 
@@ -188,7 +260,9 @@ export default function App() {
       setRawData(updatedRaw);
       const rebuildNowMs =
         updatedRaw.maintenanceDetails?.fetchedAtMs ?? updatedRaw.fetchedAtMs;
-      setAnalysis(buildAnalysis(updatedRaw, { nowMs: rebuildNowMs }));
+      const nextAnalysis = buildAnalysis(updatedRaw, { nowMs: rebuildNowMs });
+      setAnalysis(nextAnalysis);
+      queueHistoryUpsert(nextAnalysis, updatedRaw, generation, activeScanIdRef.current);
     } catch (err) {
       if (
         err?.name === "AbortError" ||
@@ -213,7 +287,9 @@ export default function App() {
       setRawData(failedRaw);
       const rebuildNowMs =
         failedRaw.maintenanceDetails?.fetchedAtMs ?? failedRaw.fetchedAtMs;
-      setAnalysis(buildAnalysis(failedRaw, { nowMs: rebuildNowMs }));
+      const failedAnalysis = buildAnalysis(failedRaw, { nowMs: rebuildNowMs });
+      setAnalysis(failedAnalysis);
+      queueHistoryUpsert(failedAnalysis, failedRaw, generation, activeScanIdRef.current);
     }
   }
 
@@ -231,6 +307,9 @@ export default function App() {
     }
 
     setRepoUrl(url);
+    activeScanIdRef.current = null;
+    setActiveScanId(null);
+    setHistoryState({ status: "loading", snapshots: [], corruptedCount: 0, error: null });
     rawDataRef.current = null;
     setRawData(null);
     setAnalysis(null);
@@ -284,11 +363,16 @@ export default function App() {
         scorecard: initialScorecard,
       };
 
+      const scanId = createScanId(raw.repoName, raw.fetchedAtMs, generation);
+      activeScanIdRef.current = scanId;
+      setActiveScanId(scanId);
+
       const result = buildAnalysis(initialRaw, { nowMs: initialRaw.fetchedAtMs });
       rawDataRef.current = initialRaw;
       setRawData(initialRaw);
       setAnalysis(result);
       setState("results");
+      queueHistoryUpsert(result, initialRaw, generation, scanId);
 
       if (hasScannableDeps) {
         void runProgressiveOsvScan(raw.dependencyInventory, generation, { emitScanningState: false });
@@ -377,7 +461,9 @@ export default function App() {
       setRawData(updatedRaw);
       const rebuildNowMs =
         updatedRaw.maintenanceDetails?.fetchedAtMs ?? updatedRaw.fetchedAtMs;
-      setAnalysis(buildAnalysis(updatedRaw, { nowMs: rebuildNowMs }));
+      const nextAnalysis = buildAnalysis(updatedRaw, { nowMs: rebuildNowMs });
+      setAnalysis(nextAnalysis);
+      queueHistoryUpsert(nextAnalysis, updatedRaw, generation, activeScanIdRef.current);
       if (res.commitActivityDetail === "computing_202") {
         setCommitRetryState({
           loading: false,
@@ -459,7 +545,9 @@ export default function App() {
       };
       rawDataRef.current = updatedRaw;
       setRawData(updatedRaw);
-      setAnalysis(buildAnalysis(updatedRaw, { nowMs: details.fetchedAtMs ?? updatedRaw.fetchedAtMs }));
+      const nextAnalysis = buildAnalysis(updatedRaw, { nowMs: details.fetchedAtMs ?? updatedRaw.fetchedAtMs });
+      setAnalysis(nextAnalysis);
+      queueHistoryUpsert(nextAnalysis, updatedRaw, generation, activeScanIdRef.current);
     } catch (err) {
       if (err?.name === "AbortError" || controller?.signal?.aborted) return;
       if (generation !== scanGenerationRef.current || !rawDataRef.current) return;
@@ -477,8 +565,73 @@ export default function App() {
       };
       rawDataRef.current = failedRaw;
       setRawData(failedRaw);
-      setAnalysis(buildAnalysis(failedRaw, { nowMs: failedRaw.maintenanceDetails.fetchedAtMs }));
+      const failedAnalysis = buildAnalysis(failedRaw, { nowMs: failedRaw.maintenanceDetails.fetchedAtMs });
+      setAnalysis(failedAnalysis);
+      queueHistoryUpsert(failedAnalysis, failedRaw, generation, activeScanIdRef.current);
     }
+  }
+
+  function runHistoryMutation(mutateFn, defaultErrorMessage, { invalidateActive = false } = {}) {
+    const repoName = rawDataRef.current?.repoName || analysis?.repoName;
+    const generation = scanGenerationRef.current;
+    if (invalidateActive) {
+      activeScanIdRef.current = null;
+      setActiveScanId(null);
+    }
+    if (!repoName) return Promise.resolve();
+
+    return enqueueHistoryWork(async () => {
+      try {
+        const opRes = await mutateFn(repoName);
+        if (generation !== scanGenerationRef.current) return;
+        if (opRes?.status === "unsupported") {
+          setHistoryState({ status: "unsupported", snapshots: [], corruptedCount: 0, error: null });
+          return;
+        }
+        if (
+          opRes?.status === "error" ||
+          opRes?.status === "invalid_id" ||
+          opRes?.status === "invalid_repo"
+        ) {
+          setHistoryState((prev) => ({
+            status: "error",
+            snapshots: Array.isArray(prev?.snapshots) ? prev.snapshots : [],
+            corruptedCount: prev?.corruptedCount || 0,
+            error: opRes.error || defaultErrorMessage,
+          }));
+          return;
+        }
+        const listRes = await listRepoSnapshots(repoName, { activeScanId: activeScanIdRef.current });
+        if (generation === scanGenerationRef.current) {
+          setHistoryState(listRes);
+        }
+      } catch (err) {
+        if (generation !== scanGenerationRef.current) return;
+        setHistoryState((prev) => ({
+          status: "error",
+          snapshots: Array.isArray(prev?.snapshots) ? prev.snapshots : [],
+          corruptedCount: prev?.corruptedCount || 0,
+          error: err?.message || defaultErrorMessage,
+        }));
+      }
+    });
+  }
+
+  function handleDeleteHistorySnapshot(snapshotId) {
+    return runHistoryMutation(
+      () => deleteHistorySnapshot(snapshotId),
+      "Failed to delete snapshot.",
+      { invalidateActive: Boolean(snapshotId && snapshotId === activeScanIdRef.current) }
+    );
+  }
+
+  function handleClearRepoHistory() {
+    if (!(rawDataRef.current?.repoName || analysis?.repoName)) return Promise.resolve();
+    return runHistoryMutation(
+      (repoName) => clearRepoHistory(repoName),
+      "Failed to clear repository history.",
+      { invalidateActive: true }
+    );
   }
 
   function handleReset() {
@@ -486,6 +639,9 @@ export default function App() {
     maintenanceAbortRef.current?.abort();
     scorecardAbortRef.current?.abort();
     scanGenerationRef.current += 1;
+    activeScanIdRef.current = null;
+    setActiveScanId(null);
+    setHistoryState({ status: "idle", snapshots: [], corruptedCount: 0, error: null });
     rawDataRef.current = null;
     setState("idle");
     setRepoUrl("");
@@ -541,6 +697,11 @@ export default function App() {
               >
                 <Dashboard
                   data={analysis}
+                  isPrivate={Boolean(rawData?.isPrivate)}
+                  historyState={historyState}
+                  activeScanId={activeScanId}
+                  onDeleteHistorySnapshot={handleDeleteHistorySnapshot}
+                  onClearRepoHistory={handleClearRepoHistory}
                   onReset={handleReset}
                   onRetryCommitActivity={handleRetryCommitActivity}
                   commitRetryState={commitRetryState}
