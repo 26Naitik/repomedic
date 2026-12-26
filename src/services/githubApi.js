@@ -41,6 +41,33 @@ function readHeader(headers, name) {
   return typeof val === "string" ? val.trim() : null;
 }
 
+function raceSignalAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    return Promise.reject(abortErr);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      reject(abortErr);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 function parseNonNegInt(raw) {
   if (typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
   const n = Number.parseInt(raw, 10);
@@ -144,7 +171,24 @@ function parseCommitActivityResponse(status, data) {
 
 const PAT_STORAGE_KEY = "repomedic_pat";
 export const DEFAULT_SCAN_REQUEST_BUDGET = 8;
+export const OPTIONAL_REQUEST_CONCURRENCY = 3;
+export const GITHUB_REQUEST_TIMEOUT_MS = 15000;
 const MAX_ETAG_CACHE_ENTRIES = 200;
+
+/**
+ * Determine whether GitHub rate-limit quota is actively blocked right now.
+ * Returns false once a known reset timestamp has passed.
+ */
+export function isRateLimitBlocked(rateLimit = latestRateLimit, nowMs = Date.now()) {
+  if (!rateLimit || typeof rateLimit.remaining !== "number" || !Number.isFinite(rateLimit.remaining)) {
+    return false;
+  }
+  if (rateLimit.remaining > 0) return false;
+  if (typeof rateLimit.resetAtMs === "number" && Number.isFinite(rateLimit.resetAtMs)) {
+    return nowMs < rateLimit.resetAtMs;
+  }
+  return true;
+}
 
 let latestRateLimit = null;
 const rateLimitListeners = new Set();
@@ -395,6 +439,7 @@ export function saveStoredPat(token, mode = "session") {
   safeRemoveStorage(sessionObj, PAT_STORAGE_KEY);
   safeRemoveStorage(localObj, PAT_STORAGE_KEY);
   clearEtagCache();
+  resetLatestRateLimit();
 
   if (!clean) {
     return { token: null, storage: null };
@@ -412,6 +457,7 @@ export function clearStoredPat() {
   safeRemoveStorage(sessionObj, PAT_STORAGE_KEY);
   safeRemoveStorage(localObj, PAT_STORAGE_KEY);
   clearEtagCache();
+  resetLatestRateLimit();
 }
 
 function withRestoredLinkHeader(headers, cachedLink) {
@@ -427,8 +473,14 @@ function withRestoredLinkHeader(headers, cachedLink) {
   };
 }
 
-/** Fetch JSON and HTTP status from GitHub API with PAT token, ETag, and budget tracking */
+/** Fetch JSON and HTTP status from GitHub API with PAT token, ETag, timeout, and budget tracking */
 async function ghFetchDetailed(path, options = {}) {
+  if (options.signal?.aborted) {
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
+
   const storedPat = getStoredPatInfo().token;
   const envToken = import.meta?.env?.VITE_GITHUB_TOKEN;
   const rawToken = storedPat || envToken;
@@ -450,76 +502,126 @@ async function ghFetchDetailed(path, options = {}) {
     headers["If-None-Match"] = cachedEntry.etag;
   }
 
-  const fetchInit = options.signal ? { headers, signal: options.signal } : { headers };
-  const res = await fetch(`${BASE}${path}`, fetchInit);
-  const rateLimit = extractRateLimit(res.headers, options.nowMs);
-  recordRateLimitSnapshot(rateLimit);
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : GITHUB_REQUEST_TIMEOUT_MS;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timedOut = false;
+  let onExternalAbort = null;
+  let timerId = null;
+  let observedRateLimit = null;
 
-  if (rateLimit.remaining === 0) {
-    options.budget?.markQuotaExhausted?.();
+  if (controller) {
+    if (options.signal) {
+      onExternalAbort = () => controller.abort();
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
   }
 
-  if (res.status === 304) {
-    if (cachedEntry && cacheable && !isPrivateOrNoStore(res.headers)) {
-      const refreshedEtag = readHeader(res.headers, "etag") || cachedEntry.etag;
-      const restoredLink = readHeader(res.headers, "link") ?? cachedEntry.link ?? null;
-      writeEtagCacheEntry(cacheKey, {
-        etag: refreshedEtag,
-        data: cachedEntry.data,
-        link: restoredLink,
-      });
-      options.budget?.recordCacheHit304?.();
-      return {
-        status: 200,
-        httpStatus: 304,
-        notModified: true,
-        data: cachedEntry.data,
-        headers: withRestoredLinkHeader(res.headers, restoredLink),
-        rateLimit,
-      };
-    }
-    etagCache.delete(cacheKey);
-    throw new GHError(304, "Received 304 Not Modified without cached payload", path, {
-      code: "http_error",
-      rateLimit,
-    });
-  }
+  try {
+    const fetchInit = controller ? { headers, signal: controller.signal } : { headers };
+    const res = await fetch(`${BASE}${path}`, fetchInit);
 
-  if (!res.ok) {
-    if (res.status === 401 || res.status === 403 || res.status === 404) {
-      etagCache.delete(cacheKey);
-    }
-    const err = await res.json().catch(() => ({}));
-    const rawMsg = typeof err?.message === "string" && err.message.trim() ? err.message.trim() : res.statusText || `HTTP ${res.status}`;
-    const code = classifyGitHubError(res.status, rawMsg, rateLimit);
-    if (code === "rate_limit" || code === "secondary_rate_limit" || code === "rate_limit_unknown") {
+    const rateLimit = extractRateLimit(res.headers, options.nowMs);
+    observedRateLimit = rateLimit;
+    recordRateLimitSnapshot(rateLimit);
+
+    if (rateLimit.remaining === 0) {
       options.budget?.markQuotaExhausted?.();
     }
-    throw new GHError(res.status, rawMsg, path, { code, rateLimit });
-  }
-  if (res.status === 202 || res.status === 204) {
-    return { status: res.status, httpStatus: res.status, notModified: false, data: null, headers: res.headers, rateLimit };
-  }
-  const data = await res.json();
-  const etag = readHeader(res.headers, "etag");
-  const canStore =
-    cacheable &&
-    typeof etag === "string" &&
-    etag.length > 0 &&
-    !isPrivateOrNoStore(res.headers) &&
-    (!options.shouldCacheData || options.shouldCacheData(data));
 
-  if (canStore) {
-    writeEtagCacheEntry(cacheKey, {
-      etag,
-      data,
-      link: readHeader(res.headers, "link"),
-    });
-  } else if (options.shouldCacheData && !options.shouldCacheData(data)) {
-    etagCache.delete(cacheKey);
-  }
+    if (res.status === 304) {
+      if (cachedEntry && cacheable && !isPrivateOrNoStore(res.headers)) {
+        const refreshedEtag = readHeader(res.headers, "etag") || cachedEntry.etag;
+        const restoredLink = readHeader(res.headers, "link") ?? cachedEntry.link ?? null;
+        writeEtagCacheEntry(cacheKey, {
+          etag: refreshedEtag,
+          data: cachedEntry.data,
+          link: restoredLink,
+        });
+        options.budget?.recordCacheHit304?.();
+        return {
+          status: 200,
+          httpStatus: 304,
+          notModified: true,
+          data: cachedEntry.data,
+          headers: withRestoredLinkHeader(res.headers, restoredLink),
+          rateLimit,
+        };
+      }
+      etagCache.delete(cacheKey);
+      throw new GHError(304, "Received 304 Not Modified without cached payload", path, {
+        code: "http_error",
+        rateLimit,
+      });
+    }
 
-  return { status: res.status, httpStatus: res.status, notModified: false, data, headers: res.headers, rateLimit };
+    if (!res.ok) {
+      const err = await raceSignalAbort(res.json(), controller?.signal).catch((bodyErr) => {
+        if (options.signal?.aborted || timedOut || bodyErr?.name === "AbortError") {
+          throw bodyErr;
+        }
+        return {};
+      });
+      const rawMsg = typeof err?.message === "string" && err.message.trim() ? err.message.trim() : res.statusText || `HTTP ${res.status}`;
+      const code = classifyGitHubError(res.status, rawMsg, rateLimit);
+      if (code === "rate_limit" || code === "secondary_rate_limit" || code === "rate_limit_unknown") {
+        options.budget?.markQuotaExhausted?.();
+      } else if (res.status === 401 || res.status === 403 || res.status === 404) {
+        // Preserve valid ETag entries on rate-limit 403s; evict only on auth/permission denial or 404
+        etagCache.delete(cacheKey);
+      }
+      throw new GHError(res.status, rawMsg, path, { code, rateLimit });
+    }
+    if (res.status === 202 || res.status === 204) {
+      return { status: res.status, httpStatus: res.status, notModified: false, data: null, headers: res.headers, rateLimit };
+    }
+    const data = await raceSignalAbort(res.json(), controller?.signal);
+    const etag = readHeader(res.headers, "etag");
+    const canStore =
+      cacheable &&
+      typeof etag === "string" &&
+      etag.length > 0 &&
+      !isPrivateOrNoStore(res.headers) &&
+      (!options.shouldCacheData || options.shouldCacheData(data));
+
+    if (canStore) {
+      writeEtagCacheEntry(cacheKey, {
+        etag,
+        data,
+        link: readHeader(res.headers, "link"),
+      });
+    } else if (options.shouldCacheData && !options.shouldCacheData(data)) {
+      etagCache.delete(cacheKey);
+    }
+
+    return { status: res.status, httpStatus: res.status, notModified: false, data, headers: res.headers, rateLimit };
+  } catch (err) {
+    if (options.signal?.aborted) {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    if (timedOut) {
+      throw new GHError(
+        408,
+        `GitHub API request timed out after ${Math.round(timeoutMs / 1000)}s.`,
+        path,
+        { code: "timeout", rateLimit: observedRateLimit || undefined }
+      );
+    }
+    throw err;
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+    if (options.signal && onExternalAbort) {
+      options.signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 }
 
 export class GHError extends Error {
@@ -548,6 +650,9 @@ export async function fetchCommitActivity(owner, repo, options = {}) {
   const cacheable = options.cacheable !== undefined ? Boolean(options.cacheable) : defaultCacheable;
 
   const budget = isBudgetTracker(options.budget) ? options.budget : null;
+  if (budget && isRateLimitBlocked(latestRateLimit, options.nowMs)) {
+    budget.markQuotaExhausted();
+  }
   if (budget && !budget.tryConsume(path)) {
     const quotaExhausted = Boolean(
       typeof budget.isQuotaExhausted === "function"
@@ -575,6 +680,7 @@ export async function fetchCommitActivity(owner, repo, options = {}) {
   return {
     status: res.status,
     notModified: Boolean(res.notModified),
+    rateLimit: res.rateLimit,
     ...parseCommitActivityResponse(res.status, res.data),
   };
 }
@@ -611,6 +717,8 @@ export async function analyzeRepo(owner, repo, options = {}) {
   // Fetch core repository metadata first so 404/rate-limit/private checks avoid wasted sub-requests
   const infoRes = await ghFetchDetailed(repoPath, {
     nowMs: options.nowMs,
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
     budget,
     cacheable: true,
     shouldCacheData: (repoData) => isPlainObject(repoData) && repoData.private === false,
@@ -623,22 +731,7 @@ export async function analyzeRepo(owner, repo, options = {}) {
   recordRepoVisibility(owner, repo, data.private);
   const allowSubCache = data.private === false;
 
-  const scheduleOptional = (path) => {
-    if (!budget.tryConsume(path)) {
-      const reason =
-        typeof budget.isQuotaExhausted === "function" && budget.isQuotaExhausted()
-          ? "rate_limit_exhausted"
-          : "budget_exhausted";
-      return Promise.resolve({ skipped: true, reason, path });
-    }
-    return ghFetchDetailed(path, {
-      nowMs: options.nowMs,
-      budget,
-      cacheable: allowSubCache,
-    });
-  };
-
-  // Priority order ensures highest-signal diagnostics run first if budget is constrained
+  // Priority order ensures highest-signal diagnostics run first with bounded concurrency (3)
   const treePath = `/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`;
   const readmePath = `/repos/${owner}/${repo}/readme`;
   const languagesPath = `/repos/${owner}/${repo}/languages`;
@@ -646,15 +739,62 @@ export async function analyzeRepo(owner, repo, options = {}) {
   const contributorsPath = `/repos/${owner}/${repo}/contributors?per_page=${CONTRIBUTORS_PER_PAGE}&anon=1`;
   const commitsPath = `/repos/${owner}/${repo}/commits?per_page=${COMMITS_SAMPLE_PER_PAGE}`;
 
-  const [treeSettled, readmeRaw, languages, activity, contributors, commits] =
-    await Promise.allSettled([
-      scheduleOptional(treePath),
-      scheduleOptional(readmePath),
-      scheduleOptional(languagesPath),
-      scheduleOptional(activityPath),
-      scheduleOptional(contributorsPath),
-      scheduleOptional(commitsPath),
-    ]);
+  const optionalPaths = [
+    treePath,
+    readmePath,
+    languagesPath,
+    activityPath,
+    contributorsPath,
+    commitsPath,
+  ];
+  const concurrency =
+    typeof options.concurrency === "number" && Number.isFinite(options.concurrency) && options.concurrency >= 1
+      ? Math.floor(options.concurrency)
+      : OPTIONAL_REQUEST_CONCURRENCY;
+  const optionalResults = new Array(optionalPaths.length);
+  let nextIdx = 0;
+
+  async function optionalWorker() {
+    while (nextIdx < optionalPaths.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      const path = optionalPaths[idx];
+      if (options.signal?.aborted) {
+        const abortErr = new Error("Aborted");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+      if (!budget.tryConsume(path)) {
+        const reason =
+          typeof budget.isQuotaExhausted === "function" && budget.isQuotaExhausted()
+            ? "rate_limit_exhausted"
+            : "budget_exhausted";
+        optionalResults[idx] = { status: "fulfilled", value: { skipped: true, reason, path } };
+        continue;
+      }
+      try {
+        const value = await ghFetchDetailed(path, {
+          nowMs: options.nowMs,
+          timeoutMs: options.timeoutMs,
+          signal: options.signal,
+          budget,
+          cacheable: allowSubCache,
+        });
+        optionalResults[idx] = { status: "fulfilled", value };
+      } catch (reason) {
+        if (reason?.name === "AbortError" || options.signal?.aborted) {
+          throw reason;
+        }
+        optionalResults[idx] = { status: "rejected", reason };
+      }
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, optionalPaths.length) }, () => optionalWorker())
+  );
+
+  const [treeSettled, readmeRaw, languages, activity, contributors, commits] = optionalResults;
 
   // README — decode base64 if present and distinguish 404 vs failure
   let readmeText = "";
@@ -717,6 +857,8 @@ export async function analyzeRepo(owner, repo, options = {}) {
           try {
             const lastRes = await ghFetchDetailed(lastPagePath, {
               nowMs: options.nowMs,
+              timeoutMs: options.timeoutMs,
+              signal: options.signal,
               budget,
               cacheable: allowSubCache,
             });
@@ -754,6 +896,8 @@ export async function analyzeRepo(owner, repo, options = {}) {
     typeof rawCommitSha === "string" && rawCommitSha.trim() ? rawCommitSha.trim() : null;
 
   // Weekly commit activity (last 12 weeks): HTTP 200 valid array = available; 202 = computing_202; 204/error = unavailable (0 auto-retries)
+  const commitActivitySkipReason =
+    activity.status === "fulfilled" && activity.value?.skipped ? activity.value.reason || "budget_exhausted" : null;
   const parsedActivity =
     activity.status === "fulfilled" && !activity.value.skipped
       ? parseCommitActivityResponse(activity.value.status, activity.value.data)
@@ -821,6 +965,8 @@ export async function analyzeRepo(owner, repo, options = {}) {
     isPrivate: data.private,
     maxBytes: options.maxLockfileBytes,
     maxFiles: options.maxLockfileFiles,
+    signal: options.signal,
+    timeoutMs: options.lockfileTimeoutMs,
   });
 
   const availability = {
@@ -886,6 +1032,7 @@ export async function analyzeRepo(owner, repo, options = {}) {
     weeklyActivity,
     commitActivityStatus,
     commitActivityDetail,
+    commitActivitySkipReason,
     fileTree,
     fileTreeState,
     fileTreeTruncated,
@@ -976,7 +1123,7 @@ export async function fetchMaintenanceDetails(owner, repo, options = {}) {
     }
   };
 
-  if (latestRateLimit?.remaining === 0 || budget.isQuotaExhausted?.()) {
+  if (isRateLimitBlocked(latestRateLimit, fetchedAtMs) || budget.isQuotaExhausted?.()) {
     budget.markQuotaExhausted();
     fillRemaining(0, "rate_limit_exhausted");
     return {
@@ -1001,7 +1148,7 @@ export async function fetchMaintenanceDetails(owner, repo, options = {}) {
       continue;
     }
 
-    if (latestRateLimit?.remaining === 0 || budget.isQuotaExhausted?.()) {
+    if (isRateLimitBlocked(latestRateLimit, fetchedAtMs) || budget.isQuotaExhausted?.()) {
       budget.markQuotaExhausted();
       detailsError = "Stopped remaining maintenance requests after GitHub rate limit reached zero.";
       fillRemaining(i, "rate_limit_exhausted");
@@ -1024,6 +1171,7 @@ export async function fetchMaintenanceDetails(owner, repo, options = {}) {
     try {
       const res = await ghFetchDetailed(step.path, {
         nowMs: fetchedAtMs,
+        timeoutMs: options.timeoutMs,
         budget,
         cacheable,
         signal: options.signal,

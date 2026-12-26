@@ -6,6 +6,123 @@
 
 export const MAX_LOCKFILE_BYTES = 2 * 1024 * 1024; // 2 MB per file
 export const MAX_LOCKFILES_PER_SCAN = 5;
+export const LOCKFILE_TIMEOUT_MS = 10000;
+
+function raceSignalAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    return Promise.reject(abortErr);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      reject(abortErr);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function readLockfileResponseWithTimeout(
+  rawUrl,
+  fetchFn,
+  { candidatePath, declaredFallbackBytes, normalizedMaxBytes, signal = null, timeoutMs = LOCKFILE_TIMEOUT_MS } = {}
+) {
+  if (signal?.aborted) {
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
+
+  const normalizedTimeoutMs =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : LOCKFILE_TIMEOUT_MS;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timedOut = false;
+  let onExternalAbort = null;
+  let timerId = null;
+
+  if (controller) {
+    if (signal) {
+      onExternalAbort = () => controller.abort();
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, normalizedTimeoutMs);
+  }
+
+  try {
+    const res = controller ? await fetchFn(rawUrl, { signal: controller.signal }) : await fetchFn(rawUrl);
+
+    if (res.status === 404) {
+      return { kind: "error", result: { path: candidatePath, status: "missing_404", bytes: declaredFallbackBytes, error: "Lockfile not found at target ref (HTTP 404)." } };
+    }
+    if (!res.ok) {
+      return { kind: "error", result: { path: candidatePath, status: "unavailable", bytes: declaredFallbackBytes, error: `Failed fetching lockfile (HTTP ${res.status}).` } };
+    }
+
+    const contentLengthHeader = res.headers?.get?.("content-length");
+    if (typeof contentLengthHeader === "string" && /^\d+$/.test(contentLengthHeader.trim())) {
+      const declaredBytes = Number.parseInt(contentLengthHeader.trim(), 10);
+      if (declaredBytes > normalizedMaxBytes) {
+        return {
+          kind: "too_large",
+          bytes: declaredBytes,
+          error: `Lockfile response exceeds ${normalizedMaxBytes} byte limit (${declaredBytes} bytes).`,
+        };
+      }
+    }
+
+    const text = await raceSignalAbort(res.text(), controller?.signal);
+    return { kind: "ok", text };
+  } catch {
+    if (signal?.aborted) {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    if (timedOut) {
+      return {
+        kind: "error",
+        result: {
+          path: candidatePath,
+          status: "unavailable",
+          bytes: declaredFallbackBytes,
+          error: `Lockfile request timed out after ${Math.round(normalizedTimeoutMs / 1000)}s.`,
+        },
+      };
+    }
+    return {
+      kind: "error",
+      result: {
+        path: candidatePath,
+        status: "unavailable",
+        bytes: declaredFallbackBytes,
+        error: "Network error fetching lockfile from raw.githubusercontent.com.",
+      },
+    };
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+    if (signal && onExternalAbort) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
 
 const RAW_GITHUB_BASE = "https://raw.githubusercontent.com";
 const MAX_LINE_LENGTH = 4096;
@@ -759,7 +876,14 @@ export async function fetchRepoLockfiles({
   maxBytes = MAX_LOCKFILE_BYTES,
   maxFiles = MAX_LOCKFILES_PER_SCAN,
   fetchFn = globalThis.fetch,
+  signal = null,
+  timeoutMs = LOCKFILE_TIMEOUT_MS,
 } = {}) {
+  if (signal?.aborted) {
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
   const normalizedMaxBytes =
     typeof maxBytes === "number" && Number.isFinite(maxBytes) && maxBytes > 0
       ? Math.floor(maxBytes)
@@ -895,96 +1019,45 @@ export async function fetchRepoLockfiles({
     }
 
     const rawUrl = buildRawGitHubUrl(owner, repo, ref, candidate.path);
-    let res;
-    try {
-      res = await fetchFn(rawUrl);
-    } catch {
+    const readOutcome = await readLockfileResponseWithTimeout(rawUrl, fetchFn, {
+      candidatePath: candidate.path,
+      declaredFallbackBytes: candidate.size,
+      normalizedMaxBytes,
+      signal,
+      timeoutMs,
+    });
+
+    if (readOutcome.kind === "too_large") {
+      skippedFiles.push({ path: candidate.path, reason: "too_large", bytes: readOutcome.bytes });
       fileResults.push({
         path: candidate.path,
         ecosystem: candidate.ecosystem,
         kind: candidate.kind,
-        status: "unavailable",
+        status: "too_large",
         lockfileVersion: null,
-        bytes: candidate.size,
+        bytes: readOutcome.bytes,
         scannableCount: 0,
         unpinnedCount: 0,
         skippedCount: 0,
-        error: "Network error fetching lockfile from raw.githubusercontent.com.",
+        error: readOutcome.error,
       });
       continue;
     }
 
-    if (res.status === 404) {
+    if (readOutcome.kind === "error") {
       fileResults.push({
-        path: candidate.path,
         ecosystem: candidate.ecosystem,
         kind: candidate.kind,
-        status: "missing_404",
         lockfileVersion: null,
-        bytes: candidate.size,
         scannableCount: 0,
         unpinnedCount: 0,
         skippedCount: 0,
-        error: "Lockfile not found at target ref (HTTP 404).",
+        ...readOutcome.result,
       });
       continue;
     }
 
-    if (!res.ok) {
-      fileResults.push({
-        path: candidate.path,
-        ecosystem: candidate.ecosystem,
-        kind: candidate.kind,
-        status: "unavailable",
-        lockfileVersion: null,
-        bytes: candidate.size,
-        scannableCount: 0,
-        unpinnedCount: 0,
-        skippedCount: 0,
-        error: `Failed fetching lockfile (HTTP ${res.status}).`,
-      });
-      continue;
-    }
-
-    const contentLengthHeader = res.headers?.get?.("content-length");
-    if (typeof contentLengthHeader === "string" && /^\d+$/.test(contentLengthHeader.trim())) {
-      const declaredBytes = Number.parseInt(contentLengthHeader.trim(), 10);
-      if (declaredBytes > normalizedMaxBytes) {
-        skippedFiles.push({ path: candidate.path, reason: "too_large", bytes: declaredBytes });
-        fileResults.push({
-          path: candidate.path,
-          ecosystem: candidate.ecosystem,
-          kind: candidate.kind,
-          status: "too_large",
-          lockfileVersion: null,
-          bytes: declaredBytes,
-          scannableCount: 0,
-          unpinnedCount: 0,
-          skippedCount: 0,
-          error: `Lockfile response exceeds ${normalizedMaxBytes} byte limit (${declaredBytes} bytes).`,
-        });
-        continue;
-      }
-    }
-
-    let text;
-    try {
-      text = await res.text();
-    } catch {
-      fileResults.push({
-        path: candidate.path,
-        ecosystem: candidate.ecosystem,
-        kind: candidate.kind,
-        status: "unavailable",
-        lockfileVersion: null,
-        bytes: candidate.size,
-        scannableCount: 0,
-        unpinnedCount: 0,
-        skippedCount: 0,
-        error: "Failed reading lockfile response body.",
-      });
-      continue;
-    }
+    const text = readOutcome.text;
 
     const actualBytes = utf8ByteLength(text);
     if (actualBytes > normalizedMaxBytes) {

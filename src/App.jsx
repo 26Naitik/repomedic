@@ -6,7 +6,16 @@ import LoadingScreen from "./components/LoadingScreen";
 import Dashboard from "./components/Dashboard";
 import OnboardingGuide from "./components/OnboardingGuide";
 import ErrorScreen from "./components/ErrorScreen";
-import { parseGitHubUrl, analyzeRepo, fetchCommitActivity, fetchMaintenanceDetails, GHError } from "./services/githubApi";
+import {
+  parseGitHubUrl,
+  analyzeRepo,
+  fetchCommitActivity,
+  fetchMaintenanceDetails,
+  createRequestBudget,
+  getLatestRateLimit,
+  isRateLimitBlocked,
+  GHError,
+} from "./services/githubApi";
 import { buildAnalysis } from "./services/repoInsights";
 import { computeInitialVulnerabilityScan, scanDependenciesWithOsv } from "./services/osvApi";
 import { computeInitialScorecardState, fetchOpenSSFScorecard } from "./services/scorecardApi";
@@ -52,6 +61,7 @@ export default function App() {
   const [error, setError]       = useState(null);
   const [loadingStep, setLoadingStep] = useState(0);
   const [commitRetryState, setCommitRetryState] = useState({ loading: false, message: null, error: null });
+  const [isTokenModalOpen, setIsTokenModalOpen] = useState(false);
   const [activeScanId, setActiveScanId] = useState(null);
   const [historyState, setHistoryState] = useState({
     status: "idle",
@@ -62,6 +72,9 @@ export default function App() {
   const scanGenerationRef = useRef(0);
   const activeScanIdRef = useRef(null);
   const historyQueueRef = useRef(Promise.resolve());
+  const analyzeAbortRef = useRef(null);
+  const commitRetryAbortRef = useRef(null);
+  const commitRetryInFlightRef = useRef(false);
   const osvAbortRef = useRef(null);
   const maintenanceAbortRef = useRef(null);
   const scorecardAbortRef = useRef(null);
@@ -69,6 +82,8 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      analyzeAbortRef.current?.abort();
+      commitRetryAbortRef.current?.abort();
       osvAbortRef.current?.abort();
       maintenanceAbortRef.current?.abort();
       scorecardAbortRef.current?.abort();
@@ -294,9 +309,13 @@ export default function App() {
   }
 
   async function handleAnalyze(url) {
+    analyzeAbortRef.current?.abort();
+    commitRetryAbortRef.current?.abort();
+    commitRetryAbortRef.current = null;
     osvAbortRef.current?.abort();
     maintenanceAbortRef.current?.abort();
     scorecardAbortRef.current?.abort();
+    commitRetryInFlightRef.current = false;
     const generation = ++scanGenerationRef.current;
 
     const parsed = parseGitHubUrl(url);
@@ -305,6 +324,9 @@ export default function App() {
       setState("error");
       return;
     }
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    analyzeAbortRef.current = controller;
 
     setRepoUrl(url);
     activeScanIdRef.current = null;
@@ -324,19 +346,24 @@ export default function App() {
         setTimeout(() => setLoadingStep(i + 1), delay)
       );
 
-      const raw = await analyzeRepo(parsed.owner, parsed.repo);
+      let raw;
+      try {
+        raw = await analyzeRepo(parsed.owner, parsed.repo, {
+          signal: controller?.signal || null,
+        });
+      } finally {
+        stepTimers.forEach(clearTimeout);
+      }
 
-      // Clear pending step timers
-      stepTimers.forEach(clearTimeout);
-      if (generation !== scanGenerationRef.current) return;
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) return;
       setLoadingStep(6);
 
       // Short pause so final "diagnostic assessments" step shows
       await new Promise(r => setTimeout(r, 600));
-      if (generation !== scanGenerationRef.current) return;
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) return;
       setLoadingStep(7);
       await new Promise(r => setTimeout(r, 400));
-      if (generation !== scanGenerationRef.current) return;
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) return;
 
       const hasScannableDeps = (raw.dependencyInventory?.scannableDependencies?.length ?? 0) > 0;
       const initialScan = computeInitialVulnerabilityScan(raw.dependencyInventory);
@@ -388,7 +415,9 @@ export default function App() {
       }
 
     } catch (err) {
-      if (generation !== scanGenerationRef.current) return;
+      if (err?.name === "AbortError" || controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
       let type = "unknown";
       let message = "An unexpected error occurred. Please try again.";
 
@@ -396,6 +425,9 @@ export default function App() {
         if (err.code === "not_found" || err.status === 404) {
           type = "not_found";
           message = "Repository not found. Double-check the URL — it must be a public repository.";
+        } else if (err.code === "timeout") {
+          type = "timeout";
+          message = err.message || "GitHub API request timed out. Please try again.";
         } else if (err.code === "unauthorized" || err.status === 401) {
           type = "unauthorized";
           message = "GitHub rejected authentication (401). Check or clear your Personal Access Token in API settings.";
@@ -440,18 +472,41 @@ export default function App() {
 
   async function handleRetryCommitActivity() {
     const snapshot = rawDataRef.current || rawData;
-    if (!snapshot || commitRetryState.loading) return;
+    if (!snapshot || commitRetryInFlightRef.current || commitRetryState.loading) return;
+
+    const currentRateLimit = getLatestRateLimit();
+    if (isRateLimitBlocked(currentRateLimit)) {
+      const timing = formatRetryTiming(currentRateLimit);
+      setCommitRetryState({
+        loading: false,
+        message: null,
+        error: timing
+          ? `GitHub API rate limit exhausted. ${timing}`
+          : "GitHub API rate limit exhausted (0 remaining). Wait for reset or add a Personal Access Token.",
+      });
+      return;
+    }
+
+    commitRetryAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    commitRetryAbortRef.current = controller;
+    commitRetryInFlightRef.current = true;
     const generation = scanGenerationRef.current;
     setCommitRetryState({ loading: true, message: null, error: null });
+
     try {
-      const res = await fetchCommitActivity(snapshot.owner, snapshot.repo);
-      if (generation !== scanGenerationRef.current) return;
+      const res = await fetchCommitActivity(snapshot.owner, snapshot.repo, {
+        signal: controller?.signal || null,
+        budget: createRequestBudget(1),
+      });
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) return;
       const latest = rawDataRef.current || snapshot;
       const updatedRaw = {
         ...latest,
         weeklyActivity: res.weeklyActivity,
         commitActivityStatus: res.commitActivityStatus,
         commitActivityDetail: res.commitActivityDetail,
+        commitActivitySkipReason: res.skippedByBudget ? res.skipReason || "budget_exhausted" : null,
         availability: {
           ...latest.availability,
           commitActivity: res.commitActivityAvailability,
@@ -464,7 +519,13 @@ export default function App() {
       const nextAnalysis = buildAnalysis(updatedRaw, { nowMs: rebuildNowMs });
       setAnalysis(nextAnalysis);
       queueHistoryUpsert(nextAnalysis, updatedRaw, generation, activeScanIdRef.current);
-      if (res.commitActivityDetail === "computing_202") {
+      if (res.skippedByBudget) {
+        setCommitRetryState({
+          loading: false,
+          message: null,
+          error: "Commit stats retry skipped because GitHub rate-limit quota is exhausted.",
+        });
+      } else if (res.commitActivityDetail === "computing_202") {
         setCommitRetryState({
           loading: false,
           message: "GitHub is still computing commit stats (202). Try again in a few seconds.",
@@ -474,14 +535,22 @@ export default function App() {
         setCommitRetryState({ loading: false, message: null, error: null });
       }
     } catch (err) {
-      if (generation !== scanGenerationRef.current) return;
+      if (err?.name === "AbortError" || controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
       const msg =
         err instanceof GHError
           ? err.code === "rate_limit" || err.code === "secondary_rate_limit" || err.code === "rate_limit_unknown"
             ? "Rate limit reached while retrying commit stats. Please wait before trying again."
-            : `Could not refresh commit stats (HTTP ${err.status}): ${err.message}`
+            : err.code === "timeout"
+              ? "Commit stats request timed out. Please try again."
+              : `Could not refresh commit stats (HTTP ${err.status}): ${err.message}`
           : "Network error while retrying commit stats.";
       setCommitRetryState({ loading: false, message: null, error: msg });
+    } finally {
+      if (commitRetryAbortRef.current === controller) {
+        commitRetryInFlightRef.current = false;
+      }
     }
   }
 
@@ -635,9 +704,13 @@ export default function App() {
   }
 
   function handleReset() {
+    analyzeAbortRef.current?.abort();
+    commitRetryAbortRef.current?.abort();
+    commitRetryAbortRef.current = null;
     osvAbortRef.current?.abort();
     maintenanceAbortRef.current?.abort();
     scorecardAbortRef.current?.abort();
+    commitRetryInFlightRef.current = false;
     scanGenerationRef.current += 1;
     activeScanIdRef.current = null;
     setActiveScanId(null);
@@ -661,7 +734,13 @@ export default function App() {
         <div className="orb orb-smoke" aria-hidden="true" />
         {state !== "idle" && <div className="orb orb-spot" aria-hidden="true" />}
 
-        <Navbar onReset={handleReset} hasResults={state === "results"} />
+        <Navbar
+          onReset={handleReset}
+          hasResults={state === "results"}
+          tokenModalOpen={isTokenModalOpen}
+          onOpenTokenModal={() => setIsTokenModalOpen(true)}
+          onCloseTokenModal={() => setIsTokenModalOpen(false)}
+        />
 
         <main style={{ flex: 1 }}>
           <AnimatePresence mode="wait" initial={false}>
@@ -717,7 +796,12 @@ export default function App() {
                 initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0 }} transition={{ duration: 0.25 }}
               >
-                <ErrorScreen error={error} onReset={handleReset} lastUrl={repoUrl} />
+                <ErrorScreen
+                  error={error}
+                  onReset={handleReset}
+                  lastUrl={repoUrl}
+                  onOpenTokenSettings={() => setIsTokenModalOpen(true)}
+                />
               </motion.div>
             )}
           </AnimatePresence>

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import { setupServer } from 'msw/node';
 import {
@@ -14,6 +14,8 @@ import {
   getLatestRateLimit,
   getStoredPatInfo,
   GHError,
+  isRateLimitBlocked,
+  OPTIONAL_REQUEST_CONCURRENCY,
   resetLatestRateLimit,
   saveStoredPat,
 } from '../src/services/githubApi.js';
@@ -762,5 +764,163 @@ describe('githubApi MSW integration', () => {
     await expect(
       fetchMaintenanceDetails('acme', 'maint-rl', { signal: abortController.signal })
     ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('aborts analyzeRepo cleanly via AbortSignal, halts queued concurrency-3 calls on mid-burst 403 rate limit, preserves ETag on 403 rate limit vs 403 forbidden, resets stale quota on PAT changes, and times out stalled fetches', async () => {
+    // 1. Pre-aborted AbortSignal aborts before hitting network
+    const preAbort = new AbortController();
+    preAbort.abort();
+    await expect(analyzeRepo('acme', 'abort-repo', { signal: preAbort.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+
+    // 2. Bounded concurrency stops queued optional calls (commit_activity, contributors, commits) on 403 rate limit
+    expect(OPTIONAL_REQUEST_CONCURRENCY).toBe(3);
+    const requestedPaths = [];
+    server.use(
+      http.get('https://api.github.com/repos/acme/burst-rl', ({ request }) => {
+        requestedPaths.push(new URL(request.url).pathname);
+        return HttpResponse.json(
+          { ...baseRepoPayload, full_name: 'acme/burst-rl' },
+          { status: 200, headers: { 'x-ratelimit-limit': '60', 'x-ratelimit-remaining': '5', ETag: '"repo-etag-1"' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/burst-rl/git/trees/HEAD', ({ request }) => {
+        requestedPaths.push(new URL(request.url).pathname);
+        return HttpResponse.json({ truncated: false, tree: [{ type: 'blob', path: 'index.js' }] });
+      }),
+      http.get('https://api.github.com/repos/acme/burst-rl/readme', ({ request }) => {
+        requestedPaths.push(new URL(request.url).pathname);
+        return HttpResponse.json(
+          { message: 'API rate limit exceeded' },
+          { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800000000' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/burst-rl/languages', ({ request }) => {
+        requestedPaths.push(new URL(request.url).pathname);
+        return HttpResponse.json({ JavaScript: 100 });
+      }),
+      http.get('https://api.github.com/repos/acme/burst-rl/stats/commit_activity', ({ request }) => {
+        requestedPaths.push(new URL(request.url).pathname);
+        return HttpResponse.json([]);
+      }),
+      http.get('https://api.github.com/repos/acme/burst-rl/contributors', ({ request }) => {
+        requestedPaths.push(new URL(request.url).pathname);
+        return HttpResponse.json([]);
+      }),
+      http.get('https://api.github.com/repos/acme/burst-rl/commits', ({ request }) => {
+        requestedPaths.push(new URL(request.url).pathname);
+        return HttpResponse.json([]);
+      })
+    );
+
+    const burstRes = await analyzeRepo('acme', 'burst-rl', { concurrency: 1 });
+    expect(requestedPaths).toEqual([
+      '/repos/acme/burst-rl',
+      '/repos/acme/burst-rl/git/trees/HEAD',
+      '/repos/acme/burst-rl/readme',
+    ]);
+    expect(burstRes.requestBudget.quotaExhausted).toBe(true);
+    expect(burstRes.requestBudget.skippedCount).toBe(4);
+    expect(burstRes.commitActivitySkipReason).toBe('rate_limit_exhausted');
+
+    // 3. ETag cache preserved on 403 rate_limit so later retry hits 304, evicted on 403 forbidden
+    let repo304Count = 0;
+    server.use(
+      http.get('https://api.github.com/repos/acme/etag-rl', ({ request }) => {
+        if (request.headers.get('if-none-match') === '"etag-public-1"') {
+          repo304Count += 1;
+          if (repo304Count === 1) {
+            return HttpResponse.json(
+              { message: 'API rate limit exceeded' },
+              { status: 403, headers: { 'x-ratelimit-remaining': '0' } }
+            );
+          }
+          return new HttpResponse(null, { status: 304, headers: { 'x-ratelimit-remaining': '59' } });
+        }
+        return HttpResponse.json(
+          { ...baseRepoPayload, full_name: 'acme/etag-rl', private: false },
+          { status: 200, headers: { ETag: '"etag-public-1"' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/etag-rl/*', () => HttpResponse.json([]))
+    );
+
+    await analyzeRepo('acme', 'etag-rl');
+    await expect(analyzeRepo('acme', 'etag-rl')).rejects.toMatchObject({ code: 'rate_limit' });
+    const afterRecover = await analyzeRepo('acme', 'etag-rl');
+    expect(afterRecover.requestBudget.cacheHits304).toBe(1);
+
+    // 403 forbidden (remaining > 0) evicts cached ETag
+    let sawIfNoneMatchAfterForbidden = 'unset';
+    server.use(
+      http.get('https://api.github.com/repos/acme/etag-forbidden', ({ request }) => {
+        const inm = request.headers.get('if-none-match');
+        if (inm === '"etag-forb-1"') {
+          return HttpResponse.json(
+            { message: 'Repository access blocked' },
+            { status: 403, headers: { 'x-ratelimit-remaining': '55' } }
+          );
+        }
+        sawIfNoneMatchAfterForbidden = inm;
+        return HttpResponse.json(
+          { ...baseRepoPayload, full_name: 'acme/etag-forbidden', private: false },
+          { status: 200, headers: { ETag: '"etag-forb-1"' } }
+        );
+      }),
+      http.get('https://api.github.com/repos/acme/etag-forbidden/*', () => HttpResponse.json([]))
+    );
+    await analyzeRepo('acme', 'etag-forbidden');
+    await expect(analyzeRepo('acme', 'etag-forbidden')).rejects.toMatchObject({ code: 'forbidden' });
+    await analyzeRepo('acme', 'etag-forbidden');
+    expect(sawIfNoneMatchAfterForbidden).toBeNull();
+
+    // 4. saveStoredPat/clearStoredPat clear stale rate limit and isRateLimitBlocked respects reset expiry
+    expect(
+      isRateLimitBlocked({ limit: 60, remaining: 0, resetAtMs: 2000 }, 1500)
+    ).toBe(true);
+    expect(
+      isRateLimitBlocked({ limit: 60, remaining: 0, resetAtMs: 2000 }, 2001)
+    ).toBe(false);
+    saveStoredPat('ghp_new_pat_clear_quota', 'session');
+    expect(getLatestRateLimit()).toBeNull();
+    clearStoredPat();
+    expect(getLatestRateLimit()).toBeNull();
+
+    // 5. Request timeout maps cleanly to GHError code='timeout'
+    server.use(
+      http.get('https://api.github.com/repos/acme/timeout-repo', async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        return HttpResponse.json(baseRepoPayload);
+      })
+    );
+    await expect(
+      analyzeRepo('acme', 'timeout-repo', { timeoutMs: 15 })
+    ).rejects.toMatchObject({ name: 'GHError', status: 408, code: 'timeout' });
+
+    // 6. Response headers arrive immediately but body parsing stalls -> full-response timeout vs AbortError
+    const origFetch = globalThis.fetch;
+    const stallFetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: () => new Promise(() => {}),
+      })
+    );
+    try {
+      await expect(
+        analyzeRepo('acme', 'body-stall', { timeoutMs: 25 })
+      ).rejects.toMatchObject({ name: 'GHError', status: 408, code: 'timeout' });
+
+      const bodyAbortCtrl = new AbortController();
+      setTimeout(() => bodyAbortCtrl.abort(), 15);
+      await expect(
+        analyzeRepo('acme', 'body-stall', { signal: bodyAbortCtrl.signal, timeoutMs: 5000 })
+      ).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      stallFetchSpy.mockRestore();
+      globalThis.fetch = origFetch;
+    }
   });
 });

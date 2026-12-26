@@ -504,6 +504,7 @@ export function buildAnalysis(rawData = {}, options = {}) {
     commitActivity,
     commitActivityStatus,
     commitActivityDetail,
+    commitActivitySkipReason: rawData.commitActivitySkipReason || null,
     fileTreeState: arch.fileTreeState,
     fileTreeTruncated: arch.isTruncated,
     codeMetrics,

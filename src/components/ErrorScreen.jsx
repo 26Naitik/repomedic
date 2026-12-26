@@ -1,5 +1,5 @@
 import { motion } from "framer-motion";
-import { AlertTriangle, RefreshCw, Wifi, Lock, Search, Server } from "lucide-react";
+import { AlertTriangle, RefreshCw, Wifi, Lock, Search, Server, Key, Clock } from "lucide-react";
 
 const ERROR_CONFIG = {
   not_found: {
@@ -7,6 +7,12 @@ const ERROR_CONFIG = {
     color: "var(--neon-orange)",
     title: "Repository Not Found",
     hint: "Make sure the repository exists and is public. Private repos require authentication (coming soon).",
+  },
+  timeout: {
+    icon: <Clock size={36} color="#C98B2B" />,
+    color: "var(--neon-orange)",
+    title: "GitHub API Request Timed Out",
+    hint: "The GitHub API took too long to respond. Retry in a moment or check your connection.",
   },
   rate_limit: {
     icon: <Lock size={36} color="#B85C5C" />,
@@ -64,8 +70,15 @@ const ERROR_CONFIG = {
   },
 };
 
-export default function ErrorScreen({ error, onReset, lastUrl }) {
+export default function ErrorScreen({ error, onReset, lastUrl, onOpenTokenSettings = null }) {
   const cfg = ERROR_CONFIG[error?.type] || ERROR_CONFIG.unknown;
+  const showTokenCta =
+    typeof onOpenTokenSettings === "function" &&
+    (error?.type === "rate_limit" ||
+      error?.type === "rate_limit_unknown" ||
+      error?.type === "secondary_rate_limit" ||
+      error?.type === "forbidden" ||
+      error?.type === "unauthorized");
 
   return (
     <motion.div
@@ -143,6 +156,12 @@ export default function ErrorScreen({ error, onReset, lastUrl }) {
             <RefreshCw size={15} />
             Try Another Repo
           </button>
+          {showTokenCta && (
+            <button type="button" className="btn-ghost" onClick={onOpenTokenSettings} style={{ gap: 8 }}>
+              <Key size={15} />
+              API Token Settings
+            </button>
+          )}
         </div>
 
         {/* Example repos */}

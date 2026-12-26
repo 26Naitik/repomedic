@@ -315,6 +315,17 @@ export function formatMarkdownReport(
     : `Unavailable (${analysis.contributorCountDetail || analysis.contributorsStatus || "unavailable"})`;
   lines.push(`| Contributors | ${escapeMarkdownTableCell(contributorsText)} | VERIFIED |`);
   lines.push(`| License / Primary Language | ${escapeMarkdownTableCell(analysis.license)} / ${escapeMarkdownTableCell(analysis.language)} | VERIFIED |`);
+  if (isPlainObject(analysis.requestBudget)) {
+    const rb = analysis.requestBudget;
+    const budgetParts = [`${formatInteger(rb.used, "0")}/${formatInteger(rb.limit, "0")} requests used`];
+    if (isFiniteNumber(rb.cacheHits304) && rb.cacheHits304 > 0) {
+      budgetParts.push(`${formatInteger(rb.cacheHits304, "0")} via HTTP 304 cache`);
+    }
+    if (isFiniteNumber(rb.skippedCount) && rb.skippedCount > 0) {
+      budgetParts.push(`${formatInteger(rb.skippedCount, "0")} skipped${rb.quotaExhausted ? " (rate limit exhausted)" : " (budget cap)"}`);
+    }
+    lines.push(`| GitHub API Budget | ${escapeMarkdownTableCell(budgetParts.join(" · "))} | VERIFIED |`);
+  }
   lines.push("");
 
   // ── Scores & Confidence ──

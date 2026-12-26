@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import {
   Activity,
@@ -11,7 +10,7 @@ import {
   Loader2,
   RefreshCw,
 } from "lucide-react";
-import { getLatestRateLimit, subscribeRateLimit } from "../services/githubApi";
+import { useRateLimitStatus } from "../hooks/useRateLimitStatus";
 
 function formatDurationHours(hours) {
   if (typeof hours !== "number" || !Number.isFinite(hours)) return "—";
@@ -136,11 +135,7 @@ const CARD_STYLE = {
 };
 
 export default function MaintenancePanel({ maintenanceMetrics = null, onFetchDetails = null }) {
-  const [rateLimit, setRateLimit] = useState(() => getLatestRateLimit());
-
-  useEffect(() => {
-    return subscribeRateLimit((rl) => setRateLimit(rl));
-  }, []);
+  const { rateLimit, isRateLimitedNow } = useRateLimitStatus();
 
   if (!maintenanceMetrics) return null;
 
@@ -165,8 +160,6 @@ export default function MaintenancePanel({ maintenanceMetrics = null, onFetchDet
   const isRequested = detailsStatus !== "not_requested";
   const isPartial = detailsStatus === "partial";
   const isFailed = detailsStatus === "failed";
-  const isRateLimitedNow =
-    typeof rateLimit?.remaining === "number" && rateLimit.remaining === 0;
 
   const canFetch =
     typeof onFetchDetails === "function" &&

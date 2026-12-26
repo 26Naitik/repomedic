@@ -1,29 +1,32 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Activity, Shield, Zap, GitBranch, Star, Key, X, Lock } from "lucide-react";
 import { theme } from "../theme";
 import {
   clearStoredPat,
-  getLatestRateLimit,
   getStoredPatInfo,
   saveStoredPat,
-  subscribeRateLimit,
 } from "../services/githubApi";
+import { useRateLimitStatus } from "../hooks/useRateLimitStatus";
 
-export default function Navbar({ onReset, quota: quotaOverride = null }) {
+export default function Navbar({
+  onReset,
+  quota: quotaOverride = null,
+  tokenModalOpen = null,
+  onOpenTokenModal = null,
+  onCloseTokenModal = null,
+}) {
   const initialPat = getStoredPatInfo();
-  const [isTokenModalOpen, setIsTokenModalOpen] = useState(false);
+  const [internalModalOpen, setInternalModalOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState(initialPat.token || "");
   const [storageMode, setStorageMode] = useState(initialPat.storage || "session");
   const [hasStoredToken, setHasStoredToken] = useState(Boolean(initialPat.token));
   const [isSaved, setIsSaved] = useState(false);
-  const [liveQuota, setLiveQuota] = useState(() => getLatestRateLimit());
 
-  useEffect(() => {
-    return subscribeRateLimit(setLiveQuota);
-  }, []);
+  const isControlledModal = typeof tokenModalOpen === "boolean";
+  const isTokenModalOpen = isControlledModal ? tokenModalOpen : internalModalOpen;
 
-  const activeQuota = quotaOverride || liveQuota;
+  const { rateLimit: activeQuota, isRateLimitedNow: isQuotaBlocked } = useRateLimitStatus(quotaOverride);
   const hasQuotaNumbers =
     activeQuota &&
     typeof activeQuota.remaining === "number" &&
@@ -34,19 +37,40 @@ export default function Navbar({ onReset, quota: quotaOverride = null }) {
       : null;
   const quotaTone = !hasQuotaNumbers
     ? null
-    : activeQuota.remaining === 0
+    : isQuotaBlocked
       ? "danger"
       : quotaLimit !== null && activeQuota.remaining <= Math.max(10, Math.round(quotaLimit * 0.2))
         ? "warning"
         : "ok";
+  const resetTimeText =
+    activeQuota && typeof activeQuota.resetAtMs === "number" && Number.isFinite(activeQuota.resetAtMs)
+      ? new Date(activeQuota.resetAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : null;
 
-  function handleOpenModal() {
+  function syncDraftFromStorage() {
     const currentPat = getStoredPatInfo();
     setTokenInput(currentPat.token || "");
     setStorageMode(currentPat.storage || "session");
     setHasStoredToken(Boolean(currentPat.token));
     setIsSaved(false);
-    setIsTokenModalOpen(true);
+  }
+
+  function closeModal() {
+    syncDraftFromStorage();
+    if (isControlledModal) {
+      onCloseTokenModal?.();
+    } else {
+      setInternalModalOpen(false);
+    }
+  }
+
+  function handleOpenModal() {
+    syncDraftFromStorage();
+    if (isControlledModal) {
+      onOpenTokenModal?.();
+    } else {
+      setInternalModalOpen(true);
+    }
   }
 
   function handleSaveToken(e) {
@@ -56,7 +80,11 @@ export default function Navbar({ onReset, quota: quotaOverride = null }) {
     setIsSaved(true);
     setTimeout(() => {
       setIsSaved(false);
-      setIsTokenModalOpen(false);
+      if (isControlledModal) {
+        onCloseTokenModal?.();
+      } else {
+        setInternalModalOpen(false);
+      }
     }, 800);
   }
 
@@ -68,7 +96,11 @@ export default function Navbar({ onReset, quota: quotaOverride = null }) {
     setIsSaved(true);
     setTimeout(() => {
       setIsSaved(false);
-      setIsTokenModalOpen(false);
+      if (isControlledModal) {
+        onCloseTokenModal?.();
+      } else {
+        setInternalModalOpen(false);
+      }
     }, 800);
   }
 
@@ -180,9 +212,15 @@ export default function Navbar({ onReset, quota: quotaOverride = null }) {
                 <span>
                   {quotaLimit !== null ? `${activeQuota.remaining}/${quotaLimit}` : activeQuota.remaining}
                 </span>
-                <span className="hide-mobile" style={{ color: "var(--text-muted)", fontFamily: "var(--font-sans)", fontSize: 11 }}>
-                  quota
-                </span>
+                {quotaTone === "danger" && resetTimeText ? (
+                  <span style={{ color: "var(--status-danger)", fontFamily: "var(--font-sans)", fontSize: 10.5 }}>
+                    · resets {resetTimeText}
+                  </span>
+                ) : (
+                  <span className="hide-mobile" style={{ color: "var(--text-muted)", fontFamily: "var(--font-sans)", fontSize: 11 }}>
+                    quota
+                  </span>
+                )}
               </div>
             )}
 
@@ -232,7 +270,7 @@ export default function Navbar({ onReset, quota: quotaOverride = null }) {
               background: "rgba(0, 0, 0, 0.7)",
               backdropFilter: "blur(8px)",
             }}
-            onClick={() => setIsTokenModalOpen(false)}
+            onClick={closeModal}
           >
             <motion.div
               initial={{ scale: 0.95, opacity: 0, y: 10 }}
@@ -255,7 +293,7 @@ export default function Navbar({ onReset, quota: quotaOverride = null }) {
               <button
                 type="button"
                 aria-label="Close token settings"
-                onClick={() => setIsTokenModalOpen(false)}
+                onClick={closeModal}
                 style={{
                   position: "absolute",
                   top: 20,

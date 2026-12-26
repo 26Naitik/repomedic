@@ -595,5 +595,72 @@ describe('M1.1 fetchRepoLockfiles & pipeline integration', () => {
     expect(zeroMaxFiles.skippedFiles).toEqual([
       { path: 'package-lock.json', reason: 'max_lockfiles_exceeded' },
     ]);
+
+    // 5. AbortSignal propagates AbortError cleanly and timeoutMs marks lockfile unavailable without throwing
+    const abortCtrl = new AbortController();
+    abortCtrl.abort();
+    await expect(
+      fetchRepoLockfiles({
+        owner: 'acme',
+        repo: 'abort-lock',
+        lastCommitSha: 'sha123',
+        fileTreeState: 'complete',
+        fileTree: [{ type: 'blob', path: 'package-lock.json', size: 100 }],
+        signal: abortCtrl.signal,
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    const timeoutRes = await fetchRepoLockfiles({
+      owner: 'acme',
+      repo: 'timeout-lock',
+      lastCommitSha: 'sha123',
+      fileTreeState: 'complete',
+      timeoutMs: 15,
+      fileTree: [{ type: 'blob', path: 'package-lock.json', size: 100 }],
+      fetchFn: (_url, { signal }) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            const e = new Error('Aborted');
+            e.name = 'AbortError';
+            reject(e);
+          });
+        }),
+    });
+    expect(timeoutRes.status).toBe('unavailable');
+    expect(timeoutRes.files[0].error).toMatch(/timed out/i);
+
+    // 6. Lockfile response headers resolve immediately while res.text() stalls -> full-response timeout vs AbortError
+    const hangingBodyFetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: () => new Promise(() => {}),
+    });
+    const bodyTimeoutRes = await fetchRepoLockfiles({
+      owner: 'acme',
+      repo: 'body-timeout-lock',
+      lastCommitSha: 'sha123',
+      fileTreeState: 'complete',
+      timeoutMs: 20,
+      fileTree: [{ type: 'blob', path: 'package-lock.json', size: 100 }],
+      fetchFn: hangingBodyFetch,
+    });
+    expect(bodyTimeoutRes.status).toBe('unavailable');
+    expect(bodyTimeoutRes.files[0].error).toMatch(/timed out/i);
+
+    const bodyAbort = new AbortController();
+    setTimeout(() => bodyAbort.abort(), 15);
+    await expect(
+      fetchRepoLockfiles({
+        owner: 'acme',
+        repo: 'body-abort-lock',
+        lastCommitSha: 'sha123',
+        fileTreeState: 'complete',
+        timeoutMs: 5000,
+        signal: bodyAbort.signal,
+        fileTree: [{ type: 'blob', path: 'package-lock.json', size: 100 }],
+        fetchFn: hangingBodyFetch,
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

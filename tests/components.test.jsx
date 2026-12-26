@@ -10,7 +10,7 @@ import ScorePanel from '../src/components/ScorePanel.jsx';
 import CommitActivity from '../src/components/CommitActivity.jsx';
 import ErrorScreen from '../src/components/ErrorScreen.jsx';
 import Navbar from '../src/components/Navbar.jsx';
-import { clearEtagCache, clearStoredPat, resetLatestRateLimit } from '../src/services/githubApi.js';
+import { clearEtagCache, clearStoredPat, fetchCommitActivity, resetLatestRateLimit } from '../src/services/githubApi.js';
 import { clearOsvCache } from '../src/services/osvApi.js';
 import { clearScorecardCache } from '../src/services/scorecardApi.js';
 import { listRepoSnapshots } from '../src/services/historyDb.js';
@@ -1835,4 +1835,304 @@ describe('RepoMedic UI components (React Testing Library)', () => {
       Object.defineProperty(navigator, 'clipboard', { value: origClipboard, configurable: true });
     }
   });
+
+  it('aborts in-flight initial analyzeRepo on Reset, opens API Token modal from ErrorScreen on rate limit, and surfaces Dashboard budget + skipped CommitActivity controls', async () => {
+    const sha = 'a'.repeat(40);
+    let capturedRepoSignal = null;
+    let resolveDeferredRepo = null;
+    let callPhase = 'rate_limit';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init = {}) => {
+      const target = typeof url === 'string' ? url : url.url;
+      if (target.startsWith('https://api.securityscorecards.dev/')) {
+        return Promise.resolve({
+          ok: false,
+          status: 404,
+          headers: { get: () => null },
+          text: () => Promise.resolve('{}'),
+          json: () => Promise.resolve({}),
+        });
+      }
+      if (callPhase === 'hang_and_abort') {
+        capturedRepoSignal = init?.signal || null;
+        return new Promise((_resolve, reject) => {
+          resolveDeferredRepo = reject;
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      if (callPhase === 'rate_limit') {
+        const futureReset = Math.floor((Date.now() + 600000) / 1000);
+        return Promise.resolve({
+          ok: false,
+          status: 403,
+          headers: {
+            get: (k) => {
+              const l = k.toLowerCase();
+              if (l === 'x-ratelimit-limit') return '60';
+              if (l === 'x-ratelimit-remaining') return '0';
+              if (l === 'x-ratelimit-reset') return String(futureReset);
+              return null;
+            },
+          },
+          json: () => Promise.resolve({ message: 'API rate limit exceeded' }),
+        });
+      }
+      // Phase 'ok_after_pat'
+      if (target.endsWith('/languages')) return Promise.resolve({ ok: true, status: 200, headers: { get: () => '5000' }, json: () => Promise.resolve({ JavaScript: 1000 }) });
+      if (target.includes('/contributors')) return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve([]) });
+      if (target.includes('/commits')) return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve([{ sha, author: { login: 'alice' } }]) });
+      if (target.endsWith('/stats/commit_activity')) return Promise.resolve({ ok: true, status: 202, headers: { get: () => null }, json: () => Promise.resolve({}) });
+      if (target.endsWith('/readme')) return Promise.resolve({ ok: false, status: 404, headers: { get: () => null }, json: () => Promise.resolve({}) });
+      if (target.includes('/git/trees/')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: () => Promise.resolve({ truncated: false, tree: [{ type: 'blob', path: 'index.js' }] }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: {
+          get: (k) => {
+            const l = k.toLowerCase();
+            if (l === 'x-ratelimit-limit') return '5000';
+            if (l === 'x-ratelimit-remaining') return '4990';
+            return null;
+          },
+        },
+        json: () =>
+          Promise.resolve({
+            full_name: 'acme/m18-ui',
+            html_url: 'https://github.com/acme/m18-ui',
+            description: 'M1.8 UI test.',
+            stargazers_count: 5,
+            forks_count: 1,
+            open_issues_count: 0,
+            watchers_count: 5,
+            language: 'JavaScript',
+            license: { spdx_id: 'MIT' },
+            private: false,
+            fork: false,
+            created_at: '2025-01-01T00:00:00Z',
+            updated_at: '2026-12-20T00:00:00Z',
+            pushed_at: '2026-12-20T00:00:00Z',
+            default_branch: 'main',
+            size: 10,
+            topics: [],
+            homepage: null,
+            owner: { login: 'acme', avatar_url: null, type: 'Organization' },
+          }),
+      });
+    });
+
+    render(<App />);
+    const input = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(input, { target: { value: 'https://github.com/acme/m18-ui' } });
+    fireEvent.submit(input.closest('form'));
+
+    // Rate-limit ErrorScreen shows API Token Settings button + Navbar resets time
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /API Rate Limit Reached/i })).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText('GitHub API remaining quota')).toHaveTextContent(/0\/60/i);
+    fireEvent.click(screen.getByRole('button', { name: /API Token Settings/i }));
+    expect(screen.getByLabelText(/GitHub Personal Access Token/i)).toBeInTheDocument();
+
+    // Saving a PAT clears stale 0/60 quota pill immediately
+    fireEvent.change(screen.getByLabelText(/GitHub Personal Access Token/i), { target: { value: 'ghp_test_token_123' } });
+    fireEvent.submit(screen.getByLabelText(/GitHub Personal Access Token/i).closest('form'));
+    await waitFor(() => {
+      expect(screen.queryByLabelText('GitHub API remaining quota')).not.toBeInTheDocument();
+    });
+
+    // Launching hang_and_abort scan then clicking Logo (onReset) aborts in-flight fetch cleanly
+    callPhase = 'hang_and_abort';
+    fireEvent.click(screen.getByRole('button', { name: /Try Another Repo/i }));
+    const inputHang = await screen.findByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(inputHang, { target: { value: 'https://github.com/acme/hang-repo' } });
+    fireEvent.submit(inputHang.closest('form'));
+
+    await waitFor(() => {
+      expect(capturedRepoSignal).not.toBeNull();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /RepoMedic Dashboard/i }));
+    expect(capturedRepoSignal.aborted).toBe(true);
+    void resolveDeferredRepo;
+
+    // Dashboard renders API Budget summary cleanly + CommitActivity skipped state
+    callPhase = 'ok_after_pat';
+    const inputOk = await screen.findByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(inputOk, { target: { value: 'https://github.com/acme/m18-ui' } });
+    fireEvent.submit(inputOk.closest('form'));
+
+    await waitFor(
+      () => {
+        expect(screen.getByLabelText('Initial scan API budget summary')).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
+    expect(screen.getByLabelText('Initial scan API budget summary')).toHaveTextContent(/7\/8 GitHub calls/i);
+
+    // Budget-skipped CommitActivity displays distinct skipped state and Retry Commit Stats
+    const retryFn = vi.fn();
+    render(
+      <CommitActivity
+        commitActivity={[]}
+        commitActivityStatus="unavailable"
+        commitActivityDetail="unavailable"
+        commitActivitySkipReason="budget_exhausted"
+        onRetry={retryFn}
+      />
+    );
+    expect(screen.getByText('Budget Skipped')).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole('button', { name: /Retry Commit Stats/i }).at(-1));
+    expect(retryFn).toHaveBeenCalledTimes(1);
+  }, 15000);
+
+  it('MaintenancePanel and CommitActivity automatically re-enable retry buttons when rate-limit resetAtMs expires', async () => {
+    vi.useFakeTimers();
+    const baseNow = Date.UTC(2026, 11, 27, 0, 0, 0);
+    vi.setSystemTime(baseNow);
+    const resetSec = Math.floor((baseNow + 5000) / 1000);
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      headers: {
+        get: (k) => {
+          const l = k.toLowerCase();
+          if (l === 'x-ratelimit-limit') return '60';
+          if (l === 'x-ratelimit-remaining') return '0';
+          if (l === 'x-ratelimit-reset') return String(resetSec);
+          return null;
+        },
+      },
+      json: () => Promise.resolve({ message: 'API rate limit exceeded' }),
+    });
+
+    await expect(fetchCommitActivity('acme', 'expiry-test')).rejects.toMatchObject({ code: 'rate_limit' });
+
+    render(
+      <>
+        <MaintenancePanel
+          maintenanceMetrics={{
+            detailsStatus: 'not_requested',
+            contributorConcentration: {
+              lifetime: { status: 'unavailable', reason: 'contributors_unavailable' },
+              recentSample: { status: 'unavailable', reason: 'commits_unavailable' },
+            },
+            issueFirstResponseLatency: { status: 'unavailable', reason: 'requires_per_item_comment_fetches' },
+            prFirstResponseLatency: { status: 'unavailable', reason: 'requires_per_item_comment_fetches' },
+          }}
+          onFetchDetails={vi.fn()}
+        />
+        <CommitActivity
+          commitActivity={[]}
+          commitActivityStatus="unavailable"
+          commitActivityDetail="computing_202"
+          onRetry={vi.fn()}
+        />
+      </>
+    );
+
+    const maintBtn = screen.getByRole('button', { name: /Fetch Maintenance Metrics/i });
+    const commitBtn = screen.getByRole('button', { name: /Retry Commit Stats/i });
+    expect(maintBtn).toBeDisabled();
+    expect(commitBtn).toBeDisabled();
+
+    // Advancing timers past resetAtMs must unlock both buttons automatically with no interaction
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+
+    expect(maintBtn).toBeEnabled();
+    expect(commitBtn).toBeEnabled();
+  });
+
+  it('prevents duplicate simultaneous Commit Activity retries and aborts in-flight retry on Reset', async () => {
+    const sha = 'b'.repeat(40);
+    let activityCalls = 0;
+    let activityAbortSignal = null;
+    let rejectActivityFetch = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init = {}) => {
+      const target = typeof url === 'string' ? url : url.url;
+      if (target.startsWith('https://api.securityscorecards.dev/')) {
+        return Promise.resolve({ ok: false, status: 404, headers: { get: () => null }, text: () => Promise.resolve('{}'), json: () => Promise.resolve({}) });
+      }
+      if (target.endsWith('/stats/commit_activity')) {
+        activityCalls += 1;
+        if (activityCalls === 1) {
+          return Promise.resolve({ ok: true, status: 202, headers: { get: () => null }, json: () => Promise.resolve({}) });
+        }
+        activityAbortSignal = init?.signal || null;
+        return new Promise((_resolve, reject) => {
+          rejectActivityFetch = reject;
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      if (target.endsWith('/languages')) return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve({ JavaScript: 100 }) });
+      if (target.includes('/contributors')) return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve([]) });
+      if (target.includes('/commits')) return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve([{ sha, author: { login: 'alice' } }]) });
+      if (target.endsWith('/readme')) return Promise.resolve({ ok: false, status: 404, headers: { get: () => null }, json: () => Promise.resolve({}) });
+      if (target.includes('/git/trees/')) return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve({ truncated: false, tree: [] }) });
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: () =>
+          Promise.resolve({
+            full_name: 'acme/commit-retry',
+            html_url: 'https://github.com/acme/commit-retry',
+            description: 'Commit retry guard test.',
+            stargazers_count: 1,
+            forks_count: 0,
+            open_issues_count: 0,
+            watchers_count: 1,
+            language: 'JavaScript',
+            license: { spdx_id: 'MIT' },
+            private: false,
+            fork: false,
+            created_at: '2025-01-01T00:00:00Z',
+            updated_at: '2026-12-20T00:00:00Z',
+            pushed_at: '2026-12-20T00:00:00Z',
+            default_branch: 'main',
+            size: 5,
+            topics: [],
+            homepage: null,
+            owner: { login: 'acme', avatar_url: null, type: 'Organization' },
+          }),
+      });
+    });
+
+    render(<App />);
+    const input = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(input, { target: { value: 'https://github.com/acme/commit-retry' } });
+    fireEvent.submit(input.closest('form'));
+
+    const retryBtn = await screen.findByRole('button', { name: /Retry Commit Stats/i }, { timeout: 6000 });
+    expect(activityCalls).toBe(1);
+
+    // Rapid same-tick double click must issue only ONE manual retry request
+    fireEvent.click(retryBtn);
+    fireEvent.click(retryBtn);
+    expect(activityCalls).toBe(2);
+    expect(activityAbortSignal).not.toBeNull();
+    expect(activityAbortSignal.aborted).toBe(false);
+
+    // Reset must abort in-flight retry immediately
+    fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+    expect(activityAbortSignal.aborted).toBe(true);
+    void rejectActivityFetch;
+  }, 15000);
 });

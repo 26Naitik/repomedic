@@ -126,6 +126,17 @@ function KnowledgeGraphFallback() {
   );
 }
 
+function formatSkippedEndpoint(path) {
+  if (typeof path !== "string") return "endpoint";
+  if (path.includes("/git/trees/")) return "file tree";
+  if (path.endsWith("/readme")) return "README";
+  if (path.endsWith("/languages")) return "languages";
+  if (path.endsWith("/stats/commit_activity")) return "commit stats";
+  if (path.includes("/contributors")) return "contributors";
+  if (path.includes("/commits")) return "recent commits";
+  return path;
+}
+
 export default function Dashboard({
   data,
   isPrivate = false,
@@ -264,21 +275,91 @@ export default function Dashboard({
           </div>
         </motion.div>
 
-        {/* Live GitHub metadata badge */}
+        {/* Live GitHub metadata + API request budget strip */}
         <motion.div
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.15 }}
           style={{
-            display: "inline-flex", alignItems: "center", gap: 8,
-            padding: "7px 16px", borderRadius: 100,
-            background: "var(--purple-bg)",
-            border: "1px solid var(--purple-border)",
-            marginBottom: 20, fontSize: 12, color: "var(--purple-light)", fontWeight: 600,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 10,
+            marginBottom: 20,
           }}
         >
-          <span style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--status-success)", display: "inline-block" }} />
-          Live GitHub API metadata · Unmeasured diagnostics explicitly marked
+          <div
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 8,
+              padding: "7px 16px",
+              borderRadius: 100,
+              background: "var(--purple-bg)",
+              border: "1px solid var(--purple-border)",
+              fontSize: 12,
+              color: "var(--purple-light)",
+              fontWeight: 600,
+              maxWidth: "100%",
+            }}
+          >
+            <span style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--status-success)", display: "inline-block", flexShrink: 0 }} />
+            <span>Live GitHub API metadata · Unmeasured diagnostics explicitly marked</span>
+          </div>
+
+          {data.requestBudget && (
+            <div
+              aria-label="Initial scan API budget summary"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+                padding: "6px 14px",
+                borderRadius: 100,
+                background:
+                  data.requestBudget.quotaExhausted || data.requestBudget.skippedCount > 0
+                    ? "rgba(240,168,66,0.1)"
+                    : "var(--bg-surface)",
+                border:
+                  data.requestBudget.quotaExhausted || data.requestBudget.skippedCount > 0
+                    ? "1px solid rgba(240,168,66,0.3)"
+                    : "1px solid var(--border)",
+                fontSize: 11.5,
+                fontFamily: "var(--font-mono)",
+                color:
+                  data.requestBudget.quotaExhausted || data.requestBudget.skippedCount > 0
+                    ? "var(--status-warning)"
+                    : "var(--text-secondary)",
+                maxWidth: "100%",
+              }}
+            >
+              <span>
+                API Budget: {data.requestBudget.used}/{data.requestBudget.limit} GitHub calls
+              </span>
+              {data.requestBudget.cacheHits304 > 0 && (
+                <span style={{ color: "var(--status-success)" }}>
+                  · {data.requestBudget.cacheHits304} 304 cache hits
+                </span>
+              )}
+              {data.requestBudget.skippedCount > 0 && (
+                <span>
+                  · {data.requestBudget.skippedCount} skipped (
+                  {data.requestBudget.quotaExhausted ? "rate limit" : "budget cap"}:{" "}
+                  {Array.isArray(data.requestBudget.skippedPaths)
+                    ? data.requestBudget.skippedPaths
+                        .map((item) => formatSkippedEndpoint(item.path))
+                        .join(", ")
+                    : "optional calls"}
+                  )
+                </span>
+              )}
+              <span style={{ color: "var(--text-muted)", fontFamily: "var(--font-sans)" }}>
+                · OSV/Scorecard: 0 GitHub quota
+              </span>
+            </div>
+          )}
         </motion.div>
 
         {/* Sections */}
@@ -291,6 +372,7 @@ export default function Dashboard({
             commitActivity={data.commitActivity}
             commitActivityStatus={data.commitActivityStatus}
             commitActivityDetail={data.commitActivityDetail}
+            commitActivitySkipReason={data.commitActivitySkipReason}
             onRetry={onRetryCommitActivity}
             retrying={commitRetryState?.loading}
             retryMessage={commitRetryState?.message}
