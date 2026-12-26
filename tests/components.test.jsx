@@ -10,6 +10,7 @@ import ScorePanel from '../src/components/ScorePanel.jsx';
 import CommitActivity from '../src/components/CommitActivity.jsx';
 import ErrorScreen from '../src/components/ErrorScreen.jsx';
 import Navbar from '../src/components/Navbar.jsx';
+import ExplainPlanPanel from '../src/components/ExplainPlanPanel.jsx';
 import { clearEtagCache, clearStoredPat, fetchCommitActivity, resetLatestRateLimit } from '../src/services/githubApi.js';
 import { clearOsvCache } from '../src/services/osvApi.js';
 import { clearScorecardCache } from '../src/services/scorecardApi.js';
@@ -2135,4 +2136,104 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     expect(activityAbortSignal.aborted).toBe(true);
     void rejectActivityFetch;
   }, 15000);
+
+  it('ExplainPlanPanel enforces private-repo guard, renders AI_HYPOTHESIS badge, mode selector, and inspectable evidence chips', () => {
+    const onGenerate = vi.fn();
+
+    const { rerender } = render(
+      <ExplainPlanPanel
+        repoName="acme/private-repo"
+        isPrivate={true}
+        onGenerateExplain={onGenerate}
+      />
+    );
+    expect(screen.getByTestId('ai-hypothesis-badge')).toHaveTextContent('AI_HYPOTHESIS');
+    expect(screen.getByText(/disabled for private repositories/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Explain & Plan/i })).not.toBeInTheDocument();
+
+    const explainState = {
+      status: 'ready',
+      mode: 'fast',
+      error: null,
+      data: {
+        modelId: 'gemini-test-model',
+        mode: 'fast',
+        resolvedCommitSha: 'abcdef1234567890',
+        cached: false,
+        evidenceItems: [
+          {
+            id: 'vuln_1',
+            category: 'vulnerability',
+            label: 'GHSA-1111-2222-3333 (HIGH)',
+            summary: 'Advisory in express@4.17.1 resolved in 4.19.2.',
+            evidenceLevel: 'VERIFIED',
+            relatedPaths: ['package-lock.json'],
+          },
+          {
+            id: 'score_health',
+            category: 'score',
+            label: 'Health Score (v2.0)',
+            summary: 'Health score 72/100 (coverage=100%).',
+            evidenceLevel: 'STATIC',
+            relatedPaths: [],
+          },
+        ],
+        explanation: {
+          summary: 'Grounded summary highlighting express vulnerability.',
+          topRisks: [
+            {
+              title: 'Outdated express dependency',
+              severity: 'high',
+              category: 'security',
+              explanation: 'Upgrade express to remediate advisory.',
+              evidenceIds: ['vuln_1'],
+            },
+          ],
+          remediationPlan: [
+            {
+              priority: 1,
+              action: 'Bump express to 4.19.2',
+              rationale: 'Eliminates verified advisory.',
+              effort: 'low',
+              category: 'security',
+              evidenceIds: ['vuln_1'],
+            },
+          ],
+          verificationChecklist: [
+            {
+              check: 'Re-run OSV scan after upgrading express',
+              evidenceIds: ['score_health'],
+            },
+          ],
+          evidenceLevel: 'AI_HYPOTHESIS',
+          fallbackUsed: false,
+          fallbackReason: null,
+          droppedItemsCount: 0,
+        },
+      },
+    };
+
+    rerender(
+      <ExplainPlanPanel
+        repoName="acme/public-repo"
+        isPrivate={false}
+        explainState={explainState}
+        onGenerateExplain={onGenerate}
+      />
+    );
+
+    expect(screen.getByText('Grounded summary highlighting express vulnerability.')).toBeInTheDocument();
+    expect(screen.getByText(/model=gemini-test-model/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'reasoning' }));
+    fireEvent.click(screen.getByRole('button', { name: /Explain \(reasoning\)/i }));
+    expect(onGenerate).toHaveBeenCalledWith('reasoning');
+
+    // Clicking an evidence chip displays its grounded evidence record drawer
+    const vulnChips = screen.getAllByRole('button', { name: /vuln_1/i });
+    fireEvent.click(vulnChips[0]);
+    expect(screen.getByTestId('selected-evidence-detail')).toHaveTextContent(
+      'Advisory in express@4.17.1 resolved in 4.19.2.'
+    );
+  });
 });

@@ -1,0 +1,537 @@
+import { Redis } from "@upstash/redis";
+import { Ratelimit } from "@upstash/ratelimit";
+
+export const MICRODOLLARS_PER_USD = 1_000_000;
+export const DEFAULT_DAILY_BUDGET_USD = 2;
+export const DEFAULT_CACHE_TTL_SECONDS = 86_400; // 24 hours
+export const BUDGET_KEY_TTL_SECONDS = 172_800; // 48 hours
+export const BUDGET_ALERT_THRESHOLD_RATIO = 0.8;
+
+export interface RedisLike {
+  get<T = unknown>(key: string): Promise<T | null>;
+  set(key: string, value: unknown, options?: { ex?: number }): Promise<unknown>;
+  del(...keys: string[]): Promise<number>;
+  incrby(key: string, increment: number): Promise<number>;
+  expire(key: string, seconds: number): Promise<number>;
+  eval(script: string, keys: string[], args: Array<string | number>): Promise<unknown>;
+  mget<T = unknown[]>(...keys: string[]): Promise<T>;
+}
+
+export interface RateLimiterLike {
+  limit(identifier: string): Promise<{
+    success: boolean;
+    limit: number;
+    remaining: number;
+    reset: number;
+  }>;
+}
+
+/**
+ * Atomic Lua reservation script (integer microdollars).
+ * KEYS[1] = spend key (`llm:budget:spend:<date>`)
+ * ARGV[1] = reserveMicrodollars (> 0)
+ * ARGV[2] = dailyCapMicrodollars (> 0)
+ * ARGV[3] = ttlSeconds
+ * Returns [allowed (1|0), resultingMicrodollars, capMicrodollars]
+ */
+export const RESERVE_BUDGET_LUA = `
+local current = tonumber(redis.call("GET", KEYS[1]) or "0")
+local reserve = tonumber(ARGV[1])
+local cap = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+if (current + reserve) > cap then
+  return {0, current, cap}
+end
+local nextVal = redis.call("INCRBY", KEYS[1], reserve)
+if ttl and ttl > 0 then
+  local existingTtl = redis.call("TTL", KEYS[1])
+  if existingTtl < 0 then
+    redis.call("EXPIRE", KEYS[1], ttl)
+  end
+end
+return {1, nextVal, cap}
+`;
+
+/**
+ * Atomic Lua reconciliation script (integer microdollars).
+ * Adjusts spent counter by (actualMicrodollars - reservedMicrodollars), clamping >= 0,
+ * and increments telemetry counters + checks 80% alert threshold once per UTC day.
+ * KEYS: [1]=spendKey, [2]=requestsKey, [3]=inputTokensKey, [4]=outputTokensKey, [5]=alertKey
+ * ARGV: [1]=reservedMicrodollars, [2]=actualMicrodollars, [3]=inputTokens, [4]=outputTokens, [5]=alertThresholdMicrodollars, [6]=ttlSeconds
+ * Returns [newSpendMicrodollars, alertNewlyTriggered (1|0)]
+ */
+export const RECONCILE_BUDGET_LUA = `
+local current = tonumber(redis.call("GET", KEYS[1]) or "0")
+local reserved = tonumber(ARGV[1])
+local actual = tonumber(ARGV[2])
+local inTok = tonumber(ARGV[3])
+local outTok = tonumber(ARGV[4])
+local alertThreshold = tonumber(ARGV[5])
+local ttl = tonumber(ARGV[6])
+local nextSpend = current - reserved + actual
+if nextSpend < 0 then
+  nextSpend = 0
+end
+redis.call("SET", KEYS[1], tostring(nextSpend), "EX", ttl)
+redis.call("INCRBY", KEYS[2], 1)
+if inTok > 0 then redis.call("INCRBY", KEYS[3], inTok) end
+if outTok > 0 then redis.call("INCRBY", KEYS[4], outTok) end
+if ttl > 0 then
+  redis.call("EXPIRE", KEYS[2], ttl)
+  redis.call("EXPIRE", KEYS[3], ttl)
+  redis.call("EXPIRE", KEYS[4], ttl)
+end
+local alertTriggered = 0
+if alertThreshold > 0 and nextSpend >= alertThreshold then
+  local wasSet = redis.call("SETNX", KEYS[5], "1")
+  if wasSet == 1 then
+    if ttl > 0 then redis.call("EXPIRE", KEYS[5], ttl) end
+    alertTriggered = 1
+  end
+end
+return {nextSpend, alertTriggered}
+`;
+
+/**
+ * Deterministic in-memory Redis implementation supporting atomic `eval` for the
+ * budget Lua scripts above. Used exclusively by offline tests and local dev when injected.
+ */
+/**
+ * Atomic Lua rollback script when an upstream LLM call fails before completion.
+ * Subtracts up to `reserved` without letting spend drop below zero.
+ */
+export const RELEASE_BUDGET_LUA = `
+local current = tonumber(redis.call("GET", KEYS[1]) or "0")
+local release = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local nextSpend = current - release
+if nextSpend < 0 then
+  nextSpend = 0
+end
+redis.call("SET", KEYS[1], tostring(nextSpend), "EX", ttl)
+return nextSpend
+`;
+
+export class InMemoryRedisStore implements RedisLike {
+  private readonly store = new Map<string, { value: string; expiresAtMs: number | null }>();
+  private readonly nowFn: () => number;
+
+  constructor(nowFn: () => number = () => Date.now()) {
+    this.nowFn = nowFn;
+  }
+
+  private getEntry(key: string): string | null {
+    const entry = this.store.get(key);
+    if (!entry) return null;
+    if (entry.expiresAtMs !== null && entry.expiresAtMs <= this.nowFn()) {
+      this.store.delete(key);
+      return null;
+    }
+    return entry.value;
+  }
+
+  async get<T = unknown>(key: string): Promise<T | null> {
+    const raw = this.getEntry(key);
+    if (raw === null) return null;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return raw as unknown as T;
+    }
+  }
+
+  async set(key: string, value: unknown, options?: { ex?: number }): Promise<string> {
+    const serialized = typeof value === "string" ? value : JSON.stringify(value);
+    const expiresAtMs =
+      typeof options?.ex === "number" && options.ex > 0
+        ? this.nowFn() + options.ex * 1000
+        : null;
+    this.store.set(key, { value: serialized, expiresAtMs });
+    return "OK";
+  }
+
+  async del(...keys: string[]): Promise<number> {
+    let removed = 0;
+    for (const k of keys) {
+      if (this.store.delete(k)) removed += 1;
+    }
+    return removed;
+  }
+
+  async incrby(key: string, increment: number): Promise<number> {
+    const existing = this.getEntry(key);
+    const current = existing !== null ? Number.parseInt(existing, 10) || 0 : 0;
+    const next = current + Math.trunc(increment);
+    const prevExpiry = this.store.get(key)?.expiresAtMs ?? null;
+    this.store.set(key, { value: String(next), expiresAtMs: prevExpiry });
+    return next;
+  }
+
+  async expire(key: string, seconds: number): Promise<number> {
+    const raw = this.getEntry(key);
+    if (raw === null) return 0;
+    this.store.set(key, { value: raw, expiresAtMs: this.nowFn() + seconds * 1000 });
+    return 1;
+  }
+
+  async mget<T = unknown[]>(...keys: string[]): Promise<T> {
+    const out = await Promise.all(keys.map((k) => this.get(k)));
+    return out as unknown as T;
+  }
+
+  async eval(script: string, keys: string[], args: Array<string | number>): Promise<unknown> {
+    if (script.includes("local release = tonumber") && keys.length === 1) {
+      const spendKey = keys[0];
+      const release = Number(args[0]) || 0;
+      const ttl = Number(args[1]) || 0;
+      const current = Number(this.getEntry(spendKey) ?? "0") || 0;
+      const nextSpend = Math.max(0, Math.trunc(current - release));
+      await this.set(spendKey, String(nextSpend), ttl > 0 ? { ex: ttl } : undefined);
+      return nextSpend;
+    }
+
+    if (script.includes("ARGV[2]") && keys.length === 1) {
+      const spendKey = keys[0];
+      const reserve = Number(args[0]) || 0;
+      const cap = Number(args[1]) || 0;
+      const ttl = Number(args[2]) || 0;
+      const current = Number(this.getEntry(spendKey) ?? "0") || 0;
+      if (current + reserve > cap) {
+        return [0, current, cap];
+      }
+      const nextVal = current + Math.trunc(reserve);
+      const existingExpiry = this.store.get(spendKey)?.expiresAtMs ?? null;
+      const expiresAtMs =
+        existingExpiry ?? (ttl > 0 ? this.nowFn() + ttl * 1000 : null);
+      this.store.set(spendKey, { value: String(nextVal), expiresAtMs });
+      return [1, nextVal, cap];
+    }
+
+    if (keys.length === 5) {
+      const [spendKey, reqKey, inKey, outKey, alertKey] = keys;
+      const reserved = Number(args[0]) || 0;
+      const actual = Number(args[1]) || 0;
+      const inTok = Number(args[2]) || 0;
+      const outTok = Number(args[3]) || 0;
+      const alertThreshold = Number(args[4]) || 0;
+      const ttl = Number(args[5]) || 0;
+
+      const current = Number(this.getEntry(spendKey) ?? "0") || 0;
+      const nextSpend = Math.max(0, Math.trunc(current - reserved + actual));
+      await this.set(spendKey, String(nextSpend), ttl > 0 ? { ex: ttl } : undefined);
+      await this.incrby(reqKey, 1);
+      if (inTok > 0) await this.incrby(inKey, inTok);
+      if (outTok > 0) await this.incrby(outKey, outTok);
+      if (ttl > 0) {
+        await this.expire(reqKey, ttl);
+        await this.expire(inKey, ttl);
+        await this.expire(outKey, ttl);
+      }
+      let alertTriggered = 0;
+      if (alertThreshold > 0 && nextSpend >= alertThreshold && this.getEntry(alertKey) === null) {
+        await this.set(alertKey, "1", ttl > 0 ? { ex: ttl } : undefined);
+        alertTriggered = 1;
+      }
+      return [nextSpend, alertTriggered];
+    }
+
+    throw new Error("Unsupported Lua script in InMemoryRedisStore");
+  }
+}
+
+export class InMemorySlidingWindowLimiter implements RateLimiterLike {
+  private readonly hits = new Map<string, number[]>();
+  private readonly maxRequests: number;
+  private readonly windowMs: number;
+  private readonly nowFn: () => number;
+
+  constructor(maxRequests = 10, windowMs = 60_000, nowFn: () => number = () => Date.now()) {
+    this.maxRequests = maxRequests;
+    this.windowMs = windowMs;
+    this.nowFn = nowFn;
+  }
+
+  async limit(identifier: string) {
+    const now = this.nowFn();
+    const cutoff = now - this.windowMs;
+    const recent = (this.hits.get(identifier) || []).filter((ts) => ts > cutoff);
+    if (recent.length >= this.maxRequests) {
+      const oldest = recent[0] ?? now;
+      this.hits.set(identifier, recent);
+      return {
+        success: false,
+        limit: this.maxRequests,
+        remaining: 0,
+        reset: oldest + this.windowMs,
+      };
+    }
+    recent.push(now);
+    this.hits.set(identifier, recent);
+    return {
+      success: true,
+      limit: this.maxRequests,
+      remaining: Math.max(0, this.maxRequests - recent.length),
+      reset: now + this.windowMs,
+    };
+  }
+}
+
+export function isKillSwitchEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  const raw = (env.LLM_KILL_SWITCH || "").trim().toLowerCase();
+  return raw === "true" || raw === "1" || raw === "yes";
+}
+
+export function parseDailyBudgetUsd(env: Record<string, string | undefined> = process.env): number {
+  const raw = Number(env.LLM_DAILY_BUDGET_USD);
+  if (Number.isFinite(raw) && raw > 0) {
+    return raw;
+  }
+  return DEFAULT_DAILY_BUDGET_USD;
+}
+
+export function usdToMicrodollars(usd: number): number {
+  if (!Number.isFinite(usd) || usd <= 0) return 0;
+  return Math.round(usd * MICRODOLLARS_PER_USD);
+}
+
+export function microdollarsToUsd(microdollars: number): number {
+  if (!Number.isFinite(microdollars)) return 0;
+  return Number((microdollars / MICRODOLLARS_PER_USD).toFixed(6));
+}
+
+export function getUtcDateKey(nowMs = Date.now()): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+export function budgetKeysForDate(dateKey: string) {
+  return {
+    spendKey: `llm:budget:spend:${dateKey}`,
+    requestsKey: `llm:usage:requests:${dateKey}`,
+    cacheHitsKey: `llm:usage:cache_hits:${dateKey}`,
+    inputTokensKey: `llm:usage:input_tokens:${dateKey}`,
+    outputTokensKey: `llm:usage:output_tokens:${dateKey}`,
+    alertKey: `llm:budget:alert80:${dateKey}`,
+  };
+}
+
+export function isRedisConfigured(env: Record<string, string | undefined> = process.env): boolean {
+  return Boolean(
+    typeof env.UPSTASH_REDIS_REST_URL === "string" &&
+      env.UPSTASH_REDIS_REST_URL.trim() &&
+      typeof env.UPSTASH_REDIS_REST_TOKEN === "string" &&
+      env.UPSTASH_REDIS_REST_TOKEN.trim()
+  );
+}
+
+export function createUpstashProtection(
+  env: Record<string, string | undefined> = process.env
+): { redis: RedisLike; ratelimit: RateLimiterLike } | null {
+  if (!isRedisConfigured(env)) return null;
+  const redis = new Redis({
+    url: env.UPSTASH_REDIS_REST_URL!.trim(),
+    token: env.UPSTASH_REDIS_REST_TOKEN!.trim(),
+  });
+  const ratelimit = new Ratelimit({
+    redis,
+    limiter: Ratelimit.slidingWindow(10, "1 m"),
+    prefix: "repomedic:rl:explain",
+  });
+  return {
+    redis: redis as unknown as RedisLike,
+    ratelimit,
+  };
+}
+
+export async function getCachedExplain<T>(
+  redis: RedisLike,
+  cacheKey: string
+): Promise<T | null> {
+  const cached = await redis.get<T>(cacheKey);
+  return cached ?? null;
+}
+
+export async function setCachedExplain(
+  redis: RedisLike,
+  cacheKey: string,
+  payload: unknown,
+  ttlSeconds = DEFAULT_CACHE_TTL_SECONDS
+): Promise<void> {
+  await redis.set(cacheKey, payload, { ex: ttlSeconds });
+}
+
+export async function recordCacheHit(
+  redis: RedisLike,
+  dateKey = getUtcDateKey()
+): Promise<void> {
+  const { cacheHitsKey } = budgetKeysForDate(dateKey);
+  await redis.incrby(cacheHitsKey, 1);
+  await redis.expire(cacheHitsKey, BUDGET_KEY_TTL_SECONDS);
+}
+
+export async function reserveDailyBudget(
+  redis: RedisLike,
+  options: {
+    reserveMicrodollars: number;
+    dailyBudgetUsd: number;
+    dateKey?: string;
+  }
+): Promise<{
+  allowed: boolean;
+  resultingMicrodollars: number;
+  capMicrodollars: number;
+  dateKey: string;
+}> {
+  const dateKey = options.dateKey || getUtcDateKey();
+  const { spendKey } = budgetKeysForDate(dateKey);
+  const reserveMicrodollars = Math.max(1, Math.trunc(options.reserveMicrodollars));
+  const capMicrodollars = Math.max(0, usdToMicrodollars(options.dailyBudgetUsd));
+
+  const rawResult = (await redis.eval(
+    RESERVE_BUDGET_LUA,
+    [spendKey],
+    [reserveMicrodollars, capMicrodollars, BUDGET_KEY_TTL_SECONDS]
+  )) as [number, number, number];
+
+  return {
+    allowed: Number(rawResult?.[0]) === 1,
+    resultingMicrodollars: Number(rawResult?.[1]) || 0,
+    capMicrodollars: Number(rawResult?.[2]) || capMicrodollars,
+    dateKey,
+  };
+}
+
+export async function reconcileDailyBudget(
+  redis: RedisLike,
+  options: {
+    reservedMicrodollars: number;
+    actualMicrodollars: number;
+    inputTokens: number;
+    outputTokens: number;
+    dailyBudgetUsd: number;
+    dateKey?: string;
+  }
+): Promise<{
+  spentMicrodollars: number;
+  alertTriggered80Pct: boolean;
+  dateKey: string;
+}> {
+  const dateKey = options.dateKey || getUtcDateKey();
+  const keys = budgetKeysForDate(dateKey);
+  const capMicrodollars = usdToMicrodollars(options.dailyBudgetUsd);
+  const alertThreshold = Math.floor(capMicrodollars * BUDGET_ALERT_THRESHOLD_RATIO);
+
+  const rawResult = (await redis.eval(
+    RECONCILE_BUDGET_LUA,
+    [
+      keys.spendKey,
+      keys.requestsKey,
+      keys.inputTokensKey,
+      keys.outputTokensKey,
+      keys.alertKey,
+    ],
+    [
+      Math.max(0, Math.trunc(options.reservedMicrodollars)),
+      Math.max(0, Math.trunc(options.actualMicrodollars)),
+      Math.max(0, Math.trunc(options.inputTokens)),
+      Math.max(0, Math.trunc(options.outputTokens)),
+      alertThreshold,
+      BUDGET_KEY_TTL_SECONDS,
+    ]
+  )) as [number, number];
+
+  return {
+    spentMicrodollars: Number(rawResult?.[0]) || 0,
+    alertTriggered80Pct: Number(rawResult?.[1]) === 1,
+    dateKey,
+  };
+}
+
+export async function releaseReservedBudgetOnError(
+  redis: RedisLike,
+  options: {
+    reservedMicrodollars: number;
+    dateKey?: string;
+    dailyBudgetUsd: number;
+  }
+): Promise<void> {
+  const dateKey = options.dateKey || getUtcDateKey();
+  const { spendKey } = budgetKeysForDate(dateKey);
+  const reserved = Math.max(0, Math.trunc(options.reservedMicrodollars));
+  if (reserved === 0) return;
+
+  await redis.eval(
+    RELEASE_BUDGET_LUA,
+    [spendKey],
+    [reserved, BUDGET_KEY_TTL_SECONDS]
+  );
+}
+
+export interface DailyUsageReport {
+  date: string;
+  spentMicrodollars: number;
+  spentUsd: number;
+  dailyBudgetUsd: number;
+  dailyBudgetMicrodollars: number;
+  remainingUsd: number;
+  utilizationPct: number;
+  alertThresholdPct: number;
+  alertTriggered80Pct: boolean;
+  llmRequestsCount: number;
+  cacheHitsCount: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export async function getDailyUsageReport(
+  redis: RedisLike,
+  options: { dateKey?: string; dailyBudgetUsd?: number } = {}
+): Promise<DailyUsageReport> {
+  const date = options.dateKey || getUtcDateKey();
+  const dailyBudgetUsd = options.dailyBudgetUsd ?? DEFAULT_DAILY_BUDGET_USD;
+  const dailyBudgetMicrodollars = usdToMicrodollars(dailyBudgetUsd);
+  const keys = budgetKeysForDate(date);
+
+  const values = await redis.mget<Array<string | number | null>>(
+    keys.spendKey,
+    keys.requestsKey,
+    keys.cacheHitsKey,
+    keys.inputTokensKey,
+    keys.outputTokensKey,
+    keys.alertKey
+  );
+
+  const toInt = (val: string | number | null | undefined) => {
+    const parsed = Number(val ?? 0);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0;
+  };
+
+  const spentMicrodollars = toInt(values?.[0]);
+  const llmRequestsCount = toInt(values?.[1]);
+  const cacheHitsCount = toInt(values?.[2]);
+  const inputTokens = toInt(values?.[3]);
+  const outputTokens = toInt(values?.[4]);
+  const alertKeyPresent = toInt(values?.[5]) === 1;
+
+  const utilizationPct =
+    dailyBudgetMicrodollars > 0
+      ? Number(((spentMicrodollars / dailyBudgetMicrodollars) * 100).toFixed(2))
+      : 0;
+  const remainingMicrodollars = Math.max(0, dailyBudgetMicrodollars - spentMicrodollars);
+
+  return {
+    date,
+    spentMicrodollars,
+    spentUsd: microdollarsToUsd(spentMicrodollars),
+    dailyBudgetUsd,
+    dailyBudgetMicrodollars,
+    remainingUsd: microdollarsToUsd(remainingMicrodollars),
+    utilizationPct,
+    alertThresholdPct: BUDGET_ALERT_THRESHOLD_RATIO * 100,
+    alertTriggered80Pct:
+      alertKeyPresent || utilizationPct >= BUDGET_ALERT_THRESHOLD_RATIO * 100,
+    llmRequestsCount,
+    cacheHitsCount,
+    inputTokens,
+    outputTokens,
+  };
+}

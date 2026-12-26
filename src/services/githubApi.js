@@ -481,12 +481,14 @@ async function ghFetchDetailed(path, options = {}) {
     throw abortErr;
   }
 
-  const storedPat = getStoredPatInfo().token;
-  const envToken = import.meta?.env?.VITE_GITHUB_TOKEN;
-  const rawToken = storedPat || envToken;
+  const hasExplicitAuth = Object.prototype.hasOwnProperty.call(options, "authToken");
+  const rawToken = hasExplicitAuth
+    ? options.authToken
+    : getStoredPatInfo().token || import.meta?.env?.VITE_GITHUB_TOKEN;
   const token = typeof rawToken === "string" ? rawToken.trim() : "";
   const hasAuth = Boolean(token);
-  const cacheable = options.cacheable !== false;
+  const bypassCache = options.bypassEtagCache === true;
+  const cacheable = !bypassCache && options.cacheable !== false;
   const cacheKey = `${hasAuth ? "auth" : "anon"}:${path}`;
   const cachedEntry = cacheable ? readEtagCacheEntry(cacheKey) : null;
 
@@ -529,7 +531,9 @@ async function ghFetchDetailed(path, options = {}) {
 
     const rateLimit = extractRateLimit(res.headers, options.nowMs);
     observedRateLimit = rateLimit;
-    recordRateLimitSnapshot(rateLimit);
+    if (!options.skipRateLimitPublish) {
+      recordRateLimitSnapshot(rateLimit);
+    }
 
     if (rateLimit.remaining === 0) {
       options.budget?.markQuotaExhausted?.();
@@ -572,7 +576,7 @@ async function ghFetchDetailed(path, options = {}) {
       const code = classifyGitHubError(res.status, rawMsg, rateLimit);
       if (code === "rate_limit" || code === "secondary_rate_limit" || code === "rate_limit_unknown") {
         options.budget?.markQuotaExhausted?.();
-      } else if (res.status === 401 || res.status === 403 || res.status === 404) {
+      } else if (!bypassCache && (res.status === 401 || res.status === 403 || res.status === 404)) {
         // Preserve valid ETag entries on rate-limit 403s; evict only on auth/permission denial or 404
         etagCache.delete(cacheKey);
       }
@@ -596,7 +600,7 @@ async function ghFetchDetailed(path, options = {}) {
         data,
         link: readHeader(res.headers, "link"),
       });
-    } else if (options.shouldCacheData && !options.shouldCacheData(data)) {
+    } else if (!bypassCache && options.shouldCacheData && !options.shouldCacheData(data)) {
       etagCache.delete(cacheKey);
     }
 
@@ -644,13 +648,23 @@ export class GHError extends Error {
 export async function fetchCommitActivity(owner, repo, options = {}) {
   const path = `/repos/${owner}/${repo}/stats/commit_activity`;
   const repoKey = `${String(owner).toLowerCase()}/${String(repo).toLowerCase()}`;
-  const hasAuth = Boolean((getStoredPatInfo().token || import.meta?.env?.VITE_GITHUB_TOKEN || "").trim());
+  const hasExplicitAuth = Object.prototype.hasOwnProperty.call(options, "authToken");
+  const rawToken = hasExplicitAuth
+    ? options.authToken
+    : getStoredPatInfo().token || import.meta?.env?.VITE_GITHUB_TOKEN;
+  const hasAuth = Boolean(typeof rawToken === "string" && rawToken.trim());
   const defaultCacheable =
-    !knownPrivateRepos.has(repoKey) && (!hasAuth || knownPublicRepos.has(repoKey));
-  const cacheable = options.cacheable !== undefined ? Boolean(options.cacheable) : defaultCacheable;
+    !options.bypassEtagCache &&
+    !knownPrivateRepos.has(repoKey) &&
+    (!hasAuth || knownPublicRepos.has(repoKey));
+  const cacheable = options.bypassEtagCache
+    ? false
+    : options.cacheable !== undefined
+      ? Boolean(options.cacheable)
+      : defaultCacheable;
 
   const budget = isBudgetTracker(options.budget) ? options.budget : null;
-  if (budget && isRateLimitBlocked(latestRateLimit, options.nowMs)) {
+  if (budget && !options.skipRateLimitPublish && isRateLimitBlocked(latestRateLimit, options.nowMs)) {
     budget.markQuotaExhausted();
   }
   if (budget && !budget.tryConsume(path)) {
@@ -714,13 +728,20 @@ export async function analyzeRepo(owner, repo, options = {}) {
     );
   }
 
+  const sharedFetchOpts = {
+    ...(Object.prototype.hasOwnProperty.call(options, "authToken") ? { authToken: options.authToken } : {}),
+    ...(options.bypassEtagCache ? { bypassEtagCache: true } : {}),
+    ...(options.skipRateLimitPublish ? { skipRateLimitPublish: true } : {}),
+  };
+
   // Fetch core repository metadata first so 404/rate-limit/private checks avoid wasted sub-requests
   const infoRes = await ghFetchDetailed(repoPath, {
+    ...sharedFetchOpts,
     nowMs: options.nowMs,
     timeoutMs: options.timeoutMs,
     signal: options.signal,
     budget,
-    cacheable: true,
+    cacheable: !options.bypassEtagCache,
     shouldCacheData: (repoData) => isPlainObject(repoData) && repoData.private === false,
   });
   if (infoRes.status !== 200 || !isPlainObject(infoRes.data)) {
@@ -729,7 +750,15 @@ export async function analyzeRepo(owner, repo, options = {}) {
 
   const data = infoRes.data;
   recordRepoVisibility(owner, repo, data.private);
-  const allowSubCache = data.private === false;
+  if (options.rejectPrivate === true && data.private === true) {
+    throw new GHError(
+      403,
+      "Private repositories cannot be analyzed via server-side AI explanation.",
+      repoPath,
+      { code: "private_repo_unsupported", rateLimit: infoRes.rateLimit }
+    );
+  }
+  const allowSubCache = !options.bypassEtagCache && data.private === false;
 
   // Priority order ensures highest-signal diagnostics run first with bounded concurrency (3)
   const treePath = `/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`;
@@ -774,6 +803,7 @@ export async function analyzeRepo(owner, repo, options = {}) {
       }
       try {
         const value = await ghFetchDetailed(path, {
+          ...sharedFetchOpts,
           nowMs: options.nowMs,
           timeoutMs: options.timeoutMs,
           signal: options.signal,
@@ -856,6 +886,7 @@ export async function analyzeRepo(owner, repo, options = {}) {
         if (budget.tryConsume(lastPagePath)) {
           try {
             const lastRes = await ghFetchDetailed(lastPagePath, {
+              ...sharedFetchOpts,
               nowMs: options.nowMs,
               timeoutMs: options.timeoutMs,
               signal: options.signal,
@@ -1066,9 +1097,13 @@ export async function fetchMaintenanceDetails(owner, repo, options = {}) {
     : createRequestBudget(options.requestBudget ?? MAINTENANCE_REQUEST_BUDGET);
 
   const repoKey = `${String(owner).toLowerCase()}/${String(repo).toLowerCase()}`;
-  const hasAuth = Boolean((getStoredPatInfo().token || import.meta?.env?.VITE_GITHUB_TOKEN || "").trim());
+  const hasExplicitAuth = Object.prototype.hasOwnProperty.call(options, "authToken");
+  const rawToken = hasExplicitAuth
+    ? options.authToken
+    : getStoredPatInfo().token || import.meta?.env?.VITE_GITHUB_TOKEN;
+  const hasAuth = Boolean(typeof rawToken === "string" && rawToken.trim());
   const cacheable =
-    options.isPrivate === true
+    options.bypassEtagCache || options.isPrivate === true
       ? false
       : !knownPrivateRepos.has(repoKey) && (!hasAuth || knownPublicRepos.has(repoKey));
 
@@ -1123,7 +1158,8 @@ export async function fetchMaintenanceDetails(owner, repo, options = {}) {
     }
   };
 
-  if (isRateLimitBlocked(latestRateLimit, fetchedAtMs) || budget.isQuotaExhausted?.()) {
+  const checkGlobalRateLimit = !options.skipRateLimitPublish;
+  if ((checkGlobalRateLimit && isRateLimitBlocked(latestRateLimit, fetchedAtMs)) || budget.isQuotaExhausted?.()) {
     budget.markQuotaExhausted();
     fillRemaining(0, "rate_limit_exhausted");
     return {
@@ -1148,7 +1184,7 @@ export async function fetchMaintenanceDetails(owner, repo, options = {}) {
       continue;
     }
 
-    if (isRateLimitBlocked(latestRateLimit, fetchedAtMs) || budget.isQuotaExhausted?.()) {
+    if ((checkGlobalRateLimit && isRateLimitBlocked(latestRateLimit, fetchedAtMs)) || budget.isQuotaExhausted?.()) {
       budget.markQuotaExhausted();
       detailsError = "Stopped remaining maintenance requests after GitHub rate limit reached zero.";
       fillRemaining(i, "rate_limit_exhausted");
@@ -1170,6 +1206,9 @@ export async function fetchMaintenanceDetails(owner, repo, options = {}) {
 
     try {
       const res = await ghFetchDetailed(step.path, {
+        ...(Object.prototype.hasOwnProperty.call(options, "authToken") ? { authToken: options.authToken } : {}),
+        ...(options.bypassEtagCache ? { bypassEtagCache: true } : {}),
+        ...(options.skipRateLimitPublish ? { skipRateLimitPublish: true } : {}),
         nowMs: fetchedAtMs,
         timeoutMs: options.timeoutMs,
         budget,

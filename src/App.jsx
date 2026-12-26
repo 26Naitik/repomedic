@@ -26,6 +26,7 @@ import {
   listRepoSnapshots,
   saveHistorySnapshot,
 } from "./services/historyDb";
+import { ExplainApiError, requestRepoExplain } from "./services/explainApi";
 
 // App state machine: "idle" | "loading" | "results" | "error"
 function formatRetryTiming(rateLimit) {
@@ -69,6 +70,12 @@ export default function App() {
     corruptedCount: 0,
     error: null,
   });
+  const [explainState, setExplainState] = useState({
+    status: "idle",
+    mode: "fast",
+    data: null,
+    error: null,
+  });
   const scanGenerationRef = useRef(0);
   const activeScanIdRef = useRef(null);
   const historyQueueRef = useRef(Promise.resolve());
@@ -78,6 +85,7 @@ export default function App() {
   const osvAbortRef = useRef(null);
   const maintenanceAbortRef = useRef(null);
   const scorecardAbortRef = useRef(null);
+  const explainAbortRef = useRef(null);
   const rawDataRef = useRef(null);
 
   useEffect(() => {
@@ -87,6 +95,7 @@ export default function App() {
       osvAbortRef.current?.abort();
       maintenanceAbortRef.current?.abort();
       scorecardAbortRef.current?.abort();
+      explainAbortRef.current?.abort();
     };
   }, []);
 
@@ -315,6 +324,7 @@ export default function App() {
     osvAbortRef.current?.abort();
     maintenanceAbortRef.current?.abort();
     scorecardAbortRef.current?.abort();
+    explainAbortRef.current?.abort();
     commitRetryInFlightRef.current = false;
     const generation = ++scanGenerationRef.current;
 
@@ -332,6 +342,7 @@ export default function App() {
     activeScanIdRef.current = null;
     setActiveScanId(null);
     setHistoryState({ status: "loading", snapshots: [], corruptedCount: 0, error: null });
+    setExplainState({ status: "idle", mode: "fast", data: null, error: null });
     rawDataRef.current = null;
     setRawData(null);
     setAnalysis(null);
@@ -703,6 +714,60 @@ export default function App() {
     );
   }
 
+  async function handleGenerateExplain(mode = "fast", { bypassCache = false } = {}) {
+    const snapshot = rawDataRef.current || rawData;
+    const targetUrl = snapshot?.repoUrl || repoUrl;
+    if (!targetUrl || snapshot?.isPrivate === true) return;
+
+    explainAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    explainAbortRef.current = controller;
+    const generation = scanGenerationRef.current;
+
+    setExplainState((prev) => ({
+      ...prev,
+      status: "loading",
+      mode,
+      error: null,
+    }));
+
+    try {
+      const result = await requestRepoExplain({
+        repoUrl: targetUrl,
+        mode,
+        bypassCache,
+        signal: controller?.signal || null,
+      });
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
+      setExplainState({
+        status: "ready",
+        mode,
+        data: result,
+        error: null,
+      });
+    } catch (err) {
+      if (
+        err?.name === "AbortError" ||
+        controller?.signal?.aborted ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      const message =
+        err instanceof ExplainApiError
+          ? err.message
+          : "Unable to generate AI explanation right now.";
+      setExplainState((prev) => ({
+        ...prev,
+        status: "error",
+        mode,
+        error: message,
+      }));
+    }
+  }
+
   function handleReset() {
     analyzeAbortRef.current?.abort();
     commitRetryAbortRef.current?.abort();
@@ -710,11 +775,13 @@ export default function App() {
     osvAbortRef.current?.abort();
     maintenanceAbortRef.current?.abort();
     scorecardAbortRef.current?.abort();
+    explainAbortRef.current?.abort();
     commitRetryInFlightRef.current = false;
     scanGenerationRef.current += 1;
     activeScanIdRef.current = null;
     setActiveScanId(null);
     setHistoryState({ status: "idle", snapshots: [], corruptedCount: 0, error: null });
+    setExplainState({ status: "idle", mode: "fast", data: null, error: null });
     rawDataRef.current = null;
     setState("idle");
     setRepoUrl("");
@@ -787,6 +854,8 @@ export default function App() {
                   onRetryOsvScan={handleRetryOsvScan}
                   onFetchMaintenanceMetrics={handleFetchMaintenanceMetrics}
                   onRetryScorecard={handleRetryScorecard}
+                  explainState={explainState}
+                  onGenerateExplain={handleGenerateExplain}
                 />
               </motion.div>
             )}

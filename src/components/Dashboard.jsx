@@ -14,6 +14,35 @@ const KnowledgeGraph = lazy(() => import("./KnowledgeGraph"));
 const MaintenancePanel = lazy(() => import("./MaintenancePanel"));
 const ScorecardPanel = lazy(() => import("./ScorecardPanel"));
 const HistoryPanel = lazy(() => import("./HistoryPanel"));
+const ExplainPlanPanel = lazy(() => import("./ExplainPlanPanel"));
+
+function ExplainPlanFallback() {
+  return (
+    <div
+      className="glass-card"
+      style={{
+        padding: "24px 28px",
+        marginBottom: 24,
+        minHeight: 120,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 12,
+        flexWrap: "wrap",
+      }}
+    >
+      <div>
+        <div style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>
+          Explain &amp; Remediation Plan
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+          Loading grounded AI analysis panel…
+        </div>
+      </div>
+      <div className="skeleton" style={{ width: 140, height: 14 }} />
+    </div>
+  );
+}
 
 function HistoryPanelFallback() {
   return (
@@ -150,6 +179,8 @@ export default function Dashboard({
   onRetryOsvScan,
   onFetchMaintenanceMetrics,
   onRetryScorecard,
+  explainState = null,
+  onGenerateExplain = null,
 }) {
   const [mdCopyState, setMdCopyState] = useState({ status: "idle", message: null });
   const copyTimerRef = useRef(null);
@@ -404,6 +435,15 @@ export default function Dashboard({
           <KnowledgeGraph key={data.repoName || data.analyzedAt || "knowledge-graph"} data={data} />
         </Suspense>
         <SmartSuggestions suggestions={data.smartSuggestions} />
+
+        <Suspense fallback={<ExplainPlanFallback />}>
+          <ExplainPlanPanel
+            repoName={data.repoName}
+            isPrivate={isPrivate}
+            explainState={explainState || undefined}
+            onGenerateExplain={onGenerateExplain}
+          />
+        </Suspense>
 
         {historyState && (
           <Suspense fallback={<HistoryPanelFallback />}>
