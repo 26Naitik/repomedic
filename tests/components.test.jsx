@@ -1703,4 +1703,136 @@ describe('RepoMedic UI components (React Testing Library)', () => {
       globalThis.IDBIndex.prototype.getAllKeys = origGetAllKeys;
     }
   }, 15000);
+
+  it('Dashboard supports Export Markdown download, Copy Markdown clipboard feedback, private warnings, and safe clipboard fallback', async () => {
+    const minimalData = {
+      repoName: 'acme/private-app',
+      repoUrl: 'https://github.com/acme/private-app',
+      description: 'Internal dashboard app.',
+      readmeSummary: 'Private repository summary.',
+      defaultBranch: 'main',
+      lastCommitSha: 'e'.repeat(40),
+      analyzedAt: '2026-12-26T10:00:00.000Z',
+      fileTreeState: 'complete',
+      stars: 0,
+      forks: 0,
+      openIssues: 0,
+      watchers: 0,
+      contributors: 2,
+      contributorsStatus: 'available',
+      contributorCountDetail: 'exact',
+      license: 'UNLICENSED',
+      language: 'JavaScript',
+      topics: [],
+      scoringVersion: 'v2.0',
+      healthScore: 80,
+      riskScore: 15,
+      riskLevel: 'Low Risk',
+      securityScore: 95,
+      maintainabilityScore: null,
+      performanceScore: null,
+      onboardingComplexity: 1,
+      scoreStatus: { health: 'measured', risk: 'measured', security: 'measured', maintainability: 'not_measured', performance: 'not_measured' },
+      scoreDetails: {
+        health: { score: 80, status: 'measured', earnedPoints: 60, availableWeight: 75, eligibleMaxWeight: 75, optionalRequested: false, confidencePct: 100, confidenceLabel: 'High', factors: [] },
+        risk: { score: 15, status: 'measured', availableWeight: 100, eligibleMaxWeight: 100, confidencePct: 100, confidenceLabel: 'High', factors: [] },
+        security: { score: 95, status: 'measured', availableWeight: 60, eligibleMaxWeight: 100, confidencePct: 60, confidenceLabel: 'Moderate', factors: [] },
+      },
+      vulnerabilityScan: { status: 'completed', queriedPackages: 3, unpinnedPackages: 0, advisoryCount: 0 },
+      vulnerabilities: [],
+      scorecard: { status: 'not_scored', reason: 'private_repo_skipped', score: null },
+      maintenanceMetrics: {
+        status: 'initial',
+        detailsStatus: 'not_requested',
+        issueFirstResponseLatency: { status: 'unavailable', reason: 'requires_per_item_comment_fetches' },
+        prFirstResponseLatency: { status: 'unavailable', reason: 'requires_per_item_comment_fetches' },
+      },
+      architecture: { type: 'Single Package', pattern: 'Component-driven', totalFiles: 12, hasTests: true, hasCI: true, hasDocs: false, hasDocker: false, topDirs: ['src'], strengths: [], concerns: [] },
+      techStack: [{ name: 'JavaScript', pct: 100, usage: 100, color: '#f7df1e' }],
+      codeMetrics: { totalFiles: 12, totalLines: '1K', status: { totalFiles: 'complete', totalLines: 'heuristic' } },
+      commitActivityStatus: 'unavailable',
+      commitActivityDetail: 'no_content_204',
+      commitActivity: [],
+      smartSuggestions: [],
+      knowledgeGraph: { nodes: [], edges: [] },
+    };
+
+    const capturedBlobs = [];
+    const origCreateObjectURL = globalThis.URL.createObjectURL;
+    const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+    const createSpy = vi.fn((blob) => {
+      capturedBlobs.push(blob);
+      return 'blob:mock-md-url';
+    });
+    const revokeSpy = vi.fn();
+    globalThis.URL.createObjectURL = createSpy;
+    globalThis.URL.revokeObjectURL = revokeSpy;
+
+    const origCreateElement = document.createElement.bind(document);
+    const createdAnchors = [];
+    let createElemSpy = null;
+
+    const origClipboard = navigator.clipboard;
+    const writeTextSpy = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    });
+
+    try {
+      const { rerender } = render(
+        <Dashboard
+          data={minimalData}
+          isPrivate={true}
+          onReset={vi.fn()}
+        />
+      );
+
+      createElemSpy = vi.spyOn(document, 'createElement').mockImplementation((tagName, ...rest) => {
+        const el = origCreateElement(tagName, ...rest);
+        if (String(tagName).toLowerCase() === 'a') {
+          vi.spyOn(el, 'click').mockImplementation(() => {});
+          createdAnchors.push(el);
+        }
+        return el;
+      });
+
+      // Export Markdown downloads .md blob and revokes object URL
+      fireEvent.click(screen.getByRole('button', { name: /Export Markdown/i }));
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(revokeSpy).toHaveBeenCalledWith('blob:mock-md-url');
+      expect(createdAnchors).toHaveLength(1);
+      expect(createdAnchors[0].download).toBe('repomedic-acme-private-app.md');
+      expect(capturedBlobs[0].type).toContain('text/markdown');
+      const mdFromBlob = await capturedBlobs[0].text();
+      expect(mdFromBlob).toContain('Private Repository Warning (Local Export Only)');
+
+      // Copy Markdown succeeds with feedback
+      fireEvent.click(screen.getByRole('button', { name: /Copy Markdown/i }));
+      await waitFor(() => {
+        expect(screen.getByText('Copied Markdown')).toBeInTheDocument();
+      });
+      expect(writeTextSpy).toHaveBeenCalledWith(expect.stringContaining('# RepoMedic Diagnostic Report — acme/private-app'));
+
+      // Clipboard rejection handled gracefully without crashing
+      writeTextSpy.mockRejectedValueOnce(new Error('Permission denied'));
+      rerender(<Dashboard data={minimalData} isPrivate={true} onReset={vi.fn()} />);
+      fireEvent.click(screen.getByRole('button', { name: /Copied Markdown|Copy Markdown/i }));
+      await waitFor(() => {
+        expect(screen.getByText('Copy failed')).toBeInTheDocument();
+      });
+
+      // Missing clipboard API degrades gracefully
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+      fireEvent.click(screen.getByRole('button', { name: /Copy failed|Copy Markdown/i }));
+      await waitFor(() => {
+        expect(screen.getByText('Clipboard unavailable')).toBeInTheDocument();
+      });
+    } finally {
+      createElemSpy?.mockRestore();
+      globalThis.URL.createObjectURL = origCreateObjectURL;
+      globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+      Object.defineProperty(navigator, 'clipboard', { value: origClipboard, configurable: true });
+    }
+  });
 });

@@ -1,6 +1,6 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { RefreshCw, Download, Share2, CheckCircle2 } from "lucide-react";
+import { RefreshCw, Download, Share2, CheckCircle2, FileText, Copy, Check, AlertCircle } from "lucide-react";
 import RepoHeader from "./RepoHeader";
 import ScorePanel from "./ScorePanel";
 import TechStack from "./TechStack";
@@ -8,6 +8,7 @@ import ArchitectureOverview from "./ArchitectureOverview";
 import SmartSuggestions from "./SmartSuggestions";
 import SecurityPanel from "./SecurityPanel";
 import CommitActivity from "./CommitActivity";
+import { formatMarkdownReport, getMarkdownFilename } from "../services/markdownExport";
 
 const KnowledgeGraph = lazy(() => import("./KnowledgeGraph"));
 const MaintenancePanel = lazy(() => import("./MaintenancePanel"));
@@ -139,6 +140,26 @@ export default function Dashboard({
   onFetchMaintenanceMetrics,
   onRetryScorecard,
 }) {
+  const [mdCopyState, setMdCopyState] = useState({ status: "idle", message: null });
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  function scheduleCopyReset() {
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setMdCopyState({ status: "idle", message: null });
+    }, 2500);
+  }
+
   function handleExport() {
     // Export clean version without circular refs
     const exportData = { ...data };
@@ -146,11 +167,44 @@ export default function Dashboard({
     const json = JSON.stringify(exportData, null, 2);
     const blob = new Blob([json], { type: "application/json" });
     const url  = URL.createObjectURL(blob);
-    const a    = document.createElement("a");
-    a.href = url;
-    a.download = `repomedic-${data.repoName.replace("/", "-")}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `repomedic-${data.repoName.replace("/", "-")}.json`;
+      a.click();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function handleExportMarkdown() {
+    const markdown = formatMarkdownReport(data, { isPrivate });
+    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = getMarkdownFilename(data?.repoName);
+      a.click();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  async function handleCopyMarkdown() {
+    const markdown = formatMarkdownReport(data, { isPrivate });
+    if (typeof navigator === "undefined" || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+      setMdCopyState({ status: "error", message: "Clipboard unavailable" });
+      scheduleCopyReset();
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(markdown);
+      setMdCopyState({ status: "copied", message: "Copied Markdown" });
+    } catch {
+      setMdCopyState({ status: "error", message: "Copy failed" });
+    }
+    scheduleCopyReset();
   }
 
   const analyzedAt = data.analyzedAt
@@ -179,17 +233,31 @@ export default function Dashboard({
           </div>
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button className="btn-ghost" onClick={handleExport} style={{ fontSize: 13 }}>
+            <button type="button" className="btn-ghost" onClick={handleExportMarkdown} style={{ fontSize: 13 }}>
+              <FileText size={14} />
+              Export Markdown
+            </button>
+            <button type="button" className="btn-ghost" onClick={handleCopyMarkdown} style={{ fontSize: 13 }}>
+              {mdCopyState.status === "copied" ? (
+                <Check size={14} color="var(--status-success)" />
+              ) : mdCopyState.status === "error" ? (
+                <AlertCircle size={14} color="var(--status-danger)" />
+              ) : (
+                <Copy size={14} />
+              )}
+              {mdCopyState.message || "Copy Markdown"}
+            </button>
+            <button type="button" className="btn-ghost" onClick={handleExport} style={{ fontSize: 13 }}>
               <Download size={14} />
               Export JSON
             </button>
-            <button className="btn-ghost" style={{ fontSize: 13 }}
+            <button type="button" className="btn-ghost" style={{ fontSize: 13 }}
               onClick={() => navigator.clipboard?.writeText(data.repoUrl)}
             >
               <Share2 size={14} />
               Copy URL
             </button>
-            <button className="btn-primary" onClick={onReset} style={{ fontSize: 13, padding: "9px 18px" }}>
+            <button type="button" className="btn-primary" onClick={onReset} style={{ fontSize: 13, padding: "9px 18px" }}>
               <RefreshCw size={14} />
               New Analysis
             </button>
