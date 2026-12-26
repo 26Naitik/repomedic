@@ -1,5 +1,6 @@
 import { Redis } from "@upstash/redis";
 import { Ratelimit } from "@upstash/ratelimit";
+import crypto from "node:crypto";
 
 export const MICRODOLLARS_PER_USD = 1_000_000;
 export const DEFAULT_DAILY_BUDGET_USD = 2;
@@ -112,6 +113,60 @@ redis.call("SET", KEYS[1], tostring(nextSpend), "EX", ttl)
 return nextSpend
 `;
 
+/**
+ * Atomic idempotent late-settlement Lua script.
+ * Ensures an invocationId is settled in Redis AT MOST ONCE, applying upward-only
+ * deltaMicrodollars AND always incrementing input/output tokens (even when delta === 0).
+ * KEYS: [1]=spendKey, [2]=requestsKey, [3]=inputTokensKey, [4]=outputTokensKey, [5]=alertKey, [6]=idempotencyKey
+ * ARGV: [1]=deltaMicrodollars (>=0), [2]=inTok (>=0), [3]=outTok (>=0), [4]=incrementRequest (0|1), [5]=alertThreshold, [6]=ttlSeconds
+ * Returns [applied (1|0), newSpendMicrodollars, alertNewlyTriggered (1|0)]
+ */
+export const SETTLE_LATE_USAGE_LUA = `-- SETTLE_LATE_USAGE
+local wasSet = redis.call("SETNX", KEYS[6], "1")
+if wasSet == 0 then
+  local current = tonumber(redis.call("GET", KEYS[1]) or "0")
+  return {0, current, 0}
+end
+local ttl = tonumber(ARGV[6])
+if ttl > 0 then
+  redis.call("EXPIRE", KEYS[6], ttl)
+end
+local current = tonumber(redis.call("GET", KEYS[1]) or "0")
+local delta = tonumber(ARGV[1])
+local inTok = tonumber(ARGV[2])
+local outTok = tonumber(ARGV[3])
+local incReq = tonumber(ARGV[4])
+local alertThreshold = tonumber(ARGV[5])
+local nextSpend = current
+if delta > 0 then
+  nextSpend = current + delta
+  redis.call("SET", KEYS[1], tostring(nextSpend), "EX", ttl)
+elseif ttl > 0 and redis.call("EXISTS", KEYS[1]) == 1 then
+  redis.call("EXPIRE", KEYS[1], ttl)
+end
+if incReq > 0 then
+  redis.call("INCRBY", KEYS[2], incReq)
+  if ttl > 0 then redis.call("EXPIRE", KEYS[2], ttl) end
+end
+if inTok > 0 then
+  redis.call("INCRBY", KEYS[3], inTok)
+  if ttl > 0 then redis.call("EXPIRE", KEYS[3], ttl) end
+end
+if outTok > 0 then
+  redis.call("INCRBY", KEYS[4], outTok)
+  if ttl > 0 then redis.call("EXPIRE", KEYS[4], ttl) end
+end
+local alertTriggered = 0
+if alertThreshold > 0 and nextSpend >= alertThreshold then
+  local alertSet = redis.call("SETNX", KEYS[5], "1")
+  if alertSet == 1 then
+    if ttl > 0 then redis.call("EXPIRE", KEYS[5], ttl) end
+    alertTriggered = 1
+  end
+end
+return {1, nextSpend, alertTriggered}
+`;
+
 export class InMemoryRedisStore implements RedisLike {
   private readonly store = new Map<string, { value: string; expiresAtMs: number | null }>();
   private readonly nowFn: () => number;
@@ -183,6 +238,45 @@ export class InMemoryRedisStore implements RedisLike {
   }
 
   async eval(script: string, keys: string[], args: Array<string | number>): Promise<unknown> {
+    if (script.includes("-- SETTLE_LATE_USAGE") && keys.length === 6) {
+      const [spendKey, reqKey, inKey, outKey, alertKey, idempotencyKey] = keys;
+      const delta = Math.max(0, Math.trunc(Number(args[0]) || 0));
+      const inTok = Math.max(0, Math.trunc(Number(args[1]) || 0));
+      const outTok = Math.max(0, Math.trunc(Number(args[2]) || 0));
+      const incReq = Math.max(0, Math.trunc(Number(args[3]) || 0));
+      const alertThreshold = Math.max(0, Math.trunc(Number(args[4]) || 0));
+      const ttl = Math.max(0, Math.trunc(Number(args[5]) || 0));
+
+      const current = Number(this.getEntry(spendKey) ?? "0") || 0;
+      if (this.getEntry(idempotencyKey) !== null) {
+        return [0, current, 0];
+      }
+      await this.set(idempotencyKey, "1", ttl > 0 ? { ex: ttl } : undefined);
+      let nextSpend = current;
+      if (delta > 0) {
+        nextSpend = current + delta;
+        await this.set(spendKey, String(nextSpend), ttl > 0 ? { ex: ttl } : undefined);
+      }
+      if (incReq > 0) {
+        await this.incrby(reqKey, incReq);
+        if (ttl > 0) await this.expire(reqKey, ttl);
+      }
+      if (inTok > 0) {
+        await this.incrby(inKey, inTok);
+        if (ttl > 0) await this.expire(inKey, ttl);
+      }
+      if (outTok > 0) {
+        await this.incrby(outKey, outTok);
+        if (ttl > 0) await this.expire(outKey, ttl);
+      }
+      let alertTriggered = 0;
+      if (alertThreshold > 0 && nextSpend >= alertThreshold && this.getEntry(alertKey) === null) {
+        await this.set(alertKey, "1", ttl > 0 ? { ex: ttl } : undefined);
+        alertTriggered = 1;
+      }
+      return [1, nextSpend, alertTriggered];
+    }
+
     if (script.includes("local release = tonumber") && keys.length === 1) {
       const spendKey = keys[0];
       const release = Number(args[0]) || 0;
@@ -582,5 +676,353 @@ export async function getDailyUsageReport(
     cacheHitsCount,
     inputTokens,
     outputTokens,
+  };
+}
+
+export const DEFAULT_SLICE_CACHE_TTL_SECONDS = 900; // 15 min
+export const MAX_CACHED_SLICE_BYTES = 128 * 1024; // 128 KB
+
+export function buildRepoSliceCacheKey(
+  repoKey: string,
+  commitSha: string,
+  path: string,
+  startLine: number,
+  endLine: number
+): string {
+  const pathDigest = crypto.createHash("sha256").update(path).digest("hex").slice(0, 16);
+  return `llm:slice:${repoKey.toLowerCase()}:${commitSha}:${pathDigest}:${startLine}:${endLine}`;
+}
+
+export async function getCachedRepoSlice<T>(redis: RedisLike, cacheKey: string): Promise<T | null> {
+  const cached = await redis.get<T>(cacheKey);
+  return cached ?? null;
+}
+
+export async function setCachedRepoSlice(
+  redis: RedisLike,
+  cacheKey: string,
+  payload: unknown,
+  ttlSeconds = DEFAULT_SLICE_CACHE_TTL_SECONDS
+): Promise<boolean> {
+  const serialized = JSON.stringify(payload);
+  if (Buffer.byteLength(serialized, "utf8") > MAX_CACHED_SLICE_BYTES) {
+    return false;
+  }
+  await redis.set(cacheKey, payload, { ex: ttlSeconds });
+  return true;
+}
+
+export function buildTriageCacheKey(
+  repoKey: string,
+  commitSha: string | null,
+  evidenceId: string,
+  modelId: string,
+  promptVersion: string
+): string {
+  return `llm:triage:${repoKey.toLowerCase()}:${commitSha || "head"}:${evidenceId}:${modelId}:${promptVersion}`;
+}
+
+export async function recordLateUsageSettlement(
+  redis: RedisLike,
+  options: {
+    invocationId: string;
+    deltaMicrodollars: number;
+    inputTokens: number;
+    outputTokens: number;
+    incrementRequests?: number;
+    dailyBudgetUsd: number;
+    dateKey?: string;
+  }
+): Promise<{
+  applied: boolean;
+  spentMicrodollars: number;
+  alertTriggered80Pct: boolean;
+  dateKey: string;
+}> {
+  const dateKey = options.dateKey || getUtcDateKey();
+  const keys = budgetKeysForDate(dateKey);
+  const idempotencyKey = `llm:budget:settle:${options.invocationId}`;
+  const capMicrodollars = usdToMicrodollars(options.dailyBudgetUsd);
+  const alertThreshold = Math.floor(capMicrodollars * BUDGET_ALERT_THRESHOLD_RATIO);
+
+  const rawResult = (await redis.eval(
+    SETTLE_LATE_USAGE_LUA,
+    [
+      keys.spendKey,
+      keys.requestsKey,
+      keys.inputTokensKey,
+      keys.outputTokensKey,
+      keys.alertKey,
+      idempotencyKey,
+    ],
+    [
+      Math.max(0, Math.trunc(options.deltaMicrodollars)),
+      Math.max(0, Math.trunc(options.inputTokens)),
+      Math.max(0, Math.trunc(options.outputTokens)),
+      Math.max(0, Math.trunc(options.incrementRequests ?? 1)),
+      alertThreshold,
+      BUDGET_KEY_TTL_SECONDS,
+    ]
+  )) as [number, number, number];
+
+  return {
+    applied: Number(rawResult?.[0]) === 1,
+    spentMicrodollars: Number(rawResult?.[1]) || 0,
+    alertTriggered80Pct: Number(rawResult?.[2]) === 1,
+    dateKey,
+  };
+}
+
+export interface DispatchInvocationOutcome {
+  actualMicrodollars: number;
+  inputTokens: number;
+  outputTokens: number;
+  model?: string;
+}
+
+export interface BudgetSettlementHooks {
+  onRelease: (reservedMicrodollars: number) => Promise<void>;
+  onReconcile: (summary: {
+    reservedMicrodollars: number;
+    actualMicrodollars: number;
+    inputTokens: number;
+    outputTokens: number;
+    caseApplied: "case1_release" | "case2_reconcile" | "case3_retain_ambiguous";
+  }) => Promise<void>;
+  onLateSettle: (settlement: {
+    invocationId: string;
+    deltaMicrodollars: number;
+    inputTokens: number;
+    outputTokens: number;
+    incrementRequests: number;
+  }) => Promise<void>;
+}
+
+/**
+ * Request-scoped LLM budget tracker enforcing Cases 1/2/3 reconciliation +
+ * idempotent monotonic late settlement on Redis confirmation.
+ */
+export function createBudgetInvocationTracker(
+  reservedMicrodollars: number,
+  hooks: BudgetSettlementHooks
+) {
+  let pendingGeminiCalls = 0;
+  let dispatchedCalls = 0;
+  let ambiguousGeminiOutcome = false;
+  let accountedMicrodollars = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let finalized = false;
+  let finalizedCase: "case1_release" | "case2_reconcile" | "case3_retain_ambiguous" | null = null;
+  let finalizePromise: Promise<"case1_release" | "case2_reconcile" | "case3_retain_ambiguous"> | null = null;
+
+  const activeInvocations = new Set<string>();
+  const completedInvocations = new Map<string, DispatchInvocationOutcome>();
+  const settledInvocations = new Set<string>();
+  const inFlightLateSettlements = new Map<string, Promise<void>>();
+
+  function beginInvocation(): string {
+    const invocationId = crypto.randomUUID();
+    pendingGeminiCalls += 1;
+    dispatchedCalls += 1;
+    activeInvocations.add(invocationId);
+    return invocationId;
+  }
+
+  function completeInvocation(invocationId: string, outcome: DispatchInvocationOutcome | null): void {
+    if (!activeInvocations.has(invocationId)) {
+      return;
+    }
+    activeInvocations.delete(invocationId);
+    pendingGeminiCalls = Math.max(0, pendingGeminiCalls - 1);
+
+    const valid =
+      outcome !== null &&
+      Number.isFinite(outcome.actualMicrodollars) &&
+      outcome.actualMicrodollars >= 0 &&
+      Number.isFinite(outcome.inputTokens) &&
+      outcome.inputTokens >= 0 &&
+      Number.isFinite(outcome.outputTokens) &&
+      outcome.outputTokens >= 0;
+
+    if (!valid) {
+      ambiguousGeminiOutcome = true;
+      return;
+    }
+
+    const cleanOutcome: DispatchInvocationOutcome = {
+      actualMicrodollars: Math.max(0, Math.trunc(outcome.actualMicrodollars)),
+      inputTokens: Math.max(0, Math.trunc(outcome.inputTokens)),
+      outputTokens: Math.max(0, Math.trunc(outcome.outputTokens)),
+      model: outcome.model,
+    };
+    completedInvocations.set(invocationId, cleanOutcome);
+    totalInputTokens += cleanOutcome.inputTokens;
+    totalOutputTokens += cleanOutcome.outputTokens;
+  }
+
+  function failOrTimeoutInvocation(invocationId: string): void {
+    if (!activeInvocations.has(invocationId)) {
+      return;
+    }
+    activeInvocations.delete(invocationId);
+    pendingGeminiCalls = Math.max(0, pendingGeminiCalls - 1);
+    ambiguousGeminiOutcome = true;
+  }
+
+  async function finalizeOnce(): Promise<
+    "case1_release" | "case2_reconcile" | "case3_retain_ambiguous"
+  > {
+    if (finalizePromise) return finalizePromise;
+
+    finalizePromise = (async () => {
+      if (dispatchedCalls === 0) {
+        finalizedCase = "case1_release";
+        accountedMicrodollars = 0;
+        await hooks.onRelease(reservedMicrodollars);
+      } else if (pendingGeminiCalls === 0 && !ambiguousGeminiOutcome) {
+        finalizedCase = "case2_reconcile";
+        let sumActual = 0;
+        for (const [invId, out] of completedInvocations.entries()) {
+          sumActual += out.actualMicrodollars;
+          settledInvocations.add(invId);
+        }
+        accountedMicrodollars = sumActual;
+        await hooks.onReconcile({
+          reservedMicrodollars,
+          actualMicrodollars: sumActual,
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+          caseApplied: "case2_reconcile",
+        });
+      } else {
+        // Case 3: any pending or ambiguous call retains reserved ceiling conservatively;
+        // mark already-completed calls from before timeout as accounted within initial reconcile.
+        finalizedCase = "case3_retain_ambiguous";
+        let completedBeforeFinalizeSpend = 0;
+        let completedBeforeFinalizeInTok = 0;
+        let completedBeforeFinalizeOutTok = 0;
+        for (const [invId, out] of completedInvocations.entries()) {
+          completedBeforeFinalizeSpend += out.actualMicrodollars;
+          completedBeforeFinalizeInTok += out.inputTokens;
+          completedBeforeFinalizeOutTok += out.outputTokens;
+          settledInvocations.add(invId);
+        }
+        const retainAmount = Math.max(reservedMicrodollars, completedBeforeFinalizeSpend);
+        accountedMicrodollars = retainAmount;
+        await hooks.onReconcile({
+          reservedMicrodollars,
+          actualMicrodollars: retainAmount,
+          inputTokens: completedBeforeFinalizeInTok,
+          outputTokens: completedBeforeFinalizeOutTok,
+          caseApplied: "case3_retain_ambiguous",
+        });
+      }
+      finalized = true;
+      return finalizedCase;
+    })();
+
+    return finalizePromise;
+  }
+
+  /**
+   * Called by detached/late provider callbacks resolving after request timeout.
+   * Waits for finalizeOnce() if in flight, settles upward-only spend + token increments
+   * atomically in Redis, and ONLY updates settledInvocations/accountedMicrodollars after
+   * Redis confirms so transient failures remain safely retryable.
+   */
+  async function recordLateUsage(
+    invocationId: string,
+    outcome: DispatchInvocationOutcome
+  ): Promise<{ applied: boolean }> {
+    if (settledInvocations.has(invocationId)) {
+      return { applied: false };
+    }
+    const existingPromise = inFlightLateSettlements.get(invocationId);
+    if (existingPromise) {
+      await existingPromise;
+      return { applied: false };
+    }
+
+    const run = (async () => {
+      if (finalizePromise) {
+        await finalizePromise.catch(() => undefined);
+      }
+      if (!finalized || settledInvocations.has(invocationId)) {
+        return;
+      }
+
+      const valid =
+        outcome &&
+        Number.isFinite(outcome.actualMicrodollars) &&
+        outcome.actualMicrodollars >= 0 &&
+        Number.isFinite(outcome.inputTokens) &&
+        outcome.inputTokens >= 0 &&
+        Number.isFinite(outcome.outputTokens) &&
+        outcome.outputTokens >= 0;
+      if (!valid) {
+        return;
+      }
+
+      const actual = Math.max(0, Math.trunc(outcome.actualMicrodollars));
+      const inTok = Math.max(0, Math.trunc(outcome.inputTokens));
+      const outTok = Math.max(0, Math.trunc(outcome.outputTokens));
+
+      let sumCompletedSpend = actual;
+      for (const [id, item] of completedInvocations.entries()) {
+        if (id !== invocationId) {
+          sumCompletedSpend += item.actualMicrodollars;
+        }
+      }
+      const nextCumulativeSpend = Math.max(accountedMicrodollars, sumCompletedSpend);
+      const deltaMicrodollars = Math.max(0, nextCumulativeSpend - accountedMicrodollars);
+
+      await hooks.onLateSettle({
+        invocationId,
+        deltaMicrodollars,
+        inputTokens: inTok,
+        outputTokens: outTok,
+        incrementRequests: 1,
+      });
+
+      // Commit local state ONLY AFTER Redis confirms success.
+      completedInvocations.set(invocationId, {
+        actualMicrodollars: actual,
+        inputTokens: inTok,
+        outputTokens: outTok,
+        model: outcome.model,
+      });
+      settledInvocations.add(invocationId);
+      accountedMicrodollars = nextCumulativeSpend;
+      totalInputTokens += inTok;
+      totalOutputTokens += outTok;
+    })();
+
+    inFlightLateSettlements.set(invocationId, run);
+    try {
+      await run;
+    } finally {
+      inFlightLateSettlements.delete(invocationId);
+    }
+    return { applied: settledInvocations.has(invocationId) };
+  }
+
+  return {
+    beginInvocation,
+    completeInvocation,
+    failOrTimeoutInvocation,
+    finalizeOnce,
+    recordLateUsage,
+    getState: () => ({
+      pendingGeminiCalls,
+      dispatchedCalls,
+      ambiguousGeminiOutcome,
+      accountedMicrodollars,
+      totalInputTokens,
+      totalOutputTokens,
+      finalized,
+      finalizedCase,
+      settledCount: settledInvocations.size,
+    }),
   };
 }

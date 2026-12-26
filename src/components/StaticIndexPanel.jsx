@@ -9,6 +9,7 @@ import {
   RefreshCw,
   ChevronDown,
   ChevronUp,
+  Sparkles,
 } from "lucide-react";
 
 const SEVERITY_COLORS = {
@@ -18,12 +19,32 @@ const SEVERITY_COLORS = {
   LOW: "var(--neon-cyan, #6FA8DC)",
 };
 
+const TRIAGE_VERDICT_BADGE = {
+  likely_true_positive: {
+    label: "Likely True Positive",
+    color: "#E56B6F",
+    bg: "rgba(229, 107, 111, 0.12)",
+  },
+  likely_false_positive: {
+    label: "Likely False Positive",
+    color: "#52C48A",
+    bg: "rgba(82, 196, 138, 0.12)",
+  },
+  needs_manual_review: {
+    label: "Needs Manual Review",
+    color: "#E7C84B",
+    bg: "rgba(231, 200, 75, 0.12)",
+  },
+};
+
 export default function StaticIndexPanel({
   repoName,
   isPrivate = false,
   staticCodeIndex = null,
   indexState = { status: "idle", error: null },
   onRunStaticIndex = null,
+  triageByEvidenceId = {},
+  onTriageFinding = null,
 }) {
   const [showUnresolved, setShowUnresolved] = useState(false);
   const [showDeadModules, setShowDeadModules] = useState(false);
@@ -293,6 +314,13 @@ export default function StaticIndexPanel({
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {findings.slice(0, 15).map((f) => {
                   const color = SEVERITY_COLORS[f.severity] || "var(--neon-cyan)";
+                  const triageState = triageByEvidenceId?.[f.id] || null;
+                  const triageLoading = triageState?.status === "loading";
+                  const triageData = triageState?.data || null;
+                  const badgeStyle = triageData
+                    ? TRIAGE_VERDICT_BADGE[triageData.verdict] || TRIAGE_VERDICT_BADGE.needs_manual_review
+                    : null;
+
                   return (
                     <div
                       key={f.id}
@@ -313,6 +341,39 @@ export default function StaticIndexPanel({
                         <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-secondary)", marginLeft: "auto" }}>
                           {f.filePath}:{f.startLine}
                         </span>
+                        {!isPrivate && typeof onTriageFinding === "function" && (
+                          <button
+                            type="button"
+                            data-testid={`triage-btn-${f.id}`}
+                            disabled={triageLoading}
+                            onClick={() => onTriageFinding(f)}
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              padding: "3px 10px",
+                              borderRadius: 999,
+                              fontSize: 11,
+                              fontWeight: 600,
+                              cursor: triageLoading ? "not-allowed" : "pointer",
+                              border: "1px solid rgba(231, 200, 75, 0.4)",
+                              background: "rgba(231, 200, 75, 0.12)",
+                              color: "#E7C84B",
+                            }}
+                          >
+                            {triageLoading ? (
+                              <>
+                                <Loader2 size={11} className="animate-spin" />
+                                Triaging…
+                              </>
+                            ) : (
+                              <>
+                                <Sparkles size={11} />
+                                {triageData ? "Re-Triage" : "Triage with AI"}
+                              </>
+                            )}
+                          </button>
+                        )}
                       </div>
                       <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 4 }}>{f.title}</div>
                       {f.maskedSnippet && (
@@ -327,6 +388,72 @@ export default function StaticIndexPanel({
                         >
                           {f.maskedSnippet}
                         </code>
+                      )}
+
+                      {triageState?.status === "error" && triageState?.error && (
+                        <div
+                          role="alert"
+                          style={{
+                            marginTop: 8,
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            background: "rgba(229, 107, 111, 0.1)",
+                            border: "1px solid rgba(229, 107, 111, 0.35)",
+                            fontSize: 11.5,
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          AI Triage Error: {triageState.error}
+                        </div>
+                      )}
+
+                      {triageData && badgeStyle && (
+                        <div
+                          data-testid={`triage-drawer-${f.id}`}
+                          style={{
+                            marginTop: 8,
+                            padding: "10px 12px",
+                            borderRadius: 8,
+                            background: "rgba(36, 35, 43, 0.85)",
+                            border: "1px solid rgba(130, 117, 143, 0.35)",
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                            <span
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 700,
+                                padding: "2px 8px",
+                                borderRadius: 999,
+                                background: badgeStyle.bg,
+                                color: badgeStyle.color,
+                              }}
+                            >
+                              {badgeStyle.label}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontFamily: "var(--font-mono)",
+                                color: "#E7C84B",
+                              }}
+                            >
+                              AI_HYPOTHESIS · conf={triageData.confidence}
+                              {triageData.cached ? " · cached ($0)" : ""}
+                            </span>
+                          </div>
+                          <p style={{ margin: "0 0 6px 0", color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                            {triageData.rationale}
+                          </p>
+                          {Array.isArray(triageData.remediationSteps) && triageData.remediationSteps.length > 0 && (
+                            <ul style={{ margin: 0, paddingLeft: 18, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                              {triageData.remediationSteps.map((step, sIdx) => (
+                                <li key={`${f.id}:step:${sIdx}`}>{step}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
                       )}
                     </div>
                   );

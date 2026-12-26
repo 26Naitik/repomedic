@@ -16,6 +16,7 @@ const ScorecardPanel = lazy(() => import("./ScorecardPanel"));
 const HistoryPanel = lazy(() => import("./HistoryPanel"));
 const ExplainPlanPanel = lazy(() => import("./ExplainPlanPanel"));
 const StaticIndexPanel = lazy(() => import("./StaticIndexPanel"));
+const AskRepoMedicPanel = lazy(() => import("./AskRepoMedicPanel"));
 
 function StaticIndexFallback() {
   return (
@@ -184,6 +185,34 @@ function KnowledgeGraphFallback() {
   );
 }
 
+function AskRepoMedicFallback() {
+  return (
+    <div
+      className="glass-card"
+      style={{
+        padding: "24px 28px",
+        marginBottom: 24,
+        minHeight: 120,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 12,
+        flexWrap: "wrap",
+      }}
+    >
+      <div>
+        <div style={{ fontFamily: "var(--font-head)", fontSize: 18, fontWeight: 700 }}>
+          Ask RepoMedic (Cited Q&amp;A)
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+          Loading grounded repository Q&amp;A assistant…
+        </div>
+      </div>
+      <div className="skeleton" style={{ width: 140, height: 14 }} />
+    </div>
+  );
+}
+
 function formatSkippedEndpoint(path) {
   if (typeof path !== "string") return "endpoint";
   if (path.includes("/git/trees/")) return "file tree";
@@ -212,6 +241,11 @@ export default function Dashboard({
   onGenerateExplain = null,
   staticIndexState = null,
   onRunStaticIndex = null,
+  askState = null,
+  onSendAskQuestion = null,
+  onResetAskSession = null,
+  triageByEvidenceId = {},
+  onTriageFinding = null,
 }) {
   const [mdCopyState, setMdCopyState] = useState({ status: "idle", message: null });
   const copyTimerRef = useRef(null);
@@ -251,7 +285,7 @@ export default function Dashboard({
   }
 
   function handleExportMarkdown() {
-    const markdown = formatMarkdownReport(data, { isPrivate });
+    const markdown = formatMarkdownReport(data, { isPrivate, triageByEvidenceId });
     const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     try {
@@ -265,7 +299,7 @@ export default function Dashboard({
   }
 
   async function handleCopyMarkdown() {
-    const markdown = formatMarkdownReport(data, { isPrivate });
+    const markdown = formatMarkdownReport(data, { isPrivate, triageByEvidenceId });
     if (typeof navigator === "undefined" || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
       setMdCopyState({ status: "error", message: "Clipboard unavailable" });
       scheduleCopyReset();
@@ -469,6 +503,8 @@ export default function Dashboard({
             staticCodeIndex={data.staticCodeIndex}
             indexState={staticIndexState || undefined}
             onRunStaticIndex={onRunStaticIndex}
+            triageByEvidenceId={triageByEvidenceId}
+            onTriageFinding={onTriageFinding}
           />
         </Suspense>
         <Suspense fallback={<KnowledgeGraphFallback />}>
@@ -485,6 +521,17 @@ export default function Dashboard({
             isPrivate={isPrivate}
             explainState={explainState || undefined}
             onGenerateExplain={onGenerateExplain}
+          />
+        </Suspense>
+
+        <Suspense fallback={<AskRepoMedicFallback />}>
+          <AskRepoMedicPanel
+            repoName={data.repoName}
+            repoUrl={data.repoUrl}
+            isPrivate={isPrivate}
+            askState={askState || undefined}
+            onSendQuestion={onSendAskQuestion}
+            onResetSession={onResetAskSession}
           />
         </Suspense>
 

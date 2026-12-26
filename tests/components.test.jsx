@@ -12,6 +12,7 @@ import ErrorScreen from '../src/components/ErrorScreen.jsx';
 import Navbar from '../src/components/Navbar.jsx';
 import ExplainPlanPanel from '../src/components/ExplainPlanPanel.jsx';
 import StaticIndexPanel from '../src/components/StaticIndexPanel.jsx';
+import AskRepoMedicPanel from '../src/components/AskRepoMedicPanel.jsx';
 import { clearEtagCache, clearStoredPat, fetchCommitActivity, resetLatestRateLimit } from '../src/services/githubApi.js';
 import { clearOsvCache } from '../src/services/osvApi.js';
 import { clearScorecardCache } from '../src/services/scorecardApi.js';
@@ -2321,5 +2322,184 @@ describe('RepoMedic UI components (React Testing Library)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Unresolved Imports \(1\)/i }));
     expect(screen.getByText(/src\/auth\.js:2 → "\.\/missing"/)).toBeInTheDocument();
+  });
+
+  it('StaticIndexPanel triggers AI Triage and renders AI_HYPOTHESIS drawer without altering STATIC badge', () => {
+    const onTriageFinding = vi.fn();
+    const finding = {
+      id: 'SINK-001',
+      source: 'pattern_scan',
+      evidenceLevel: 'STATIC',
+      severity: 'HIGH',
+      ruleId: 'DANGEROUS_EVAL',
+      title: 'Dynamic eval usage',
+      filePath: 'src/eval.js',
+      startLine: 12,
+      endLine: 12,
+      maskedSnippet: 'eval(payload)',
+    };
+
+    const { rerender } = render(
+      <StaticIndexPanel
+        repoName="acme/public-repo"
+        isPrivate={false}
+        staticCodeIndex={{
+          analyzerVersion: 'p3.1.0',
+          resolvedCommitSha: 'abcdef123456',
+          cached: false,
+          partial: false,
+          partialReasons: [],
+          stats: {
+            indexedFilesCount: 4,
+            importEdgesCount: 2,
+            unresolvedImportsCount: 0,
+            deadModuleCount: 0,
+            testToSourceMappedCount: 1,
+            skippedSensitiveFilesCount: 0,
+            skippedOversizedCount: 0,
+            skippedBinaryCount: 0,
+            skippedSecurityEntriesCount: 0,
+          },
+          codeMetrics: {
+            totalLines: 120,
+            avgComplexity: 1.5,
+            maxComplexity: 3,
+            todoCount: 0,
+            todoDensityPer1kLoc: 0,
+          },
+          findings: [finding],
+          topComplexFunctions: [],
+          unresolvedImports: [],
+          deadModuleCandidates: [],
+        }}
+        onTriageFinding={onTriageFinding}
+        triageByEvidenceId={{}}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('triage-btn-SINK-001'));
+    expect(onTriageFinding).toHaveBeenCalledWith(finding);
+
+    rerender(
+      <StaticIndexPanel
+        repoName="acme/public-repo"
+        isPrivate={false}
+        staticCodeIndex={{
+          analyzerVersion: 'p3.1.0',
+          resolvedCommitSha: 'abcdef123456',
+          cached: false,
+          partial: false,
+          partialReasons: [],
+          stats: {
+            indexedFilesCount: 4,
+            importEdgesCount: 2,
+            unresolvedImportsCount: 0,
+            deadModuleCount: 0,
+            testToSourceMappedCount: 1,
+            skippedSensitiveFilesCount: 0,
+            skippedOversizedCount: 0,
+            skippedBinaryCount: 0,
+            skippedSecurityEntriesCount: 0,
+          },
+          codeMetrics: {
+            totalLines: 120,
+            avgComplexity: 1.5,
+            maxComplexity: 3,
+            todoCount: 0,
+            todoDensityPer1kLoc: 0,
+          },
+          findings: [finding],
+          topComplexFunctions: [],
+          unresolvedImports: [],
+          deadModuleCandidates: [],
+        }}
+        onTriageFinding={onTriageFinding}
+        triageByEvidenceId={{
+          'SINK-001': {
+            status: 'ready',
+            data: {
+              verdict: 'likely_true_positive',
+              confidence: 'high',
+              evidenceLevel: 'AI_HYPOTHESIS',
+              rationale: 'Unsanitized user string passes into eval().',
+              remediationSteps: ['Use JSON.parse instead of eval.'],
+              cached: true,
+            },
+          },
+        }}
+      />
+    );
+
+    expect(screen.getByText(/SINK-001 · HIGH/)).toBeInTheDocument();
+    expect(screen.getByText(/STATIC \(pattern_scan\)/)).toBeInTheDocument();
+    expect(screen.getByTestId('triage-drawer-SINK-001')).toHaveTextContent('Likely True Positive');
+    expect(screen.getByTestId('triage-drawer-SINK-001')).toHaveTextContent('AI_HYPOTHESIS');
+    expect(screen.getByTestId('triage-drawer-SINK-001')).toHaveTextContent('cached ($0)');
+  });
+
+  it('AskRepoMedicPanel renders private-repo guard, cited messages, clickable citation inspector, and turn cap lock', () => {
+    const onSend = vi.fn();
+    const onReset = vi.fn();
+
+    const { rerender } = render(
+      <AskRepoMedicPanel
+        repoName="acme/secret"
+        repoUrl="https://github.com/acme/secret"
+        isPrivate={true}
+      />
+    );
+    expect(screen.getByTestId('ask-private-notice')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Ask/i })).not.toBeInTheDocument();
+
+    rerender(
+      <AskRepoMedicPanel
+        repoName="acme/public"
+        repoUrl="https://github.com/acme/public"
+        isPrivate={false}
+        askState={{
+          status: 'ready',
+          turnCount: 1,
+          maxTurns: 12,
+          tokensUsed: 420,
+          maxSessionTokens: 30000,
+          messages: [
+            { role: 'user', content: 'Where is JWT verified?' },
+            {
+              role: 'assistant',
+              content: 'Verified inside verifyBearerHeader.',
+              citations: [
+                {
+                  path: 'src/auth.ts',
+                  startLine: 10,
+                  endLine: 14,
+                  quote: 'crypto.timingSafeEqual(sig, expected)',
+                },
+              ],
+              meta: {
+                confidence: 'high',
+                insufficientEvidence: false,
+                toolCallsUsed: 2,
+                resolvedCommitSha: 'abcdef1234567890',
+              },
+            },
+          ],
+          error: null,
+        }}
+        onSendQuestion={onSend}
+        onResetSession={onReset}
+      />
+    );
+
+    expect(screen.getByTestId('ask-session-meter')).toHaveTextContent('1/12 turns · 420/30,000 tok');
+    fireEvent.click(screen.getByTestId('ask-citation-1-0'));
+    expect(screen.getByTestId('ask-citation-viewer')).toHaveTextContent('crypto.timingSafeEqual(sig, expected)');
+
+    const input = screen.getByLabelText(/Ask a question about this repository/i);
+    fireEvent.change(input, { target: { value: 'How is rate limiting implemented?' } });
+    fireEvent.submit(input.closest('form'));
+    expect(onSend).toHaveBeenCalledWith('How is rate limiting implemented?', { mode: 'fast' });
+
+    fireEvent.click(screen.getByRole('button', { name: /New Session/i }));
+    expect(onReset).toHaveBeenCalledTimes(1);
   });
 });

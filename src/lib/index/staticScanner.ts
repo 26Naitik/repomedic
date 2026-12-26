@@ -9,7 +9,7 @@ interface SecretRule {
   regex: RegExp;
 }
 
-const KNOWN_SECRET_RULES: SecretRule[] = [
+export const KNOWN_SECRET_RULES: SecretRule[] = [
   {
     ruleId: "SEC_PRIVATE_KEY",
     title: "Private key material literal",

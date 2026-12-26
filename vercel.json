@@ -2,7 +2,14 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "api/index.ts": {
-      "includeFiles": "{node_modules/web-tree-sitter/tree-sitter.wasm,node_modules/@vscode/tree-sitter-wasm/wasm/tree-sitter-{javascript,typescript,tsx,python}.wasm}"
+      "includeFiles": "{node_modules/web-tree-sitter/tree-sitter.wasm,node_modules/@vscode/tree-sitter-wasm/wasm/tree-sitter-{javascript,typescript,tsx,python}.wasm}",
+      "maxDuration": 10
+    },
+    "api/ask.ts": {
+      "maxDuration": 10
+    },
+    "api/triage.ts": {
+      "maxDuration": 10
     }
   },
   "headers": [

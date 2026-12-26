@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { GHError } from "../src/services/githubApi.js";
-import { IndexRequestSchema } from "../src/lib/api/contracts.ts";
+import { INDEX_ANALYZER_VERSION, IndexRequestSchema } from "../src/lib/api/contracts.ts";
 import {
   applySecurityAndCorsHeaders,
   extractClientIp,
@@ -11,6 +11,8 @@ import {
   sendApiError,
   sendApiJson,
 } from "../src/lib/api/http.ts";
+import { getDatabaseClient, isDatabaseConfigured } from "../src/lib/db/client.ts";
+import { createDrizzlePhase4Store, type Phase4Store } from "../src/lib/db/repositories.ts";
 import {
   InvalidRepoUrlError,
   PrivateRepoForbiddenError,
@@ -18,7 +20,7 @@ import {
 import {
   IndexConflictError,
   RedisProtectionUnavailableError,
-  runStaticCodeIndex,
+  runStaticCodeIndexWithSymbols,
   type BuildStaticIndexDeps,
 } from "../src/lib/index/indexService.ts";
 import { TarballFetchError, type TarballLimits } from "../src/lib/index/tarballFetcher.ts";
@@ -32,6 +34,7 @@ export interface IndexHandlerDeps {
   env?: Record<string, string | undefined>;
   redis?: RedisLike;
   ratelimit?: RateLimiterLike;
+  store?: Phase4Store | null;
   indexDeps?: BuildStaticIndexDeps;
   parseBudgetMs?: number;
   limits?: Partial<TarballLimits>;
@@ -137,18 +140,59 @@ export function createIndexHandler(deps: IndexHandlerDeps = {}) {
     const { repoUrl, commitSha, bypassCache } = parsedReq.data;
 
     try {
-      const indexResult = await runStaticCodeIndex(repoUrl, {
-        commitSha,
-        bypassCache,
-        githubToken: env.GITHUB_SERVER_TOKEN || null,
-        env,
-        redis: upstash.redis,
-        parseBudgetMs: deps.parseBudgetMs,
-        limits: deps.limits,
-        signal: abortController.signal,
-        nowMs,
-        deps: deps.indexDeps,
-      });
+      const { index: indexResult, allSymbols, resolvedTarget } = await runStaticCodeIndexWithSymbols(
+        repoUrl,
+        {
+          commitSha,
+          bypassCache,
+          githubToken: env.GITHUB_SERVER_TOKEN || null,
+          env,
+          redis: upstash.redis,
+          parseBudgetMs: deps.parseBudgetMs,
+          limits: deps.limits,
+          signal: abortController.signal,
+          nowMs,
+          deps: deps.indexDeps,
+        }
+      );
+
+      // Persist full searchable symbol catalog + findings to Neon Postgres when configured
+      let store: Phase4Store | null = deps.store ?? null;
+      if (!store && isDatabaseConfigured(env)) {
+        const db = getDatabaseClient(env);
+        if (db) store = createDrizzlePhase4Store(db);
+      }
+      if (store && (allSymbols.length > 0 || !indexResult.cached)) {
+        try {
+          const repoRecord = await store.upsertRepository({
+            owner: resolvedTarget.owner,
+            name: resolvedTarget.repo,
+            isPrivate: false,
+            defaultBranch: resolvedTarget.defaultBranch,
+          });
+          const acquired = await store.acquireOrReuseAnalysisRun({
+            repositoryId: repoRecord.id,
+            commitSha: indexResult.resolvedCommitSha || resolvedTarget.defaultBranch || "head",
+            scoringVersion: "v2.0",
+            analyzerVersion: INDEX_ANALYZER_VERSION,
+            bypassCache,
+            nowMs,
+          });
+          if (acquired.action === "acquired") {
+            await store.finalizeAnalysisRun({
+              runId: acquired.run.id,
+              status: indexResult.partial ? "partial" : "completed",
+              metricsJson: indexResult.codeMetrics as unknown as Record<string, unknown>,
+              partialReasons: indexResult.partialReasons,
+              symbols: allSymbols,
+              findingsList: indexResult.findings,
+              nowMs,
+            });
+          }
+        } catch (dbErr) {
+          logEvent("warn", "api_index_db_persist_failed", { requestId, error: dbErr });
+        }
+      }
 
       logEvent("info", "api_index_completed", {
         requestId,

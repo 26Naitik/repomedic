@@ -271,3 +271,129 @@ export const StaticCodeIndexSchema = z.object({
   }),
 });
 export type StaticCodeIndex = z.infer<typeof StaticCodeIndexSchema>;
+
+export const ASK_PROMPT_VERSION = "ask-v1.0.0";
+export const TRIAGE_PROMPT_VERSION = "triage-v1.0.0";
+
+export const AskCitationSchema = z.object({
+  path: z.string().trim().min(1).max(500),
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  quote: z.string().trim().min(1).max(600),
+});
+export type AskCitation = z.infer<typeof AskCitationSchema>;
+
+export const AskRequestSchema = z.object({
+  repoUrl: z
+    .string()
+    .trim()
+    .min(1, "Repository URL is required.")
+    .max(2048, "Repository URL is too long."),
+  question: z
+    .string()
+    .trim()
+    .min(2, "Question must be at least 2 characters.")
+    .max(2000, "Question must not exceed 2,000 characters."),
+  commitSha: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{7,40}$/i, "Commit SHA must be a 7-40 character hex hash.")
+    .optional(),
+  sessionId: z.string().uuid("Invalid sessionId format.").optional(),
+  sessionToken: z.string().trim().min(16).max(256).optional(),
+  mode: ExplainModeSchema.optional().default("fast"),
+  analysisRunId: z.string().uuid().optional(),
+  findingsSnapshot: z.array(StaticFindingSchema).max(200).optional(),
+  dependencySummary: z
+    .object({
+      ecosystems: z.array(z.string()).max(10).optional(),
+      totalDependencies: z.number().int().nonnegative().optional(),
+      directCount: z.number().int().nonnegative().optional(),
+      packages: z
+        .array(
+          z.object({
+            name: z.string().min(1).max(200),
+            version: z.string().max(100).nullable().optional(),
+            ecosystem: z.string().min(1).max(40),
+            direct: z.boolean().optional(),
+          })
+        )
+        .max(200)
+        .optional(),
+    })
+    .optional(),
+});
+export type AskRequest = z.infer<typeof AskRequestSchema>;
+
+export const RawAskAnswerSchema = z.object({
+  answer: z.string().trim().min(3).max(4000),
+  citations: z.array(AskCitationSchema).max(16).default([]),
+  confidence: z.enum(["high", "medium", "low"]).default("medium"),
+  insufficientEvidence: z.boolean().default(false),
+});
+export type RawAskAnswer = z.infer<typeof RawAskAnswerSchema>;
+
+export const ValidatedAskResponseSchema = z.object({
+  answer: z.string().min(1),
+  citations: z.array(AskCitationSchema),
+  evidenceLevel: z.literal("AI_HYPOTHESIS"),
+  confidence: z.enum(["high", "medium", "low"]),
+  insufficientEvidence: z.boolean(),
+  fallbackReason: z.string().nullable(),
+  droppedCitationsCount: z.number().int().nonnegative(),
+  sessionId: z.string().min(1),
+  sessionToken: z.string().min(16).optional(),
+  turnCount: z.number().int().nonnegative(),
+  maxTurns: z.number().int().positive(),
+  sessionTokensUsed: z.number().int().nonnegative(),
+  maxSessionTokens: z.number().int().positive(),
+  toolCallsUsed: z.number().int().nonnegative(),
+  resolvedCommitSha: z.string().nullable(),
+  modelUsed: z.string(),
+  promptVersion: z.string(),
+  cached: z.boolean(),
+});
+export type ValidatedAskResponse = z.infer<typeof ValidatedAskResponseSchema>;
+
+export const TriageRequestSchema = z.object({
+  repoUrl: z
+    .string()
+    .trim()
+    .min(1, "Repository URL is required.")
+    .max(2048, "Repository URL is too long."),
+  evidenceId: z.string().trim().min(1, "Finding evidenceId is required.").max(128),
+  commitSha: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{7,40}$/i, "Commit SHA must be a 7-40 character hex hash.")
+    .optional(),
+  mode: ExplainModeSchema.optional().default("fast"),
+  finding: StaticFindingSchema.optional(),
+  bypassCache: z.boolean().optional().default(false),
+});
+export type TriageRequest = z.infer<typeof TriageRequestSchema>;
+
+export const RawTriageVerdictSchema = z.object({
+  verdict: z.enum(["likely_true_positive", "likely_false_positive", "needs_manual_review"]),
+  confidence: z.enum(["high", "medium", "low"]),
+  rationale: z.string().trim().min(10).max(1600),
+  remediationSteps: z.array(z.string().trim().min(3).max(300)).min(1).max(6),
+  falsePositiveIndicators: z.array(z.string().trim().min(3).max(240)).max(5).default([]),
+});
+export type RawTriageVerdict = z.infer<typeof RawTriageVerdictSchema>;
+
+export const ValidatedTriageResponseSchema = RawTriageVerdictSchema.extend({
+  evidenceId: z.string().min(1),
+  evidenceLevel: z.literal("AI_HYPOTHESIS"),
+  filePath: z.string().min(1),
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  resolvedCommitSha: z.string().nullable(),
+  cached: z.boolean(),
+  modelUsed: z.string(),
+  promptVersion: z.string(),
+  analyzedAt: z.string().min(1),
+  fallbackUsed: z.boolean(),
+  fallbackReason: z.string().nullable(),
+});
+export type ValidatedTriageResponse = z.infer<typeof ValidatedTriageResponseSchema>;

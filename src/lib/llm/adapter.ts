@@ -1,7 +1,17 @@
 import crypto from "node:crypto";
-import { GoogleGenAI } from "@google/genai";
+import {
+  FunctionCallingConfigMode,
+  GoogleGenAI,
+  type Content,
+  type FunctionDeclaration,
+  type Part,
+} from "@google/genai";
 import { z } from "zod";
-import { RawLlmExplainSchema, type ExplainMode } from "../api/contracts.ts";
+import {
+  RawLlmExplainSchema,
+  RawTriageVerdictSchema,
+  type ExplainMode,
+} from "../api/contracts.ts";
 
 export interface LlmConfig {
   provider: "google";
@@ -163,7 +173,91 @@ export function computeActualMicrodollars(
 
 export interface LlmAdapter {
   config: LlmConfig;
+  promptCachingEnabled: boolean;
   generateStructuredExplain(params: LlmGenerateParams): Promise<LlmGenerateResult>;
+  generateStructuredTriage(
+    params: LlmGenerateParams & { lifecycle?: LlmInvocationLifecycleHooks }
+  ): Promise<LlmGenerateResult>;
+  generateWithTools(params: LlmToolLoopParams): Promise<LlmToolLoopResult>;
+}
+
+export interface LlmInvocationLifecycleHooks {
+  onBeginInvocation?: () => string;
+  onCompleteInvocation?: (
+    invocationId: string,
+    outcome: { actualMicrodollars: number; inputTokens: number; outputTokens: number; model: string }
+  ) => void;
+  onFailOrTimeoutInvocation?: (invocationId: string) => void;
+  onLateOutcome?: (
+    invocationId: string,
+    outcome: { actualMicrodollars: number; inputTokens: number; outputTokens: number; model: string }
+  ) => void;
+}
+
+export interface LlmToolLoopParams {
+  systemInstruction: string;
+  userPrompt: string;
+  historyMessages?: Array<{ role: "user" | "assistant"; content: string }>;
+  toolDeclarations: FunctionDeclaration[];
+  executeToolFn: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  maxRounds?: number;
+  signal?: AbortSignal;
+  lifecycle?: LlmInvocationLifecycleHooks;
+}
+
+export interface LlmToolLoopResult {
+  rawText: string;
+  roundsUsed: number;
+  telemetry: LlmTelemetry;
+}
+
+export function isPromptCachingEnabled(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  return (env.LLM_ENABLE_PROMPT_CACHING || "").trim().toLowerCase() === "true";
+}
+
+interface RawGeminiResponseShape {
+  text?: string;
+  candidates?: Array<{
+    content?: {
+      parts?: Part[];
+    };
+  }>;
+  functionCalls?: Array<{
+    id?: string;
+    name?: string;
+    args?: Record<string, unknown>;
+  }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+    totalTokenCount?: number;
+  };
+}
+
+function extractTelemetryFromUsage(
+  usage: RawGeminiResponseShape["usageMetadata"] | undefined,
+  config: LlmConfig,
+  latencyMs: number
+): LlmTelemetry {
+  const inputTokens = Number(usage?.promptTokenCount) || 0;
+  const candidatesTokens = Number(usage?.candidatesTokenCount) || 0;
+  const thoughtsTokens = Number(usage?.thoughtsTokenCount) || 0;
+  const outputTokens = candidatesTokens + thoughtsTokens;
+  const totalTokens = Number(usage?.totalTokenCount) || inputTokens + outputTokens;
+  const estimatedMicrodollars = computeActualMicrodollars(inputTokens, outputTokens, config);
+  return {
+    provider: config.provider,
+    modelId: config.modelId,
+    mode: config.mode,
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    estimatedMicrodollars,
+    latencyMs,
+  };
 }
 
 export function createGoogleGeminiAdapter(
@@ -172,21 +266,14 @@ export function createGoogleGeminiAdapter(
     env?: Record<string, string | undefined>;
     generateContentFn?: (params: {
       model: string;
-      contents: string;
+      contents: unknown;
       config: Record<string, unknown>;
-    }) => Promise<{
-      text?: string;
-      usageMetadata?: {
-        promptTokenCount?: number;
-        candidatesTokenCount?: number;
-        thoughtsTokenCount?: number;
-        totalTokenCount?: number;
-      };
-    }>;
+    }) => Promise<RawGeminiResponseShape>;
   } = {}
 ): LlmAdapter {
   const env = options.env || process.env;
   const config = resolveLlmConfig(mode, env);
+  const promptCachingEnabled = isPromptCachingEnabled(env);
 
   const apiKey = typeof env.LLM_API_KEY === "string" ? env.LLM_API_KEY.trim() : "";
   if (!options.generateContentFn && !apiKey) {
@@ -194,29 +281,143 @@ export function createGoogleGeminiAdapter(
   }
 
   const ai = options.generateContentFn ? null : new GoogleGenAI({ apiKey });
-  const responseJsonSchema = z.toJSONSchema(RawLlmExplainSchema);
+  const explainJsonSchema = z.toJSONSchema(RawLlmExplainSchema);
+  const triageJsonSchema = z.toJSONSchema(RawTriageVerdictSchema);
+
+  async function invokeSingleCall(
+    requestPayload: {
+      model: string;
+      contents: unknown;
+      config: Record<string, unknown>;
+    },
+    signal?: AbortSignal,
+    lifecycle?: LlmInvocationLifecycleHooks
+  ): Promise<{ response: RawGeminiResponseShape; telemetry: LlmTelemetry }> {
+    const startedAt = Date.now();
+    const timeoutController = new AbortController();
+    let timedOut = false;
+    let settledBeforeAbort = false;
+
+    const invocationId = lifecycle?.onBeginInvocation?.();
+
+    const onExternalAbort = () => timeoutController.abort();
+    if (signal?.aborted) {
+      if (invocationId) {
+        lifecycle?.onFailOrTimeoutInvocation?.(invocationId);
+      }
+      throw new LlmProviderError("Request aborted before Gemini call.", 499, "aborted");
+    }
+    if (signal) {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const timerId = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort();
+    }, config.timeoutMs);
+
+    const payloadWithSignal = {
+      ...requestPayload,
+      config: {
+        ...requestPayload.config,
+        abortSignal: timeoutController.signal,
+      },
+    };
+
+    const providerPromise: Promise<RawGeminiResponseShape> = options.generateContentFn
+      ? options.generateContentFn(payloadWithSignal)
+      : (ai!.models.generateContent(payloadWithSignal as never) as Promise<RawGeminiResponseShape>);
+
+    // Attach late-resolution listener so if an in-flight call resolves AFTER
+    // deadline/timeout triggers Case 3, confirmed usage settles atomically upward.
+    const abortRacePromise = new Promise<never>((_resolve, reject) => {
+      if (timeoutController.signal.aborted) {
+        reject(new Error("ABORTED"));
+        return;
+      }
+      timeoutController.signal.addEventListener(
+        "abort",
+        () => reject(new Error(timedOut ? "TIMEOUT" : "ABORTED")),
+        { once: true }
+      );
+    });
+
+    try {
+      const response = await Promise.race([providerPromise, abortRacePromise]);
+      settledBeforeAbort = true;
+      const telemetry = extractTelemetryFromUsage(
+        response?.usageMetadata,
+        config,
+        Math.max(0, Date.now() - startedAt)
+      );
+      if (invocationId) {
+        if (response?.usageMetadata) {
+          lifecycle?.onCompleteInvocation?.(invocationId, {
+            actualMicrodollars: telemetry.estimatedMicrodollars,
+            inputTokens: telemetry.inputTokens,
+            outputTokens: telemetry.outputTokens,
+            model: config.modelId,
+          });
+        } else {
+          lifecycle?.onFailOrTimeoutInvocation?.(invocationId);
+        }
+      }
+      return { response, telemetry };
+    } catch (err: any) {
+      if (!settledBeforeAbort && invocationId) {
+        lifecycle?.onFailOrTimeoutInvocation?.(invocationId);
+        if (lifecycle?.onLateOutcome) {
+          providerPromise.then(
+            (lateResponse) => {
+              if (lateResponse?.usageMetadata) {
+                const lateTelemetry = extractTelemetryFromUsage(
+                  lateResponse.usageMetadata,
+                  config,
+                  Math.max(0, Date.now() - startedAt)
+                );
+                lifecycle.onLateOutcome!(invocationId, {
+                  actualMicrodollars: lateTelemetry.estimatedMicrodollars,
+                  inputTokens: lateTelemetry.inputTokens,
+                  outputTokens: lateTelemetry.outputTokens,
+                  model: config.modelId,
+                });
+              }
+            },
+            () => {}
+          );
+        }
+      }
+
+      if (signal?.aborted) {
+        throw new LlmProviderError("Request aborted or deadline exceeded.", 504, "deadline_exceeded");
+      }
+      if (timedOut || err?.message === "TIMEOUT") {
+        throw new LlmProviderError(
+          `Gemini request timed out after ${Math.round(config.timeoutMs / 1000)}s.`,
+          504,
+          "llm_timeout"
+        );
+      }
+      if (err instanceof LlmProviderError) {
+        throw err;
+      }
+      const status = Number(err?.status) === 429 ? 429 : 502;
+      const code = status === 429 ? "llm_upstream_rate_limit" : "llm_provider_error";
+      throw new LlmProviderError("Upstream AI model request failed.", status, code);
+    } finally {
+      clearTimeout(timerId);
+      if (signal) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+  }
 
   return {
     config,
+    promptCachingEnabled,
     async generateStructuredExplain({ systemInstruction, userPrompt, signal }) {
-      const startedAt = Date.now();
-      const timeoutController = new AbortController();
-      let timedOut = false;
-      const onExternalAbort = () => timeoutController.abort();
-
-      if (signal?.aborted) {
-        throw new LlmProviderError("Request aborted before Gemini call.", 499, "aborted");
-      }
-      if (signal) {
-        signal.addEventListener("abort", onExternalAbort, { once: true });
-      }
-      const timerId = setTimeout(() => {
-        timedOut = true;
-        timeoutController.abort();
-      }, config.timeoutMs);
-
-      try {
-        const requestPayload = {
+      const { response, telemetry } = await invokeSingleCall(
+        {
           model: config.modelId,
           contents: userPrompt,
           config: {
@@ -224,65 +425,190 @@ export function createGoogleGeminiAdapter(
             temperature: config.temperature,
             maxOutputTokens: config.maxOutputTokens,
             responseMimeType: "application/json",
-            responseJsonSchema,
-            abortSignal: timeoutController.signal,
+            responseJsonSchema: explainJsonSchema,
           },
-        };
+        },
+        signal
+      );
 
-        const response = options.generateContentFn
-          ? await options.generateContentFn(requestPayload)
-          : await ai!.models.generateContent(requestPayload);
+      return {
+        rawText: typeof response?.text === "string" ? response.text : "",
+        telemetry,
+      };
+    },
+    async generateStructuredTriage({ systemInstruction, userPrompt, signal, lifecycle }) {
+      const { response, telemetry } = await invokeSingleCall(
+        {
+          model: config.modelId,
+          contents: userPrompt,
+          config: {
+            systemInstruction,
+            temperature: config.temperature,
+            maxOutputTokens: Math.min(config.maxOutputTokens, 1200),
+            responseMimeType: "application/json",
+            responseJsonSchema: triageJsonSchema,
+          },
+        },
+        signal,
+        lifecycle
+      );
 
-        const latencyMs = Math.max(0, Date.now() - startedAt);
-        const usage = response?.usageMetadata;
-        const inputTokens = Number(usage?.promptTokenCount) || 0;
-        const candidatesTokens = Number(usage?.candidatesTokenCount) || 0;
-        const thoughtsTokens = Number(usage?.thoughtsTokenCount) || 0;
-        const outputTokens = candidatesTokens + thoughtsTokens;
-        const totalTokens = Number(usage?.totalTokenCount) || inputTokens + outputTokens;
+      return {
+        rawText: typeof response?.text === "string" ? response.text : "",
+        telemetry,
+      };
+    },
+    async generateWithTools({
+      systemInstruction,
+      userPrompt,
+      historyMessages = [],
+      toolDeclarations,
+      executeToolFn,
+      maxRounds = 6,
+      signal,
+      lifecycle,
+    }) {
+      const startedAt = Date.now();
+      const contents: Content[] = [
+        ...historyMessages.map((msg) => ({
+          role: msg.role === "assistant" ? "model" : "user",
+          parts: [{ text: msg.content }],
+        })),
+        {
+          role: "user",
+          parts: [{ text: userPrompt }],
+        },
+      ];
 
-        const estimatedMicrodollars = computeActualMicrodollars(
-          inputTokens,
-          outputTokens,
-          config
+      let totalInputTokens = 0;
+      let totalOutputTokens = 0;
+      let totalMicrodollars = 0;
+      let roundsUsed = 0;
+      let finalRawText = "";
+
+      for (let round = 0; round < maxRounds; round += 1) {
+        if (signal?.aborted) {
+          throw new LlmProviderError("Ask deadline reached before model turn.", 504, "deadline_exceeded");
+        }
+        roundsUsed += 1;
+
+        const { response, telemetry } = await invokeSingleCall(
+          {
+            model: config.modelId,
+            contents,
+            config: {
+              systemInstruction,
+              temperature: config.temperature,
+              maxOutputTokens: config.maxOutputTokens,
+              tools: [{ functionDeclarations: toolDeclarations }],
+              toolConfig: {
+                functionCallingConfig: {
+                  mode: FunctionCallingConfigMode.AUTO,
+                },
+              },
+            },
+          },
+          signal,
+          lifecycle
         );
 
-        return {
-          rawText: typeof response?.text === "string" ? response.text : "",
-          telemetry: {
-            provider: config.provider,
-            modelId: config.modelId,
-            mode: config.mode,
-            inputTokens,
-            outputTokens,
-            totalTokens,
-            estimatedMicrodollars,
-            latencyMs,
-          },
-        };
-      } catch (err: any) {
-        if (signal?.aborted) {
-          throw new LlmProviderError("Explain request aborted.", 499, "aborted");
+        totalInputTokens += telemetry.inputTokens;
+        totalOutputTokens += telemetry.outputTokens;
+        totalMicrodollars += telemetry.estimatedMicrodollars;
+
+        const calls = Array.isArray(response?.functionCalls) ? response.functionCalls : [];
+        if (calls.length === 0) {
+          finalRawText = typeof response?.text === "string" ? response.text : "";
+          break;
         }
-        if (timedOut) {
-          throw new LlmProviderError(
-            `Gemini request timed out after ${Math.round(config.timeoutMs / 1000)}s.`,
-            504,
-            "llm_timeout"
+
+        const modelParts = response?.candidates?.[0]?.content?.parts;
+        if (Array.isArray(modelParts) && modelParts.length > 0) {
+          contents.push({
+            role: "model",
+            parts: modelParts as Content["parts"],
+          });
+        } else {
+          contents.push({
+            role: "model",
+            parts: calls.map((c) => ({
+              functionCall: {
+                id: c.id,
+                name: c.name || "",
+                args: c.args || {},
+              },
+            })),
+          });
+        }
+
+        const toolResponseParts: Array<Record<string, unknown>> = [];
+        for (const call of calls) {
+          if (signal?.aborted) {
+            throw new LlmProviderError("Ask deadline exceeded during tool execution.", 504, "deadline_exceeded");
+          }
+          const fnName = call.name || "";
+          const toolOutput = await executeToolFn(fnName, call.args || {});
+          toolResponseParts.push({
+            functionResponse: {
+              ...(call.id ? { id: call.id } : {}),
+              name: fnName,
+              response: toolOutput,
+            },
+          });
+        }
+
+        contents.push({
+          role: "user",
+          parts: toolResponseParts as Content["parts"],
+        });
+
+        // On final allowed round if model kept calling tools, request final JSON synthesis cleanly
+        if (round === maxRounds - 1 && !signal?.aborted) {
+          roundsUsed += 1;
+          const synth = await invokeSingleCall(
+            {
+              model: config.modelId,
+              contents: [
+                ...contents,
+                {
+                  role: "user",
+                  parts: [
+                    {
+                      text: "Tool rounds limit reached. Output your final strictly grounded JSON response now with { answer, citations, confidence, insufficientEvidence }.",
+                    },
+                  ],
+                },
+              ],
+              config: {
+                systemInstruction,
+                temperature: config.temperature,
+                maxOutputTokens: config.maxOutputTokens,
+              },
+            },
+            signal,
+            lifecycle
           );
-        }
-        if (err instanceof LlmProviderError) {
-          throw err;
-        }
-        const status = Number(err?.status) === 429 ? 429 : 502;
-        const code = status === 429 ? "llm_upstream_rate_limit" : "llm_provider_error";
-        throw new LlmProviderError("Upstream AI model request failed.", status, code);
-      } finally {
-        clearTimeout(timerId);
-        if (signal) {
-          signal.removeEventListener("abort", onExternalAbort);
+          totalInputTokens += synth.telemetry.inputTokens;
+          totalOutputTokens += synth.telemetry.outputTokens;
+          totalMicrodollars += synth.telemetry.estimatedMicrodollars;
+          finalRawText = typeof synth.response?.text === "string" ? synth.response.text : "";
         }
       }
+
+      return {
+        rawText: finalRawText,
+        roundsUsed,
+        telemetry: {
+          provider: config.provider,
+          modelId: config.modelId,
+          mode: config.mode,
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+          totalTokens: totalInputTokens + totalOutputTokens,
+          estimatedMicrodollars: Math.max(1, totalMicrodollars),
+          latencyMs: Math.max(0, Date.now() - startedAt),
+        },
+      };
     },
   };
 }

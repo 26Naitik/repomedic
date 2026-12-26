@@ -34,6 +34,9 @@ jobs:
       - name: Offline AI grounding evals
         run: node tests/evals/runExplainEval.mjs
 
+      - name: Offline Ask RepoMedic evals
+        run: node tests/evals/runAskEval.mjs
+
       - name: Vitest unit and component tests
         run: npm test
 

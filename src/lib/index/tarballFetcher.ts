@@ -211,6 +211,10 @@ function getExtension(relPath: string): string {
   return idx >= 0 ? base.slice(idx).toLowerCase() : "";
 }
 
+export function isBinaryExtension(relPath: string): boolean {
+  return BINARY_EXTENSIONS.has(getExtension(relPath));
+}
+
 function shouldSkipDirectory(relPath: string): boolean {
   const parts = relPath.split("/");
   // Check directory segments (exclude filename itself)
@@ -222,7 +226,7 @@ function shouldSkipDirectory(relPath: string): boolean {
   return false;
 }
 
-function isBinaryBuffer(buf: Buffer): boolean {
+export function isBinaryBuffer(buf: Buffer): boolean {
   const checkLen = Math.min(buf.length, 4096);
   for (let i = 0; i < checkLen; i += 1) {
     if (buf[i] === 0) return true;

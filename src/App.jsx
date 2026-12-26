@@ -28,6 +28,8 @@ import {
 } from "./services/historyDb";
 import { ExplainApiError, requestRepoExplain } from "./services/explainApi";
 import { IndexApiError, requestStaticCodeIndex } from "./services/indexApi";
+import { AskApiError, requestAskRepoMedic } from "./services/askApi";
+import { TriageApiError, requestFindingTriage } from "./services/triageApi";
 
 // App state machine: "idle" | "loading" | "results" | "error"
 function formatRetryTiming(rateLimit) {
@@ -81,6 +83,18 @@ export default function App() {
     status: "idle",
     error: null,
   });
+  const [askState, setAskState] = useState({
+    status: "idle",
+    sessionId: null,
+    sessionToken: null,
+    turnCount: 0,
+    maxTurns: 12,
+    tokensUsed: 0,
+    maxSessionTokens: 30_000,
+    messages: [],
+    error: null,
+  });
+  const [triageByEvidenceId, setTriageByEvidenceId] = useState({});
   const scanGenerationRef = useRef(0);
   const activeScanIdRef = useRef(null);
   const historyQueueRef = useRef(Promise.resolve());
@@ -92,9 +106,12 @@ export default function App() {
   const scorecardAbortRef = useRef(null);
   const explainAbortRef = useRef(null);
   const staticIndexAbortRef = useRef(null);
+  const askAbortRef = useRef(null);
+  const triageAbortMapRef = useRef(new Map());
   const rawDataRef = useRef(null);
 
   useEffect(() => {
+    const triageAborts = triageAbortMapRef.current;
     return () => {
       analyzeAbortRef.current?.abort();
       commitRetryAbortRef.current?.abort();
@@ -103,6 +120,11 @@ export default function App() {
       scorecardAbortRef.current?.abort();
       explainAbortRef.current?.abort();
       staticIndexAbortRef.current?.abort();
+      askAbortRef.current?.abort();
+      for (const ctrl of triageAborts.values()) {
+        ctrl.abort();
+      }
+      triageAborts.clear();
     };
   }, []);
 
@@ -333,6 +355,11 @@ export default function App() {
     scorecardAbortRef.current?.abort();
     explainAbortRef.current?.abort();
     staticIndexAbortRef.current?.abort();
+    askAbortRef.current?.abort();
+    for (const ctrl of triageAbortMapRef.current.values()) {
+      ctrl.abort();
+    }
+    triageAbortMapRef.current.clear();
     commitRetryInFlightRef.current = false;
     const generation = ++scanGenerationRef.current;
 
@@ -352,6 +379,18 @@ export default function App() {
     setHistoryState({ status: "loading", snapshots: [], corruptedCount: 0, error: null });
     setExplainState({ status: "idle", mode: "fast", data: null, error: null });
     setStaticIndexState({ status: "idle", error: null });
+    setAskState({
+      status: "idle",
+      sessionId: null,
+      sessionToken: null,
+      turnCount: 0,
+      maxTurns: 12,
+      tokensUsed: 0,
+      maxSessionTokens: 30_000,
+      messages: [],
+      error: null,
+    });
+    setTriageByEvidenceId({});
     rawDataRef.current = null;
     setRawData(null);
     setAnalysis(null);
@@ -833,6 +872,186 @@ export default function App() {
     }
   }
 
+  function handleResetAskSession() {
+    askAbortRef.current?.abort();
+    setAskState({
+      status: "idle",
+      sessionId: null,
+      sessionToken: null,
+      turnCount: 0,
+      maxTurns: 12,
+      tokensUsed: 0,
+      maxSessionTokens: 30_000,
+      messages: [],
+      error: null,
+    });
+  }
+
+  async function handleSendAskQuestion(questionText, { mode = "fast" } = {}) {
+    const snapshot = rawDataRef.current || rawData;
+    const targetUrl = snapshot?.repoUrl || repoUrl;
+    if (!targetUrl || snapshot?.isPrivate === true) return;
+    if (askState.status === "loading") return;
+
+    askAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    askAbortRef.current = controller;
+    const generation = scanGenerationRef.current;
+
+    setAskState((prev) => ({
+      ...prev,
+      status: "loading",
+      error: null,
+      messages: [...prev.messages, { role: "user", content: questionText }],
+    }));
+
+    const depSummary = snapshot?.dependencyInventory
+      ? {
+          ecosystems: snapshot.dependencyInventory.ecosystems || [],
+          totalDependencies: snapshot.dependencyInventory.totalDependencies || 0,
+          directCount: snapshot.dependencyInventory.directCount || 0,
+          packages: (snapshot.dependencyInventory.scannableDependencies || [])
+            .slice(0, 150)
+            .map((d) => ({
+              name: d.name,
+              version: d.version,
+              ecosystem: d.ecosystem,
+              direct: Boolean(d.direct),
+            })),
+        }
+      : undefined;
+
+    try {
+      const result = await requestAskRepoMedic({
+        repoUrl: targetUrl,
+        question: questionText,
+        commitSha: snapshot?.staticCodeIndex?.resolvedCommitSha || snapshot?.lastCommitSha || undefined,
+        sessionId: askState.sessionId || undefined,
+        sessionToken: askState.sessionToken || undefined,
+        mode,
+        findingsSnapshot: snapshot?.staticCodeIndex?.findings || undefined,
+        dependencySummary: depSummary,
+        signal: controller?.signal || null,
+      });
+
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
+
+      setAskState((prev) => ({
+        status: "ready",
+        sessionId: result.sessionId || prev.sessionId,
+        sessionToken: result.sessionToken || prev.sessionToken,
+        turnCount: Number(result.turnCount) || prev.turnCount + 1,
+        maxTurns: Number(result.maxTurns) || prev.maxTurns,
+        tokensUsed: Number(result.sessionTokensUsed) || prev.tokensUsed,
+        maxSessionTokens: Number(result.maxSessionTokens) || prev.maxSessionTokens,
+        messages: [
+          ...prev.messages,
+          {
+            role: "assistant",
+            content: result.answer,
+            citations: result.citations || [],
+            meta: {
+              confidence: result.confidence,
+              insufficientEvidence: Boolean(result.insufficientEvidence),
+              fallbackReason: result.fallbackReason || null,
+              toolCallsUsed: result.toolCallsUsed ?? 0,
+              resolvedCommitSha: result.resolvedCommitSha || null,
+            },
+          },
+        ],
+        error: null,
+      }));
+    } catch (err) {
+      if (
+        err?.name === "AbortError" ||
+        controller?.signal?.aborted ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      const message =
+        err instanceof AskApiError
+          ? err.message
+          : "Unable to get a cited response right now.";
+      setAskState((prev) => ({
+        ...prev,
+        status: "error",
+        error: message,
+      }));
+    }
+  }
+
+  async function handleTriageFinding(finding, { bypassCache = false } = {}) {
+    const snapshot = rawDataRef.current || rawData;
+    const targetUrl = snapshot?.repoUrl || repoUrl;
+    if (!targetUrl || snapshot?.isPrivate === true || !finding?.id) return;
+
+    const prevCtrl = triageAbortMapRef.current.get(finding.id);
+    prevCtrl?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (controller) triageAbortMapRef.current.set(finding.id, controller);
+    const generation = scanGenerationRef.current;
+
+    setTriageByEvidenceId((prev) => ({
+      ...prev,
+      [finding.id]: {
+        status: "loading",
+        data: prev[finding.id]?.data || null,
+        error: null,
+      },
+    }));
+
+    try {
+      const result = await requestFindingTriage({
+        repoUrl: targetUrl,
+        evidenceId: finding.id,
+        commitSha: snapshot?.staticCodeIndex?.resolvedCommitSha || snapshot?.lastCommitSha || undefined,
+        finding,
+        bypassCache,
+        signal: controller?.signal || null,
+      });
+
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
+
+      setTriageByEvidenceId((prev) => ({
+        ...prev,
+        [finding.id]: {
+          status: "ready",
+          data: result,
+          error: null,
+        },
+      }));
+    } catch (err) {
+      if (
+        err?.name === "AbortError" ||
+        controller?.signal?.aborted ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      const message =
+        err instanceof TriageApiError
+          ? err.message
+          : "Unable to run AI triage right now.";
+      setTriageByEvidenceId((prev) => ({
+        ...prev,
+        [finding.id]: {
+          status: "error",
+          data: prev[finding.id]?.data || null,
+          error: message,
+        },
+      }));
+    } finally {
+      if (triageAbortMapRef.current.get(finding.id) === controller) {
+        triageAbortMapRef.current.delete(finding.id);
+      }
+    }
+  }
+
   function handleReset() {
     analyzeAbortRef.current?.abort();
     commitRetryAbortRef.current?.abort();
@@ -842,6 +1061,11 @@ export default function App() {
     scorecardAbortRef.current?.abort();
     explainAbortRef.current?.abort();
     staticIndexAbortRef.current?.abort();
+    askAbortRef.current?.abort();
+    for (const ctrl of triageAbortMapRef.current.values()) {
+      ctrl.abort();
+    }
+    triageAbortMapRef.current.clear();
     commitRetryInFlightRef.current = false;
     scanGenerationRef.current += 1;
     activeScanIdRef.current = null;
@@ -849,6 +1073,18 @@ export default function App() {
     setHistoryState({ status: "idle", snapshots: [], corruptedCount: 0, error: null });
     setExplainState({ status: "idle", mode: "fast", data: null, error: null });
     setStaticIndexState({ status: "idle", error: null });
+    setAskState({
+      status: "idle",
+      sessionId: null,
+      sessionToken: null,
+      turnCount: 0,
+      maxTurns: 12,
+      tokensUsed: 0,
+      maxSessionTokens: 30_000,
+      messages: [],
+      error: null,
+    });
+    setTriageByEvidenceId({});
     rawDataRef.current = null;
     setState("idle");
     setRepoUrl("");
@@ -925,6 +1161,11 @@ export default function App() {
                   onGenerateExplain={handleGenerateExplain}
                   staticIndexState={staticIndexState}
                   onRunStaticIndex={handleRunStaticIndex}
+                  askState={askState}
+                  onSendAskQuestion={handleSendAskQuestion}
+                  onResetAskSession={handleResetAskSession}
+                  triageByEvidenceId={triageByEvidenceId}
+                  onTriageFinding={handleTriageFinding}
                 />
               </motion.div>
             )}

@@ -237,7 +237,7 @@ function sortVulnerabilitiesForExport(vulns = []) {
  */
 export function formatMarkdownReport(
   analysis,
-  { isPrivate = false, generatedAt = null } = {}
+  { isPrivate = false, generatedAt = null, triageByEvidenceId = null } = {}
 ) {
   if (!isPlainObject(analysis)) {
     return "# RepoMedic Diagnostic Report\n\n> Report unavailable: no repository analysis data provided.\n";
@@ -690,6 +690,24 @@ export function formatMarkdownReport(
         lines.push(`*Omitted ${staticFindings.length - 30} additional static scanner findings for brevity.*`);
       }
     }
+
+    if (isPlainObject(triageByEvidenceId)) {
+      const triagedEntries = Object.entries(triageByEvidenceId)
+        .filter(([, entry]) => isPlainObject(entry) && isPlainObject(entry.data))
+        .map(([evId, entry]) => [evId, entry.data]);
+      if (triagedEntries.length > 0) {
+        lines.push("");
+        lines.push("### AI Triage Assessments (`AI_HYPOTHESIS`)");
+        lines.push("");
+        lines.push("| Finding ID | Verdict | Confidence | Rationale Summary |");
+        lines.push("|---|---|---|---|");
+        for (const [evId, triageData] of triagedEntries.slice(0, 30)) {
+          lines.push(
+            `| ${escapeMarkdownTableCell(evId)} | ${escapeMarkdownTableCell(triageData.verdict)} | ${escapeMarkdownTableCell(triageData.confidence)} | ${escapeMarkdownTableCell(triageData.rationale)} |`
+          );
+        }
+      }
+    }
   }
   lines.push("");
 
@@ -747,6 +765,7 @@ export function formatMarkdownReport(
   lines.push("- **`sampled`**: Measured over a bounded API sample (e.g., oldest 50 open non-PR issues, latest 50 closed PRs, or latest 100 commits); not exhaustive across full repository history.");
   lines.push("- **`HEURISTIC`**: Deterministic filename/directory or weight-based inference; caveats apply cleanly when the Git tree is truncated.");
   lines.push("- **`not_measured` / `not_scanned` / `unavailable` / `partial`**: Signal absent, incomplete, or unsupported without backend AST analysis — never substituted with `0`.");
+  lines.push("- **`AI_HYPOTHESIS`**: Advisory AI explanation, Q&A, or finding triage derived from retrieved context — never overrides `VERIFIED` or `STATIC` rules.");
   lines.push("");
 
   return lines.join("\n");

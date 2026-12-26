@@ -6,6 +6,7 @@ import {
   sendApiError,
   sendApiJson,
 } from "../src/lib/api/http.ts";
+import { isDatabaseConfigured } from "../src/lib/db/client.ts";
 import {
   isKillSwitchEnabled,
   isRedisConfigured,
@@ -69,6 +70,7 @@ export function createHealthHandler(
         },
         protection: {
           redisConfigured,
+          databaseConfigured: isDatabaseConfigured(env),
           githubServerTokenConfigured: Boolean(
             typeof env.GITHUB_SERVER_TOKEN === "string" && env.GITHUB_SERVER_TOKEN.trim()
           ),

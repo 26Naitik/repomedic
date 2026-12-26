@@ -158,7 +158,13 @@ export async function defaultResolvePublicRepoTarget(
   };
 }
 
-export async function runStaticCodeIndex(
+export interface StaticCodeIndexWithSymbolsResult {
+  index: StaticCodeIndex;
+  allSymbols: StaticSymbol[];
+  resolvedTarget: ResolvedPublicRepoTarget;
+}
+
+export async function runStaticCodeIndexWithSymbols(
   repoUrl: string,
   options: {
     commitSha?: string;
@@ -172,7 +178,7 @@ export async function runStaticCodeIndex(
     nowMs?: number;
     deps?: BuildStaticIndexDeps;
   } = {}
-): Promise<StaticCodeIndex> {
+): Promise<StaticCodeIndexWithSymbolsResult> {
   const startedAt = Date.now();
   const parsedUrl = parseGitHubUrl(repoUrl);
   if (!parsedUrl) {
@@ -219,8 +225,12 @@ export async function runStaticCodeIndex(
     }
     if (cached && cached.repoKey === target.repoKey) {
       return {
-        ...cached,
-        cached: true,
+        index: {
+          ...cached,
+          cached: true,
+        },
+        allSymbols: [],
+        resolvedTarget: target,
       };
     }
   }
@@ -241,7 +251,11 @@ export async function runStaticCodeIndex(
         try {
           const maybeCached = await getCachedIndex<StaticCodeIndex>(options.redis, cacheKey);
           if (maybeCached && maybeCached.repoKey === target.repoKey) {
-            return { ...maybeCached, cached: true };
+            return {
+              index: { ...maybeCached, cached: true },
+              allSymbols: [],
+              resolvedTarget: target,
+            };
           }
         } catch {
           throw new RedisProtectionUnavailableError(
@@ -301,16 +315,14 @@ export async function runStaticCodeIndex(
           extractions.push(extraction);
 
           for (const sym of extraction.symbols) {
-            if (sym.kind !== "class") {
-              allSymbols.push({
-                name: sym.name,
-                kind: sym.kind,
-                filePath: file.path,
-                startLine: sym.startLine,
-                endLine: sym.endLine,
-                complexity: sym.complexity,
-              });
-            }
+            allSymbols.push({
+              name: sym.name,
+              kind: sym.kind,
+              filePath: file.path,
+              startLine: sym.startLine,
+              endLine: sym.endLine,
+              complexity: sym.complexity,
+            });
           }
 
           const fileSinks = scanTreeForDangerousSinks(file.path, lang, file.content, tree);
@@ -427,7 +439,8 @@ export async function runStaticCodeIndex(
     const todoDensityPer1kLoc =
       totalLines > 0 ? Number(((todoCount / totalLines) * 1000).toFixed(2)) : 0;
 
-    const topComplexFunctions = [...allSymbols]
+    const topComplexFunctions = allSymbols
+      .filter((s) => s.kind !== "class")
       .sort((a, b) => b.complexity - a.complexity || a.filePath.localeCompare(b.filePath, "en"))
       .slice(0, MAX_TOP_COMPLEX_FUNCTIONS);
 
@@ -495,12 +508,35 @@ export async function runStaticCodeIndex(
       await setCachedIndex(options.redis, cacheKey, result).catch(() => false);
     }
 
-    return result;
+    return {
+      index: result,
+      allSymbols,
+      resolvedTarget: target,
+    };
   } finally {
     if (options.redis && lockAcquired) {
       await releaseIndexLock(options.redis, lockKey);
     }
   }
+}
+
+export async function runStaticCodeIndex(
+  repoUrl: string,
+  options: {
+    commitSha?: string;
+    bypassCache?: boolean;
+    githubToken?: string | null;
+    env?: Record<string, string | undefined>;
+    redis?: RedisLike | null;
+    parseBudgetMs?: number;
+    limits?: Partial<TarballLimits>;
+    signal?: AbortSignal;
+    nowMs?: number;
+    deps?: BuildStaticIndexDeps;
+  } = {}
+): Promise<StaticCodeIndex> {
+  const { index } = await runStaticCodeIndexWithSymbols(repoUrl, options);
+  return index;
 }
 
 export class IndexConflictError extends Error {

@@ -483,4 +483,61 @@ describe("markdownExport (M1.7)", () => {
     expect(md).toContain("SEC_GITHUB_TOKEN");
     expect(md).toContain("Sensitive files blocked: 1");
   });
+
+  it("exports optional AI finding triage assessments strictly under AI_HYPOTHESIS and escapes Markdown injection", () => {
+    const md = formatMarkdownReport(
+      makeFullAnalysis({
+        staticCodeIndex: {
+          partial: false,
+          partialReasons: [],
+          stats: {
+            indexedFilesCount: 5,
+            importEdgesCount: 3,
+            unresolvedImportsCount: 0,
+            deadModuleCount: 0,
+            testToSourceMappedCount: 1,
+            skippedSensitiveFilesCount: 0,
+            skippedOversizedCount: 0,
+            skippedBinaryCount: 0,
+          },
+          codeMetrics: {
+            totalLines: 200,
+            avgFileSizeBytes: 500,
+            avgComplexity: 1.5,
+            maxComplexity: 3,
+            todoCount: 0,
+            todoDensityPer1kLoc: 0,
+          },
+          findings: [
+            {
+              id: "SEC-001",
+              severity: "CRITICAL",
+              ruleId: "SEC_GITHUB_TOKEN",
+              filePath: "src/config.js",
+              startLine: 12,
+              title: "GitHub token literal",
+              maskedSnippet: "const k = 'ghp_****...9012'",
+            },
+          ],
+        },
+      }),
+      {
+        triageByEvidenceId: {
+          "SEC-001": {
+            status: "ready",
+            data: {
+              verdict: "likely_true_positive",
+              confidence: "high",
+              rationale: "Confirmed credential literal | <script>alert(1)</script>",
+            },
+          },
+        },
+      }
+    );
+
+    expect(md).toContain("### AI Triage Assessments (`AI_HYPOTHESIS`)");
+    expect(md).toContain("likely_true_positive");
+    expect(md).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(md).toContain("AI_HYPOTHESIS");
+  });
 });
