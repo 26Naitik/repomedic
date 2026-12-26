@@ -9,7 +9,7 @@ export const BUDGET_ALERT_THRESHOLD_RATIO = 0.8;
 
 export interface RedisLike {
   get<T = unknown>(key: string): Promise<T | null>;
-  set(key: string, value: unknown, options?: { ex?: number }): Promise<unknown>;
+  set(key: string, value: unknown, options?: { ex?: number; nx?: boolean }): Promise<unknown>;
   del(...keys: string[]): Promise<number>;
   incrby(key: string, increment: number): Promise<number>;
   expire(key: string, seconds: number): Promise<number>;
@@ -140,7 +140,10 @@ export class InMemoryRedisStore implements RedisLike {
     }
   }
 
-  async set(key: string, value: unknown, options?: { ex?: number }): Promise<string> {
+  async set(key: string, value: unknown, options?: { ex?: number; nx?: boolean }): Promise<string | null> {
+    if (options?.nx && this.getEntry(key) !== null) {
+      return null;
+    }
     const serialized = typeof value === "string" ? value : JSON.stringify(value);
     const expiresAtMs =
       typeof options?.ex === "number" && options.ex > 0
@@ -357,6 +360,52 @@ export async function setCachedExplain(
   ttlSeconds = DEFAULT_CACHE_TTL_SECONDS
 ): Promise<void> {
   await redis.set(cacheKey, payload, { ex: ttlSeconds });
+}
+
+export const MAX_COMPACT_INDEX_CACHE_BYTES = 512 * 1024; // 512 KB compact cache cap
+
+export function buildIndexCacheKey(
+  repoKey: string,
+  resolvedCommitSha: string | null,
+  analyzerVersion: string
+): string {
+  const sha = resolvedCommitSha || "head";
+  return `llm:index:${repoKey.toLowerCase()}:${sha}:${analyzerVersion}`;
+}
+
+export async function getCachedIndex<T>(
+  redis: RedisLike,
+  cacheKey: string
+): Promise<T | null> {
+  const cached = await redis.get<T>(cacheKey);
+  return cached ?? null;
+}
+
+export async function setCachedIndex(
+  redis: RedisLike,
+  cacheKey: string,
+  payload: unknown,
+  ttlSeconds = DEFAULT_CACHE_TTL_SECONDS
+): Promise<boolean> {
+  const serialized = JSON.stringify(payload);
+  if (Buffer.byteLength(serialized, "utf8") > MAX_COMPACT_INDEX_CACHE_BYTES) {
+    return false;
+  }
+  await redis.set(cacheKey, payload, { ex: ttlSeconds });
+  return true;
+}
+
+export async function acquireIndexLock(
+  redis: RedisLike,
+  lockKey: string,
+  ttlSeconds = 30
+): Promise<boolean> {
+  const res = await redis.set(lockKey, "1", { ex: ttlSeconds, nx: true });
+  return res === "OK";
+}
+
+export async function releaseIndexLock(redis: RedisLike, lockKey: string): Promise<void> {
+  await redis.del(lockKey).catch(() => 0);
 }
 
 export async function recordCacheHit(

@@ -27,6 +27,7 @@ import {
   saveHistorySnapshot,
 } from "./services/historyDb";
 import { ExplainApiError, requestRepoExplain } from "./services/explainApi";
+import { IndexApiError, requestStaticCodeIndex } from "./services/indexApi";
 
 // App state machine: "idle" | "loading" | "results" | "error"
 function formatRetryTiming(rateLimit) {
@@ -76,6 +77,10 @@ export default function App() {
     data: null,
     error: null,
   });
+  const [staticIndexState, setStaticIndexState] = useState({
+    status: "idle",
+    error: null,
+  });
   const scanGenerationRef = useRef(0);
   const activeScanIdRef = useRef(null);
   const historyQueueRef = useRef(Promise.resolve());
@@ -86,6 +91,7 @@ export default function App() {
   const maintenanceAbortRef = useRef(null);
   const scorecardAbortRef = useRef(null);
   const explainAbortRef = useRef(null);
+  const staticIndexAbortRef = useRef(null);
   const rawDataRef = useRef(null);
 
   useEffect(() => {
@@ -96,6 +102,7 @@ export default function App() {
       maintenanceAbortRef.current?.abort();
       scorecardAbortRef.current?.abort();
       explainAbortRef.current?.abort();
+      staticIndexAbortRef.current?.abort();
     };
   }, []);
 
@@ -325,6 +332,7 @@ export default function App() {
     maintenanceAbortRef.current?.abort();
     scorecardAbortRef.current?.abort();
     explainAbortRef.current?.abort();
+    staticIndexAbortRef.current?.abort();
     commitRetryInFlightRef.current = false;
     const generation = ++scanGenerationRef.current;
 
@@ -343,6 +351,7 @@ export default function App() {
     setActiveScanId(null);
     setHistoryState({ status: "loading", snapshots: [], corruptedCount: 0, error: null });
     setExplainState({ status: "idle", mode: "fast", data: null, error: null });
+    setStaticIndexState({ status: "idle", error: null });
     rawDataRef.current = null;
     setRawData(null);
     setAnalysis(null);
@@ -768,6 +777,62 @@ export default function App() {
     }
   }
 
+  async function handleRunStaticIndex({ bypassCache = false } = {}) {
+    const snapshot = rawDataRef.current || rawData;
+    const targetUrl = snapshot?.repoUrl || repoUrl;
+    if (!targetUrl || snapshot?.isPrivate === true) return;
+    if (staticIndexState.status === "loading") return;
+
+    staticIndexAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    staticIndexAbortRef.current = controller;
+    const generation = scanGenerationRef.current;
+
+    setStaticIndexState({ status: "loading", error: null });
+
+    try {
+      const staticIndex = await requestStaticCodeIndex({
+        repoUrl: targetUrl,
+        commitSha: snapshot?.lastCommitSha || undefined,
+        bypassCache,
+        signal: controller?.signal || null,
+      });
+
+      if (
+        controller?.signal?.aborted ||
+        generation !== scanGenerationRef.current ||
+        !rawDataRef.current
+      ) {
+        return;
+      }
+
+      const currentRaw = rawDataRef.current;
+      const updatedRaw = {
+        ...currentRaw,
+        staticCodeIndex: staticIndex,
+      };
+      rawDataRef.current = updatedRaw;
+      setRawData(updatedRaw);
+      const rebuildNowMs =
+        updatedRaw.maintenanceDetails?.fetchedAtMs ?? updatedRaw.fetchedAtMs;
+      setAnalysis(buildAnalysis(updatedRaw, { nowMs: rebuildNowMs }));
+      setStaticIndexState({ status: "ready", error: null });
+    } catch (err) {
+      if (
+        err?.name === "AbortError" ||
+        controller?.signal?.aborted ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      const message =
+        err instanceof IndexApiError
+          ? err.message
+          : "Unable to run AST code indexing right now.";
+      setStaticIndexState({ status: "error", error: message });
+    }
+  }
+
   function handleReset() {
     analyzeAbortRef.current?.abort();
     commitRetryAbortRef.current?.abort();
@@ -776,12 +841,14 @@ export default function App() {
     maintenanceAbortRef.current?.abort();
     scorecardAbortRef.current?.abort();
     explainAbortRef.current?.abort();
+    staticIndexAbortRef.current?.abort();
     commitRetryInFlightRef.current = false;
     scanGenerationRef.current += 1;
     activeScanIdRef.current = null;
     setActiveScanId(null);
     setHistoryState({ status: "idle", snapshots: [], corruptedCount: 0, error: null });
     setExplainState({ status: "idle", mode: "fast", data: null, error: null });
+    setStaticIndexState({ status: "idle", error: null });
     rawDataRef.current = null;
     setState("idle");
     setRepoUrl("");
@@ -856,6 +923,8 @@ export default function App() {
                   onRetryScorecard={handleRetryScorecard}
                   explainState={explainState}
                   onGenerateExplain={handleGenerateExplain}
+                  staticIndexState={staticIndexState}
+                  onRunStaticIndex={handleRunStaticIndex}
                 />
               </motion.div>
             )}

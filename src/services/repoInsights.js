@@ -508,8 +508,9 @@ export function buildAnalysis(rawData = {}, options = {}) {
     fileTreeState: arch.fileTreeState,
     fileTreeTruncated: arch.isTruncated,
     codeMetrics,
+    staticCodeIndex: rawData.staticCodeIndex || null,
 
-    // Knowledge Graph — structural dependency map
+    // Knowledge Graph — structural dependency map (AST STATIC when staticCodeIndex exists, else HEURISTIC)
     knowledgeGraph: buildGraphData({
       ...rawData,
       fileTree: safeFileTree,

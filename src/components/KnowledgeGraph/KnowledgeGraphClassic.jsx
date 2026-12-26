@@ -95,7 +95,13 @@ function StatsBar({ stats }) {
     { label: 'Patterns',      value: stats.patternCount,     color: '#52C48A' },
     { label: 'Total edges',   value: stats.totalEdges,       color: '#A0A2B1' },
     { label: 'High risk',     value: stats.riskDistribution?.HIGH || 0, color: '#E56B6F' },
-  ].filter(i => i.value > 0);
+    ...(stats.edgeEvidence === 'STATIC' && typeof stats.unresolvedImportsCount === 'number'
+      ? [{ label: 'Unresolved imports', value: stats.unresolvedImportsCount, color: '#F0A842' }]
+      : []),
+    ...(stats.edgeEvidence === 'STATIC' && typeof stats.deadModuleCount === 'number'
+      ? [{ label: 'Dead modules', value: stats.deadModuleCount, color: '#A0A2B1' }]
+      : []),
+  ].filter(i => i.value > 0 || i.label === 'Unresolved imports');
 
   return (
     <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
@@ -286,13 +292,23 @@ function KnowledgeGraphCanvas({ knowledgeGraph }) {
                 {circularDeps.length} circular dep{circularDeps.length !== 1 ? 's' : ''}
               </div>
             )}
-            <span style={{
-              display: 'flex', alignItems: 'center', gap: 5, padding: '5px 10px',
-              borderRadius: 100, background: 'var(--purple-bg)', border: '1px solid var(--purple-border)',
-              fontSize: 11, fontWeight: 600, color: 'var(--purple-light)',
-            }}>
-              <span style={{ width: 5, height: 5, borderRadius: '50%', background: 'var(--status-success)', boxShadow: '0 0 6px var(--status-success)' }} />
-              Structural Analysis
+            <span
+              data-testid="kg-evidence-badge"
+              style={{
+                display: 'flex', alignItems: 'center', gap: 5, padding: '5px 10px',
+                borderRadius: 100,
+                background: stats?.edgeEvidence === 'STATIC' ? 'rgba(82,196,138,0.14)' : 'var(--purple-bg)',
+                border: stats?.edgeEvidence === 'STATIC' ? '1px solid rgba(82,196,138,0.38)' : '1px solid var(--purple-border)',
+                fontSize: 11, fontWeight: 600,
+                color: stats?.edgeEvidence === 'STATIC' ? 'var(--status-success)' : 'var(--purple-light)',
+              }}
+            >
+              <span style={{
+                width: 5, height: 5, borderRadius: '50%',
+                background: stats?.edgeEvidence === 'STATIC' ? 'var(--status-success)' : '#F0A842',
+                boxShadow: stats?.edgeEvidence === 'STATIC' ? '0 0 6px var(--status-success)' : 'none',
+              }} />
+              {stats?.edgeEvidence === 'STATIC' ? 'STATIC · AST Imports' : 'HEURISTIC · Path Inference'}
             </span>
             <button
               onClick={() => setIsMinimized(p => !p)}

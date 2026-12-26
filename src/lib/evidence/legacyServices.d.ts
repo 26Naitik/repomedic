@@ -61,3 +61,7 @@ declare module "../../services/repoInsights.js" {
     options?: Record<string, unknown>
   ): Record<string, any>;
 }
+
+declare module "../../services/graphBuilder.js" {
+  export function isTestFile(path: string): boolean;
+}

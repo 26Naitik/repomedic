@@ -1,5 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "{node_modules/web-tree-sitter/tree-sitter.wasm,node_modules/@vscode/tree-sitter-wasm/wasm/tree-sitter-{javascript,typescript,tsx,python}.wasm}"
+    }
+  },
   "headers": [
     {
       "source": "/(.*)",

@@ -436,4 +436,51 @@ describe("markdownExport (M1.7)", () => {
     expect(getMarkdownFilename("../../bad path/repo?")).toBe("repomedic-bad-path-repo.md");
     expect(getMarkdownFilename("")).toBe("repomedic-report.md");
   });
+
+  it("includes Phase 3 Static AST Code Index & masked scanner findings cleanly when present", () => {
+    const md = formatMarkdownReport(
+      makeFullAnalysis({
+        staticCodeIndex: {
+          partial: true,
+          partialReasons: ["max_source_files_reached"],
+          stats: {
+            indexedFilesCount: 18,
+            importEdgesCount: 24,
+            unresolvedImportsCount: 2,
+            deadModuleCount: 3,
+            testToSourceMappedCount: 4,
+            skippedSensitiveFilesCount: 1,
+            skippedOversizedCount: 0,
+            skippedBinaryCount: 2,
+          },
+          codeMetrics: {
+            totalLines: 1450,
+            avgFileSizeBytes: 980,
+            avgComplexity: 2.8,
+            maxComplexity: 11,
+            todoCount: 5,
+            todoDensityPer1kLoc: 3.45,
+          },
+          findings: [
+            {
+              id: "SEC-001",
+              severity: "CRITICAL",
+              ruleId: "SEC_GITHUB_TOKEN",
+              filePath: "src/config.js",
+              startLine: 12,
+              title: "GitHub personal access or app token literal",
+              maskedSnippet: "const k = 'ghp_****...9012'",
+            },
+          ],
+        },
+      })
+    );
+
+    expect(md).toContain("## Static AST Code Index & Security Scanner (`STATIC`)");
+    expect(md).toContain("max_source_files_reached");
+    expect(md).toContain("AST Import Edges: 24");
+    expect(md).toContain("SEC-001");
+    expect(md).toContain("SEC_GITHUB_TOKEN");
+    expect(md).toContain("Sensitive files blocked: 1");
+  });
 });

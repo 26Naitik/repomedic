@@ -633,17 +633,63 @@ export function formatMarkdownReport(
     `- **Files & Estimated Volume:** Total files in tree: ${isFiniteNumber(codeMetrics.totalFiles) ? `${formatInteger(codeMetrics.totalFiles)} (${codeMetrics.status?.totalFiles || "complete"})` : "Unavailable"} | Estimated LOC: ${codeMetrics.totalLines ? `${escapeMarkdownText(codeMetrics.totalLines)} (HEURISTIC repo-size estimate)` : "Unavailable"}`
   );
   lines.push(
-    "- **Unmeasured Static Code Metrics (`not_measured`):** Test Coverage, Code Duplication, Cyclomatic Complexity, Technical Debt, Average File Size, and Lint Errors require AST/code analysis (planned in Phase 3)."
+    analysis.staticCodeIndex
+      ? "- **Unmeasured Code Metrics (`not_measured`):** Test Coverage, Code Duplication, Technical Debt, and Lint Errors require CI/tooling runs (Cyclomatic Complexity and Average File Size are reported under Static AST Code Index below)."
+      : "- **Unmeasured Static Code Metrics (`not_measured`):** Test Coverage, Code Duplication, Cyclomatic Complexity, Technical Debt, Average File Size, and Lint Errors require AST/code analysis (planned in Phase 3)."
   );
 
   if (Array.isArray(analysis.techStack) && analysis.techStack.length > 0) {
     lines.push("");
+  lines.push(
+    `- **Languages (\`VERIFIED\`):** ${analysis.techStack
+      .slice(0, 10)
+      .map((t) => `${escapeMarkdownText(t.name)} (${isFiniteNumber(t.pct) ? `${t.pct}%` : "?"})`)
+      .join(", ")}`
+  );
+  }
+
+  // ── Phase 3 Static AST Code Index & Scanner (if run) ──
+  const staticIdx = analysis.staticCodeIndex;
+  if (isPlainObject(staticIdx) && isPlainObject(staticIdx.stats) && isPlainObject(staticIdx.codeMetrics)) {
+    const s = staticIdx.stats;
+    const cm = staticIdx.codeMetrics;
+    lines.push("");
+    lines.push("## Static AST Code Index & Security Scanner (`STATIC`)");
+    lines.push("");
+    if (staticIdx.partial) {
+      lines.push(
+        `- **Partial Index Notice:** Bounded resource limits were reached (${escapeMarkdownText((staticIdx.partialReasons || []).join(", ") || "limits_enforced")}).`
+      );
+    }
     lines.push(
-      `- **Languages (\`VERIFIED\`):** ${analysis.techStack
-        .slice(0, 10)
-        .map((t) => `${escapeMarkdownText(t.name)} (${isFiniteNumber(t.pct) ? `${t.pct}%` : "?"})`)
-        .join(", ")}`
+      `- **Indexed Scope (\`STATIC\`):** ${formatInteger(s.indexedFilesCount)} files (${formatInteger(cm.totalLines)} LOC) | AST Import Edges: ${formatInteger(s.importEdgesCount)} | Unresolved Imports: ${formatInteger(s.unresolvedImportsCount)} | Dead-Module Candidates: ${formatInteger(s.deadModuleCount)}`
     );
+    lines.push(
+      `- **Code Complexity & Hygiene (\`STATIC\`):** Avg Complexity: ${cm.avgComplexity} | Max Complexity: ${formatInteger(cm.maxComplexity)} | Avg File Size: ${formatInteger(cm.avgFileSizeBytes)} B | Test-Mapped Sources: ${formatInteger(s.testToSourceMappedCount)} | TODO/FIXME: ${formatInteger(cm.todoCount)} (${cm.todoDensityPer1kLoc}/1k LOC)`
+    );
+    lines.push(
+      `- **Sanitized Archive Filters:** Sensitive files blocked: ${formatInteger(s.skippedSensitiveFilesCount)} | Oversized skipped: ${formatInteger(s.skippedOversizedCount)} | Binary skipped: ${formatInteger(s.skippedBinaryCount)}`
+    );
+
+    const staticFindings = Array.isArray(staticIdx.findings) ? staticIdx.findings : [];
+    if (staticFindings.length === 0) {
+      lines.push("- **Static Scanner Findings (`STATIC`):** 0 secret pattern matches or dangerous AST sink hits in indexed files.");
+    } else {
+      lines.push("");
+      lines.push("| ID | Severity | Rule | Location | Evidence |");
+      lines.push("|---|---|---|---|---|");
+      for (const f of staticFindings.slice(0, 30)) {
+        if (!isPlainObject(f)) continue;
+        const loc = `${f.filePath || "unknown"}:${f.startLine ?? "?"}`;
+        lines.push(
+          `| ${escapeMarkdownTableCell(f.id)} | ${escapeMarkdownTableCell(f.severity)} | ${escapeMarkdownTableCell(f.ruleId)} | ${escapeMarkdownTableCell(loc)} | ${escapeMarkdownTableCell(f.title)} |`
+        );
+      }
+      if (staticFindings.length > 30) {
+        lines.push("");
+        lines.push(`*Omitted ${staticFindings.length - 30} additional static scanner findings for brevity.*`);
+      }
+    }
   }
   lines.push("");
 

@@ -11,6 +11,7 @@ import CommitActivity from '../src/components/CommitActivity.jsx';
 import ErrorScreen from '../src/components/ErrorScreen.jsx';
 import Navbar from '../src/components/Navbar.jsx';
 import ExplainPlanPanel from '../src/components/ExplainPlanPanel.jsx';
+import StaticIndexPanel from '../src/components/StaticIndexPanel.jsx';
 import { clearEtagCache, clearStoredPat, fetchCommitActivity, resetLatestRateLimit } from '../src/services/githubApi.js';
 import { clearOsvCache } from '../src/services/osvApi.js';
 import { clearScorecardCache } from '../src/services/scorecardApi.js';
@@ -2235,5 +2236,90 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     expect(screen.getByTestId('selected-evidence-detail')).toHaveTextContent(
       'Advisory in express@4.17.1 resolved in 4.19.2.'
     );
+  });
+
+  it('StaticIndexPanel enforces private-repo guard, explicit AST button trigger, partial warning, and masked findings', () => {
+    const onRun = vi.fn();
+    const { rerender } = render(
+      <StaticIndexPanel
+        repoName="acme/secret-repo"
+        isPrivate={true}
+        onRunStaticIndex={onRun}
+      />
+    );
+    expect(screen.getByText(/Server-side AST tarball indexing is disabled for private repositories/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Run Deep Code Index/i })).not.toBeInTheDocument();
+
+    rerender(
+      <StaticIndexPanel
+        repoName="acme/public-repo"
+        isPrivate={false}
+        onRunStaticIndex={onRun}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Run Deep Code Index \(AST\)/i }));
+    expect(onRun).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <StaticIndexPanel
+        repoName="acme/public-repo"
+        isPrivate={false}
+        indexState={{ status: 'ready', error: null }}
+        staticCodeIndex={{
+          analyzerVersion: 'p3.1.0',
+          resolvedCommitSha: 'abcdef123456',
+          cached: false,
+          partial: true,
+          partialReasons: ['max_source_files_reached'],
+          stats: {
+            indexedFilesCount: 12,
+            importEdgesCount: 9,
+            unresolvedImportsCount: 1,
+            deadModuleCount: 2,
+            testToSourceMappedCount: 3,
+            skippedSensitiveFilesCount: 1,
+            skippedOversizedCount: 0,
+            skippedBinaryCount: 4,
+            skippedSecurityEntriesCount: 0,
+          },
+          codeMetrics: {
+            totalLines: 840,
+            avgComplexity: 2.1,
+            maxComplexity: 7,
+            todoCount: 2,
+            todoDensityPer1kLoc: 2.38,
+          },
+          findings: [
+            {
+              id: 'SEC-001',
+              source: 'secret_scan',
+              evidenceLevel: 'STATIC',
+              severity: 'CRITICAL',
+              ruleId: 'SEC_GITHUB_TOKEN',
+              title: 'GitHub token literal',
+              filePath: 'src/auth.js',
+              startLine: 5,
+              maskedSnippet: 'const tok = "ghp_****...7890";',
+            },
+          ],
+          topComplexFunctions: [
+            { name: 'handleAuth', filePath: 'src/auth.js', startLine: 10, endLine: 32, complexity: 7 },
+          ],
+          unresolvedImports: [
+            { sourcePath: 'src/auth.js', specifier: './missing', line: 2, ecosystem: 'js_ts', reason: 'relative_import_not_found' },
+          ],
+          deadModuleCandidates: ['src/unused.js'],
+        }}
+        onRunStaticIndex={onRun}
+      />
+    );
+
+    expect(screen.getByTestId('static-index-badge')).toHaveTextContent('STATIC');
+    expect(screen.getByTestId('static-partial-warning')).toHaveTextContent('max_source_files_reached');
+    expect(screen.getByText(/SEC-001 · CRITICAL/)).toBeInTheDocument();
+    expect(screen.getByText(/ghp_\*\*\*\*\.{3}7890/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Unresolved Imports \(1\)/i }));
+    expect(screen.getByText(/src\/auth\.js:2 → "\.\/missing"/)).toBeInTheDocument();
   });
 });

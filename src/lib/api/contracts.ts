@@ -132,3 +132,142 @@ export interface ApiEnvelope<T = unknown> {
   data?: T;
   error?: ApiErrorBody;
 }
+
+export const INDEX_ANALYZER_VERSION = "p3.1.0";
+
+export const IndexRequestSchema = z.object({
+  repoUrl: z
+    .string()
+    .trim()
+    .min(1, "Repository URL is required.")
+    .max(2048, "Repository URL is too long."),
+  commitSha: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{7,40}$/i, "Commit SHA must be a 7-40 character hex hash.")
+    .optional(),
+  bypassCache: z.boolean().optional().default(false),
+});
+export type IndexRequest = z.infer<typeof IndexRequestSchema>;
+
+export const StaticImportEdgeSchema = z.object({
+  sourcePath: z.string().min(1),
+  targetPath: z.string().min(1),
+  specifier: z.string().min(1),
+  kind: z.enum(["relative", "barrel", "alias", "exports", "python"]),
+  line: z.number().int().positive(),
+  evidenceLevel: z.literal("STATIC"),
+});
+export type StaticImportEdge = z.infer<typeof StaticImportEdgeSchema>;
+
+export const UnresolvedImportSchema = z.object({
+  sourcePath: z.string().min(1),
+  specifier: z.string().min(1),
+  line: z.number().int().positive(),
+  ecosystem: z.enum(["js_ts", "python"]),
+  reason: z.string().min(1),
+});
+export type UnresolvedImport = z.infer<typeof UnresolvedImportSchema>;
+
+export const StaticSymbolSchema = z.object({
+  name: z.string().min(1),
+  kind: z.enum(["function", "class", "method"]),
+  filePath: z.string().min(1),
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  complexity: z.number().int().min(1),
+});
+export type StaticSymbol = z.infer<typeof StaticSymbolSchema>;
+
+export const StaticFindingSchema = z.object({
+  id: z.string().min(1),
+  source: z.enum(["secret_scan", "pattern_scan"]),
+  evidenceLevel: z.literal("STATIC"),
+  severity: z.enum(["CRITICAL", "HIGH", "MEDIUM", "LOW"]),
+  ruleId: z.string().min(1),
+  title: z.string().min(1),
+  filePath: z.string().min(1),
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  maskedSnippet: z.string().max(240),
+});
+export type StaticFinding = z.infer<typeof StaticFindingSchema>;
+
+export const IndexedFileSummarySchema = z.object({
+  path: z.string().min(1),
+  language: z.enum(["javascript", "typescript", "tsx", "python"]),
+  lines: z.number().int().nonnegative(),
+  bytes: z.number().int().nonnegative(),
+  functionCount: z.number().int().nonnegative(),
+  maxComplexity: z.number().int().nonnegative(),
+  avgComplexity: z.number().nonnegative(),
+  todoCount: z.number().int().nonnegative(),
+  exportsCount: z.number().int().nonnegative(),
+  importsOut: z.number().int().nonnegative(),
+  importsIn: z.number().int().nonnegative(),
+  isDeadModuleCandidate: z.boolean(),
+  isTestFile: z.boolean(),
+  testedSources: z.array(z.string()),
+});
+export type IndexedFileSummary = z.infer<typeof IndexedFileSummarySchema>;
+
+export const StaticCodeIndexSchema = z.object({
+  repoKey: z.string().min(1),
+  repoName: z.string().min(1),
+  repoUrl: z.string().min(1),
+  resolvedCommitSha: z.string().nullable(),
+  analyzerVersion: z.string().min(1),
+  cached: z.boolean(),
+  partial: z.boolean(),
+  partialReasons: z.array(z.string()),
+  analyzedAt: z.string().min(1),
+  stats: z.object({
+    totalTarEntries: z.number().int().nonnegative(),
+    indexedFilesCount: z.number().int().nonnegative(),
+    jsTsFilesCount: z.number().int().nonnegative(),
+    pythonFilesCount: z.number().int().nonnegative(),
+    skippedBinaryCount: z.number().int().nonnegative(),
+    skippedOversizedCount: z.number().int().nonnegative(),
+    skippedSensitiveFilesCount: z.number().int().nonnegative(),
+    skippedSecurityEntriesCount: z.number().int().nonnegative(),
+    totalLines: z.number().int().nonnegative(),
+    totalFunctions: z.number().int().nonnegative(),
+    avgComplexity: z.number().nonnegative(),
+    maxComplexity: z.number().int().nonnegative(),
+    todoCount: z.number().int().nonnegative(),
+    importEdgesCount: z.number().int().nonnegative(),
+    unresolvedImportsCount: z.number().int().nonnegative(),
+    deadModuleCount: z.number().int().nonnegative(),
+    testToSourceMappedCount: z.number().int().nonnegative(),
+    secretFindingsCount: z.number().int().nonnegative(),
+    sinkFindingsCount: z.number().int().nonnegative(),
+  }),
+  codeMetrics: z.object({
+    evidenceLevel: z.literal("STATIC"),
+    indexedFiles: z.number().int().nonnegative(),
+    totalLines: z.number().int().nonnegative(),
+    avgFileSizeBytes: z.number().nonnegative(),
+    avgComplexity: z.number().nonnegative(),
+    maxComplexity: z.number().int().nonnegative(),
+    todoCount: z.number().int().nonnegative(),
+    todoDensityPer1kLoc: z.number().nonnegative(),
+    testFilesIndexed: z.number().int().nonnegative(),
+    testMappedSourcesCount: z.number().int().nonnegative(),
+  }),
+  files: z.array(IndexedFileSummarySchema),
+  importEdges: z.array(StaticImportEdgeSchema),
+  unresolvedImports: z.array(UnresolvedImportSchema),
+  deadModuleCandidates: z.array(z.string()),
+  findings: z.array(StaticFindingSchema),
+  topComplexFunctions: z.array(StaticSymbolSchema),
+  telemetry: z.object({
+    fetchMs: z.number().nonnegative(),
+    parseMs: z.number().nonnegative(),
+    resolveMs: z.number().nonnegative(),
+    scanMs: z.number().nonnegative(),
+    totalMs: z.number().nonnegative(),
+    compressedBytes: z.number().int().nonnegative(),
+    extractedBytes: z.number().int().nonnegative(),
+  }),
+});
+export type StaticCodeIndex = z.infer<typeof StaticCodeIndexSchema>;

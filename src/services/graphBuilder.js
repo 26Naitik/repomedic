@@ -655,7 +655,35 @@ function computeStats(nodes, edges, rawData) {
     highRiskFiles:   highRiskPaths,
     totalFileCount:  totalBlobs,
     hasFullTree:     totalBlobs > 0,
+    edgeEvidence:    rawData.staticCodeIndex ? 'STATIC' : 'HEURISTIC',
+    importEdgesCount: rawData.staticCodeIndex?.stats?.importEdgesCount ?? null,
+    unresolvedImportsCount: rawData.staticCodeIndex?.stats?.unresolvedImportsCount ?? null,
+    deadModuleCount: rawData.staticCodeIndex?.stats?.deadModuleCount ?? null,
   };
+}
+
+function buildStaticDepsFromIndex(staticCodeIndex) {
+  if (!staticCodeIndex || !Array.isArray(staticCodeIndex.importEdges)) {
+    return null;
+  }
+  return staticCodeIndex.importEdges.map((edge) => {
+    const isTest = isTestFile(edge.sourcePath);
+    const isBarrel = edge.kind === 'barrel';
+    const type = isTest ? 'tests' : isBarrel ? 'aggregates' : 'depends-on';
+    const color =
+      isTest ? RISK_COLORS.LOW : isBarrel ? 'rgba(168,85,247,0.5)' : 'rgba(82,196,138,0.65)';
+    return {
+      sourcePath: edge.sourcePath,
+      targetPath: edge.targetPath,
+      type,
+      color,
+      animated: isTest,
+      specifier: edge.specifier,
+      importKind: edge.kind,
+      line: edge.line,
+      evidenceLevel: 'STATIC',
+    };
+  });
 }
 
 // ── Main Entry Point ──────────────────────────────────────────────────────────
@@ -697,7 +725,23 @@ export function buildGraphData(rawData) {
   });
 
   // ── File tree ─────────────────────────────────────────────────────────────
-  const allBlobs = fileTree.filter(f => f.type === 'blob');
+  const staticCodeIndex = rawData.staticCodeIndex || null;
+  const indexedFileMap = new Map(
+    Array.isArray(staticCodeIndex?.files)
+      ? staticCodeIndex.files.map((f) => [f.path, f])
+      : []
+  );
+  const rawBlobs = fileTree.filter(f => f.type === 'blob');
+  const existingBlobPaths = new Set(rawBlobs.map((b) => b.path));
+  const syntheticBlobs = [];
+  if (staticCodeIndex && Array.isArray(staticCodeIndex.files)) {
+    for (const f of staticCodeIndex.files) {
+      if (f?.path && !existingBlobPaths.has(f.path)) {
+        syntheticBlobs.push({ path: f.path, type: 'blob', sha: staticCodeIndex.resolvedCommitSha || null });
+      }
+    }
+  }
+  const allBlobs = [...rawBlobs, ...syntheticBlobs];
 
   if (allBlobs.length > 0) {
     // Select top-level directories (max 10)
@@ -741,9 +785,13 @@ export function buildGraphData(rawData) {
       });
     });
 
-    // Select important files (max 80 for performance)
+    // Select important files (max 80 for performance; prioritize AST-connected files when index exists)
     const MAX_FILES = 80;
-    const scoredBlobs = allBlobs.map(b => ({ ...b, _score: scoreFileImportance(b) }));
+    const scoredBlobs = allBlobs.map(b => {
+      const astMeta = indexedFileMap.get(b.path);
+      const astBonus = astMeta ? 25 + Math.min(20, (astMeta.importsIn || 0) * 3) : 0;
+      return { ...b, _score: scoreFileImportance(b) + astBonus };
+    });
     const chosenBlobs = scoredBlobs.sort((a, b) => b._score - a._score).slice(0, MAX_FILES);
 
     // Create file nodes
@@ -754,6 +802,7 @@ export function buildGraphData(rawData) {
       const lang   = getLanguage(blob.path);
       const topDir = blob.path.split('/')[0];
       const dirId  = dirIdMap.get(topDir) || 'root';
+      const astMeta = indexedFileMap.get(blob.path) || null;
 
       filePathToId.set(blob.path, id);
       nodes.push({
@@ -773,6 +822,10 @@ export function buildGraphData(rawData) {
           dependentsCount:    0,
           dependenciesCount:  0,
           sha:                blob.sha,
+          evidenceLevel:      astMeta ? 'STATIC' : 'HEURISTIC',
+          astLines:           astMeta?.lines ?? null,
+          astMaxComplexity:   astMeta?.maxComplexity ?? null,
+          isDeadModuleCandidate: Boolean(astMeta?.isDeadModuleCandidate),
         },
       });
       edges.push({
@@ -786,14 +839,22 @@ export function buildGraphData(rawData) {
       });
     });
 
-    // Infer structural dependencies
+    // Use real AST static import edges when Phase 3 index is present; otherwise heuristic fallback
     const filePathObjects = chosenBlobs.map(b => ({ path: b.path, sha: b.sha }));
-    const inferredDeps    = inferDependencies(filePathObjects);
+    const staticDeps      = buildStaticDepsFromIndex(staticCodeIndex);
+    const resolvedDeps    = staticDeps !== null ? staticDeps : inferDependencies(filePathObjects);
 
-    inferredDeps.forEach((dep, i) => {
+    resolvedDeps.forEach((dep, i) => {
       const srcId = filePathToId.get(dep.sourcePath);
       const tgtId = filePathToId.get(dep.targetPath);
       if (srcId && tgtId && srcId !== tgtId) {
+        const edgeLabel = dep.specifier
+          ? `${dep.importKind || dep.type}: ${dep.specifier}`
+          : dep.type === 'tests'
+            ? 'tests'
+            : dep.type === 'aggregates'
+              ? 'exports'
+              : 'uses';
         edges.push({
           id:       `e-dep-${i}`,
           source:   srcId,
@@ -801,7 +862,13 @@ export function buildGraphData(rawData) {
           type:     'smoothstep',
           hidden:   true,
           animated: dep.animated,
-          data:     { edgeType: dep.type, label: dep.type === 'tests' ? 'tests' : dep.type === 'aggregates' ? 'exports' : 'uses' },
+          data:     {
+            edgeType: dep.type,
+            label: edgeLabel,
+            evidenceLevel: dep.evidenceLevel || 'HEURISTIC',
+            importKind: dep.importKind || null,
+            line: dep.line || null,
+          },
           markerEnd: { type: 'arrowclosed', width: 12, height: 12, color: dep.color },
           style:    {
             stroke:          dep.color,
