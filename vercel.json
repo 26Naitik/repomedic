@@ -10,8 +10,34 @@
     },
     "api/triage.ts": {
       "maxDuration": 10
+    },
+    "api/auth.ts": {
+      "maxDuration": 10
+    },
+    "api/history.ts": {
+      "maxDuration": 10
+    },
+    "api/cron.ts": {
+      "maxDuration": 30
     }
   },
+  "rewrites": [
+    { "source": "/api/auth/github/login", "destination": "/api/auth?action=login" },
+    { "source": "/api/auth/github/callback", "destination": "/api/auth?action=callback" },
+    { "source": "/api/auth/session", "destination": "/api/auth?action=session" },
+    { "source": "/api/auth/logout", "destination": "/api/auth?action=logout" },
+    { "source": "/api/auth/consent", "destination": "/api/auth?action=consent" },
+    { "source": "/api/auth/account", "destination": "/api/auth?action=delete_account" },
+    { "source": "/api/repos/:owner/:repo/history", "destination": "/api/history?owner=:owner&repo=:repo" },
+    { "source": "/api/repos/:owner/:repo/analyze", "destination": "/api/history?action=analyze&owner=:owner&repo=:repo" },
+    { "source": "/api/cron/rescan", "destination": "/api/cron" }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/rescan",
+      "schedule": "0 3 * * *"
+    }
+  ],
   "headers": [
     {
       "source": "/(.*)",

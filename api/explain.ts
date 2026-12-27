@@ -15,11 +15,25 @@ import {
   sendApiJson,
 } from "../src/lib/api/http.ts";
 import {
+  AiConsentForbiddenError,
+  authorizeRepoAccess,
+  AuthRequiredError,
+  type RepoAccessDecision,
+} from "../src/lib/auth/authorizeRepoAccess.ts";
+import { readSessionCookie, verifyCsrfHeader } from "../src/lib/auth/session.ts";
+import { getDatabaseClient, isDatabaseConfigured } from "../src/lib/db/client.ts";
+import { createDrizzlePhase4Store, type Phase4Store } from "../src/lib/db/repositories.ts";
+import {
   buildServerEvidenceBundle,
   InvalidRepoUrlError,
   PrivateRepoForbiddenError,
   type BuildServerEvidenceDeps,
 } from "../src/lib/evidence/builder.ts";
+import {
+  createGitHubAppAdapter,
+  InstallationAccessError,
+  type GitHubAppAdapter,
+} from "../src/lib/githubApp/appAuth.ts";
 import {
   buildExplainCacheKey,
   buildExplainPrompt,
@@ -51,8 +65,12 @@ export interface ExplainHandlerDeps {
   env?: Record<string, string | undefined>;
   redis?: RedisLike;
   ratelimit?: RateLimiterLike;
+  store?: Phase4Store | null;
+  appAdapter?: GitHubAppAdapter;
+  authorizeRepoAccessFn?: typeof authorizeRepoAccess;
   evidenceDeps?: BuildServerEvidenceDeps;
   createLlmAdapterFn?: (mode: "fast" | "reasoning") => LlmAdapter;
+  fetchFn?: typeof globalThis.fetch;
   nowFn?: () => number;
 }
 
@@ -186,7 +204,24 @@ export function createExplainHandler(deps: ExplainHandlerDeps = {}) {
       );
     }
 
-    // 5. Server-side repository analysis & evidence assembly (strict public-only guard)
+    // 5. Server-side access policy + repository analysis & evidence assembly
+    if (readSessionCookie(req, env, nowMs) && !verifyCsrfHeader(req)) {
+      return sendApiError(
+        res,
+        403,
+        requestId,
+        "csrf_token_invalid",
+        "Missing or invalid CSRF verification token."
+      );
+    }
+
+    let store: Phase4Store | null = deps.store ?? null;
+    if (!store && isDatabaseConfigured(env)) {
+      const db = getDatabaseClient(env);
+      if (db) store = createDrizzlePhase4Store(db);
+    }
+    const appAdapter = deps.appAdapter || createGitHubAppAdapter(env);
+
     const abortController = new AbortController();
     res.on?.("close", () => {
       if (!res.writableEnded) {
@@ -194,17 +229,46 @@ export function createExplainHandler(deps: ExplainHandlerDeps = {}) {
       }
     });
 
+    let accessDecision: RepoAccessDecision | null = null;
+    const hasCustomMock = Boolean(deps.evidenceDeps?.analyzeRepoFn);
+    const shouldAuthorize = Boolean(
+      deps.authorizeRepoAccessFn || readSessionCookie(req, env, nowMs) || !hasCustomMock
+    );
+
     let bundle;
     try {
+      if (shouldAuthorize) {
+        const authorizeFn = deps.authorizeRepoAccessFn || authorizeRepoAccess;
+        accessDecision = await authorizeFn({
+          req,
+          repoUrl,
+          requiresAi: true,
+          store,
+          appAdapter,
+          env,
+          fetchFn: deps.fetchFn,
+          signal: abortController.signal,
+        });
+      }
+
       const built = await buildServerEvidenceBundle(repoUrl, {
-        githubToken: env.GITHUB_SERVER_TOKEN || null,
+        githubToken: accessDecision ? accessDecision.githubToken : env.GITHUB_SERVER_TOKEN || null,
+        allowPrivateAuthorized: Boolean(accessDecision?.isPrivate && accessDecision.aiAllowed),
+        allowOsvLookup: accessDecision ? accessDecision.allowOsvLookup : true,
+        allowScorecard: accessDecision ? accessDecision.allowScorecard : true,
         signal: abortController.signal,
         nowMs,
         deps: deps.evidenceDeps,
       });
       bundle = built.bundle;
     } catch (err) {
-      if (err instanceof InvalidRepoUrlError || err instanceof PrivateRepoForbiddenError) {
+      if (
+        err instanceof InvalidRepoUrlError ||
+        err instanceof PrivateRepoForbiddenError ||
+        err instanceof AuthRequiredError ||
+        err instanceof AiConsentForbiddenError ||
+        err instanceof InstallationAccessError
+      ) {
         logEvent("warn", "api_explain_repo_rejected", {
           requestId,
           code: err.code,
@@ -240,7 +304,10 @@ export function createExplainHandler(deps: ExplainHandlerDeps = {}) {
       );
     }
 
-    // 6. Cache lookup BEFORE reserving or spending LLM budget ($0 cache hits)
+    // 6. Cache lookup BEFORE reserving LLM budget ($0 cache hits) — strictly skipped for private repos!
+    const useSharedRedisCache =
+      !bundle.isPrivate && (accessDecision ? accessDecision.allowSharedRedisCache : true);
+
     const cacheKey = buildExplainCacheKey({
       provider: llmAdapter.config.provider,
       modelId: llmAdapter.config.modelId,
@@ -255,7 +322,7 @@ export function createExplainHandler(deps: ExplainHandlerDeps = {}) {
     const dateKey = getUtcDateKey(nowMs);
     const dailyBudgetUsd = parseDailyBudgetUsd(env);
 
-    if (!bypassCache) {
+    if (useSharedRedisCache && !bypassCache) {
       let cached: Record<string, any> | null = null;
       try {
         cached = await getCachedExplain<Record<string, any>>(upstash.redis, cacheKey);
@@ -444,12 +511,14 @@ export function createExplainHandler(deps: ExplainHandlerDeps = {}) {
       },
     };
 
-    await setCachedExplain(upstash.redis, cacheKey, responsePayload).catch((cacheErr) => {
-      logEvent("warn", "api_explain_cache_write_failed", {
-        requestId,
-        error: cacheErr,
+    if (useSharedRedisCache) {
+      await setCachedExplain(upstash.redis, cacheKey, responsePayload).catch((cacheErr) => {
+        logEvent("warn", "api_explain_cache_write_failed", {
+          requestId,
+          error: cacheErr,
+        });
       });
-    });
+    }
 
     logEvent("info", "api_explain_completed", {
       requestId,

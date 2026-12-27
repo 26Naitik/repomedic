@@ -25,7 +25,8 @@ export function sanitizeSecretString(input: string): string {
     .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
     .replace(/\bgh[pousr]_[A-Za-z0-9_]{10,}/g, "[REDACTED_GH_TOKEN]")
     .replace(/\bgithub_pat_[A-Za-z0-9_]{10,}/g, "[REDACTED_GH_PAT]")
-    .replace(/\bAIza[0-9A-Za-z\-_]{20,}/g, "[REDACTED_GEMINI_KEY]");
+    .replace(/\bAIza[0-9A-Za-z\-_]{20,}/g, "[REDACTED_GEMINI_KEY]")
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]");
 }
 
 export function sanitizeForLog(value: unknown, depth = 0): unknown {
@@ -142,11 +143,72 @@ export function applySecurityAndCorsHeaders(
   const cors = evaluateCorsOrigin(req, env);
   if (cors.allowed && cors.origin) {
     res.setHeader("Access-Control-Allow-Origin", cors.origin);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
     res.setHeader("Access-Control-Allow-Methods", methods);
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token");
     res.setHeader("Access-Control-Max-Age", "600");
   }
   return cors;
+}
+
+export function parseRequestCookies(
+  req: Pick<IncomingMessage, "headers">
+): Record<string, string> {
+  const raw = req.headers?.cookie;
+  const out: Record<string, string> = {};
+  if (typeof raw !== "string" || !raw.trim()) return out;
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function appendSetCookieHeader(res: ServerResponse, cookieValue: string): void {
+  const existing = typeof (res as { getHeader?: (name: string) => unknown }).getHeader === "function"
+    ? (res as { getHeader: (name: string) => string | string[] | undefined }).getHeader("Set-Cookie")
+    : undefined;
+  if (!existing) {
+    res.setHeader("Set-Cookie", cookieValue);
+  } else if (Array.isArray(existing)) {
+    res.setHeader("Set-Cookie", [...existing, cookieValue]);
+  } else {
+    res.setHeader("Set-Cookie", [existing, cookieValue]);
+  }
+}
+
+export function buildSerializeCookie(
+  name: string,
+  value: string,
+  options: {
+    httpOnly?: boolean;
+    secure?: boolean;
+    sameSite?: "Lax" | "Strict" | "None";
+    path?: string;
+    maxAgeSeconds?: number;
+  } = {}
+): string {
+  const segments = [`${name}=${encodeURIComponent(value)}`];
+  segments.push(`Path=${options.path || "/"}`);
+  segments.push(`SameSite=${options.sameSite || "Lax"}`);
+  if (typeof options.maxAgeSeconds === "number") {
+    segments.push(`Max-Age=${Math.max(0, Math.trunc(options.maxAgeSeconds))}`);
+  }
+  if (options.httpOnly !== false) {
+    segments.push("HttpOnly");
+  }
+  if (options.secure) {
+    segments.push("Secure");
+  }
+  return segments.join("; ");
 }
 
 export function sendApiJson<T>(

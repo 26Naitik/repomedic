@@ -53,6 +53,9 @@ export async function buildServerEvidenceBundle(
   repoUrl: string,
   options: {
     githubToken?: string | null;
+    allowPrivateAuthorized?: boolean;
+    allowOsvLookup?: boolean;
+    allowScorecard?: boolean;
     signal?: AbortSignal;
     nowMs?: number;
     deps?: BuildServerEvidenceDeps;
@@ -90,7 +93,7 @@ export async function buildServerEvidenceBundle(
       authToken,
       bypassEtagCache: true,
       skipRateLimitPublish: true,
-      rejectPrivate: true,
+      rejectPrivate: !options.allowPrivateAuthorized,
       budget: coreBudget,
       signal: options.signal,
       nowMs,
@@ -102,24 +105,56 @@ export async function buildServerEvidenceBundle(
     throw err;
   }
 
-  // Defense-in-depth private repository check
-  if (rawData?.isPrivate === true) {
+  // Defense-in-depth private repository check when private access is NOT authorized
+  if (rawData?.isPrivate === true && !options.allowPrivateAuthorized) {
     throw new PrivateRepoForbiddenError();
   }
+
+  const repoIsPrivate = rawData?.isPrivate === true;
+  const allowOsvLookup = options.allowOsvLookup !== false;
+  const allowScorecard = options.allowScorecard !== false && !repoIsPrivate;
 
   const maintenanceBudget = createRequestBudget(5);
   const coreQuotaExhausted = rawData?.requestBudget?.quotaExhausted === true;
 
   const [osvSettled, scorecardSettled, maintenanceSettled] = await Promise.allSettled([
-    osvFn(rawData.dependencyInventory, {
-      signal: options.signal,
-      nowMs,
-    }),
-    scorecardFn(parsed.owner, parsed.repo, {
-      isPrivate: false,
-      signal: options.signal,
-      nowMs,
-    }),
+    allowOsvLookup
+      ? osvFn(rawData.dependencyInventory, {
+          signal: options.signal,
+          nowMs,
+        })
+      : Promise.resolve({
+          vulnerabilityScan: {
+            status: "disabled_by_privacy_policy",
+            reason: "osv_lookup_opted_out",
+            source: "osv.dev",
+            evidenceLevel: null,
+            queriedPackages: 0,
+            unpinnedPackages: rawData.dependencyInventory?.unpinnedCount ?? 0,
+            vulnerablePackagesCount: 0,
+            advisoryCount: 0,
+            message:
+              "OSV package lookup skipped because dependency metadata sharing is opted out.",
+          },
+          vulnerabilities: [],
+        }),
+    allowScorecard
+      ? scorecardFn(parsed.owner, parsed.repo, {
+          isPrivate: false,
+          signal: options.signal,
+          nowMs,
+        })
+      : Promise.resolve({
+          status: "not_scored",
+          reason: "private_repo_skipped",
+          evidenceLevel: null,
+          score: null,
+          evaluatedChecks: 0,
+          inconclusiveChecks: 0,
+          totalChecks: 0,
+          checks: [],
+          message: "OpenSSF Scorecard is skipped for private repositories.",
+        }),
     coreQuotaExhausted
       ? Promise.resolve({
           detailsStatus: "failed",
@@ -130,7 +165,7 @@ export async function buildServerEvidenceBundle(
           authToken,
           bypassEtagCache: true,
           skipRateLimitPublish: true,
-          isPrivate: false,
+          isPrivate: repoIsPrivate,
           openIssues: rawData.openIssues,
           openIssuesAvailable: rawData.availability?.openIssues === "available",
           budget: maintenanceBudget,
@@ -467,7 +502,7 @@ export function createEvidenceBundleFromAnalysis(
         ? analysis.lastCommitSha.trim()
         : null,
     scoringVersion: String(analysis.scoringVersion || "2.0"),
-    isPrivate: false,
+    isPrivate: Boolean(rawData?.isPrivate === true || analysis?.isPrivate === true),
     analyzedAt: new Date(nowMs).toISOString(),
     summaryMetrics: {
       healthScore: typeof analysis.healthScore === "number" ? analysis.healthScore : null,

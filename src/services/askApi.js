@@ -3,6 +3,8 @@
  * Public repositories only; never transmits client GitHub PATs.
  */
 
+import { buildMutatingHeaders } from "./authApi.js";
+
 export class AskApiError extends Error {
   constructor(message, { status = 0, code = "ask_failed", requestId = null } = {}) {
     super(message);
@@ -39,9 +41,8 @@ export async function requestAskRepoMedic({
 
   const res = await fetchFn("/api/ask", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    credentials: "same-origin",
+    headers: buildMutatingHeaders(),
     body: JSON.stringify({
       repoUrl,
       question,

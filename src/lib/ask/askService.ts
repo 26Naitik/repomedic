@@ -10,6 +10,10 @@ import {
   type StaticSymbol,
   type ValidatedAskResponse,
 } from "../api/contracts.ts";
+import {
+  AiConsentForbiddenError,
+  type RepoAccessDecision,
+} from "../auth/authorizeRepoAccess.ts";
 import { resolveEffectiveAskDeadlineMs } from "../config/platformLimits.ts";
 import { getDatabaseClient, isDatabaseConfigured } from "../db/client.ts";
 import {
@@ -165,10 +169,11 @@ export interface AskServiceDeps {
   env?: Record<string, string | undefined>;
   redis: RedisLike;
   store?: Phase4Store | null;
+  accessDecision?: RepoAccessDecision | null;
   resolveRepoTargetFn?: (
     owner: string,
     repo: string,
-    opts: { githubToken?: string | null; signal?: AbortSignal; requestedSha?: string }
+    opts: { githubToken?: string | null; allowPrivate?: boolean; signal?: AbortSignal; requestedSha?: string }
   ) => Promise<ResolvedPublicRepoTarget>;
   fetchFn?: typeof fetch;
   createLlmAdapterFn?: (mode: "fast" | "reasoning") => LlmAdapter;
@@ -188,10 +193,24 @@ export async function runAskRepoMedic(
     throw new InvalidRepoUrlError();
   }
 
+  const access = deps.accessDecision || null;
+  if (access && !access.aiAllowed) {
+    throw new AiConsentForbiddenError(
+      access.user?.deterministicOnly
+        ? "Deterministic-only mode is active: repository code and evidence cannot be sent to AI."
+        : "Explicit AI code-processing consent is required before invoking Ask RepoMedic.",
+      access.user?.deterministicOnly ? "deterministic_only_mode" : "ai_consent_required"
+    );
+  }
+  const allowPrivateAuthorized = Boolean(access?.isPrivate && access.user && access.aiAllowed);
+  const allowSharedRedisCache = access ? access.allowSharedRedisCache : true;
+  const authenticatedUserId = access?.user?.id ?? null;
+
   const githubToken =
-    typeof env.GITHUB_SERVER_TOKEN === "string" && env.GITHUB_SERVER_TOKEN.trim()
+    access?.githubToken ??
+    (typeof env.GITHUB_SERVER_TOKEN === "string" && env.GITHUB_SERVER_TOKEN.trim()
       ? env.GITHUB_SERVER_TOKEN.trim()
-      : null;
+      : null);
 
   const deadlineResolution = resolveEffectiveAskDeadlineMs(env);
   const effectiveDeadlineMs = deadlineResolution.effectiveDeadlineMs;
@@ -220,24 +239,31 @@ export async function runAskRepoMedic(
     const resolveTarget = deps.resolveRepoTargetFn || defaultResolvePublicRepoTarget;
     const target = await resolveTarget(parsedUrl.owner, parsedUrl.repo, {
       githubToken,
+      allowPrivate: allowPrivateAuthorized,
       signal: deadlineController.signal,
       requestedSha: request.commitSha,
     });
 
+    if (target.isPrivate && !allowPrivateAuthorized) {
+      throw new PrivateRepoForbiddenError();
+    }
+
     const sanitizedUser = sanitizeUserChatMessage(request.question);
     const sanitizedQuestion = sanitizedUser.sanitizedText || "[REDACTED]";
 
-    // Load cached Phase 3 compact index from Redis if present (never mandatory)
+    // Load cached Phase 3 compact index from Redis ONLY for public shared-cache repos
     let cachedIndex: StaticCodeIndex | null = null;
-    try {
-      const idxKey = buildIndexCacheKey(
-        target.repoKey,
-        target.resolvedCommitSha,
-        INDEX_ANALYZER_VERSION
-      );
-      cachedIndex = await getCachedIndex<StaticCodeIndex>(deps.redis, idxKey);
-    } catch {
-      cachedIndex = null;
+    if (allowSharedRedisCache && !target.isPrivate) {
+      try {
+        const idxKey = buildIndexCacheKey(
+          target.repoKey,
+          target.resolvedCommitSha,
+          INDEX_ANALYZER_VERSION
+        );
+        cachedIndex = await getCachedIndex<StaticCodeIndex>(deps.redis, idxKey);
+      } catch {
+        cachedIndex = null;
+      }
     }
 
     // Resolve Postgres repository + usable run + session state if store configured
@@ -250,9 +276,10 @@ export async function runAskRepoMedic(
 
     if (store) {
       const repoRecord = await store.upsertRepository({
+        githubRepoId: access?.githubRepoId ?? null,
         owner: target.owner,
         name: target.repo,
-        isPrivate: false,
+        isPrivate: Boolean(target.isPrivate || access?.isPrivate),
         defaultBranch: target.defaultBranch,
       });
 
@@ -262,6 +289,7 @@ export async function runAskRepoMedic(
         commitSha,
         scoringVersion: ASK_SCORING_VERSION,
         analyzerVersion: INDEX_ANALYZER_VERSION,
+        userId: authenticatedUserId,
       });
 
       if (!runRecord) {
@@ -270,6 +298,8 @@ export async function runAskRepoMedic(
           commitSha,
           scoringVersion: ASK_SCORING_VERSION,
           analyzerVersion: INDEX_ANALYZER_VERSION,
+          isPrivate: Boolean(target.isPrivate || access?.isPrivate),
+          triggeredByUserId: authenticatedUserId,
           nowMs,
         });
         if (acquired.action === "acquired") {
@@ -303,6 +333,15 @@ export async function runAskRepoMedic(
         );
         if (!existingSession) {
           throw new AskSessionAuthError("Invalid chat session ID or session token.");
+        }
+        if (
+          (existingSession.userId && existingSession.userId !== authenticatedUserId) ||
+          (runRecord.isPrivate && !authenticatedUserId)
+        ) {
+          throw new AskSessionAuthError(
+            "Chat session belongs to a different authenticated user.",
+            "session_user_mismatch"
+          );
         }
         if (existingSession.analysisRunId !== runRecord.id) {
           throw new AskSessionAuthError(
@@ -344,6 +383,7 @@ export async function runAskRepoMedic(
         const llmCfg = resolveLlmConfig(request.mode, env);
         const createdSession = await store.createChatSession({
           analysisRunId: runRecord.id,
+          userId: authenticatedUserId,
           anonTokenHash,
           model: llmCfg.modelId,
           promptVersion: ASK_PROMPT_VERSION,
@@ -403,7 +443,7 @@ export async function runAskRepoMedic(
       dependencies,
       fallbackFindings,
       store,
-      redis: deps.redis,
+      redis: allowSharedRedisCache && !target.isPrivate ? deps.redis : null,
       githubToken,
       signal: deadlineController.signal,
       fetchFn: deps.fetchFn,
@@ -439,11 +479,12 @@ export async function runAskRepoMedic(
           dateKey,
         });
         if (store) {
-          await store.upsertLlmUsage({
-            invocationId: settlement.invocationId,
-            analysisRunId,
-            chatSessionId: sessionId && !sessionId.startsWith("ephemeral-") ? sessionId : null,
-            feature: "ask_chat",
+            await store.upsertLlmUsage({
+              invocationId: settlement.invocationId,
+              analysisRunId,
+              chatSessionId: sessionId && !sessionId.startsWith("ephemeral-") ? sessionId : null,
+              userId: authenticatedUserId,
+              feature: "ask_chat",
             model: adapter.config.modelId,
             promptVersion: ASK_PROMPT_VERSION,
             inputTokens: settlement.inputTokens,
@@ -484,6 +525,7 @@ export async function runAskRepoMedic(
                     invocationId: id,
                     analysisRunId,
                     chatSessionId: activeChatSessionId,
+                    userId: authenticatedUserId,
                     feature: "ask_chat",
                     model: outcome.model || adapter.config.modelId,
                     promptVersion: ASK_PROMPT_VERSION,

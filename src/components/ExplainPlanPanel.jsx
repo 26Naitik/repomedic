@@ -62,9 +62,12 @@ function EvidenceChip({ evidenceId, evidenceMap, isSelected, onToggle }) {
 export default function ExplainPlanPanel({
   repoName,
   isPrivate = false,
+  allowAiAccess = undefined,
+  onOpenConsentModal = null,
   explainState = { status: "idle", mode: "fast", data: null, error: null },
   onGenerateExplain,
 }) {
+  const canRunAi = typeof allowAiAccess === "boolean" ? allowAiAccess : !isPrivate;
   const [selectedMode, setSelectedMode] = useState(explainState?.mode || "fast");
   const [selectedEvidenceId, setSelectedEvidenceId] = useState(null);
 
@@ -147,7 +150,7 @@ export default function ExplainPlanPanel({
         </div>
 
         {/* Controls */}
-        {!isPrivate && (
+        {canRunAi && (
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <div
               role="group"
@@ -215,11 +218,13 @@ export default function ExplainPlanPanel({
       </div>
 
       {/* Private repository guard notice */}
-      {isPrivate && (
+      {!canRunAi && (
         <div
           style={{
             display: "flex",
             alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
             gap: 10,
             padding: "14px 16px",
             borderRadius: 12,
@@ -229,16 +234,24 @@ export default function ExplainPlanPanel({
             color: "var(--text-secondary)",
           }}
         >
-          <Lock size={16} color="var(--accent-gold, #facc15)" />
-          <span>
-            AI Explain &amp; Plan is disabled for private repositories so repository data never
-            leaves your browser session.
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <Lock size={16} color="var(--accent-gold, #facc15)" />
+            <span>
+              {isPrivate
+                ? "AI Explain & Plan is disabled for private repositories without GitHub App authorization and explicit AI code consent."
+                : "AI Explain & Plan is paused while Deterministic-Only mode is active."}
+            </span>
+          </div>
+          {typeof onOpenConsentModal === "function" && (
+            <button type="button" className="btn-ghost" onClick={onOpenConsentModal} style={{ fontSize: 12 }}>
+              Privacy &amp; Consent Settings
+            </button>
+          )}
         </div>
       )}
 
       {/* Error Banner */}
-      {!isPrivate && explainState?.status === "error" && explainState?.error && (
+      {canRunAi && explainState?.status === "error" && explainState?.error && (
         <div
           role="alert"
           style={{
@@ -263,7 +276,7 @@ export default function ExplainPlanPanel({
       )}
 
       {/* Grounded Explanation Result */}
-      {!isPrivate && explanation && (
+      {canRunAi && explanation && (
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
           {/* Provenance + Telemetry Strip */}
           <div

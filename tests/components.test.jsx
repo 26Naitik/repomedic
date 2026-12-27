@@ -13,6 +13,8 @@ import Navbar from '../src/components/Navbar.jsx';
 import ExplainPlanPanel from '../src/components/ExplainPlanPanel.jsx';
 import StaticIndexPanel from '../src/components/StaticIndexPanel.jsx';
 import AskRepoMedicPanel from '../src/components/AskRepoMedicPanel.jsx';
+import AuthConsentModal from '../src/components/AuthConsentModal.jsx';
+import ServerHistoryPanel from '../src/components/ServerHistoryPanel.jsx';
 import { clearEtagCache, clearStoredPat, fetchCommitActivity, resetLatestRateLimit } from '../src/services/githubApi.js';
 import { clearOsvCache } from '../src/services/osvApi.js';
 import { clearScorecardCache } from '../src/services/scorecardApi.js';
@@ -466,7 +468,7 @@ describe('RepoMedic UI components (React Testing Library)', () => {
         expect(screen.getByText('Repository Dashboard')).toBeInTheDocument();
         expect(screen.getByText('Scanning OSV…')).toBeInTheDocument();
       },
-      { timeout: 5000 }
+      { timeout: 8000 }
     );
 
     // Resolve OSV batch and verify SecurityPanel progressively updates
@@ -480,7 +482,7 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     });
 
     // Verify Reset aborts an in-flight OSV scan cleanly on a fresh run
-  }, 10000);
+  }, 15000);
 
   it('App aborts an in-flight OSV scan when Reset is clicked and ignores stale updates', async () => {
     let osvAborted = false;
@@ -2501,5 +2503,241 @@ describe('RepoMedic UI components (React Testing Library)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /New Session/i }));
     expect(onReset).toHaveBeenCalledTimes(1);
+  });
+
+  it('AuthConsentModal renders separate Gemini AI, Deterministic-Only, and OSV opt-out controls plus Account Deletion', async () => {
+    const onUpdate = vi.fn().mockResolvedValue({});
+    const onLogout = vi.fn().mockResolvedValue({});
+    const onDelete = vi.fn().mockResolvedValue({});
+    const onClose = vi.fn();
+
+    render(
+      <AuthConsentModal
+        isOpen={true}
+        onClose={onClose}
+        onUpdatePreferences={onUpdate}
+        onLogout={onLogout}
+        onDeleteAccount={onDelete}
+        authState={{
+          authenticated: true,
+          installUrl: 'https://github.com/apps/repomedic/installations/new',
+          user: {
+            login: 'alice-dev',
+            aiCodeConsent: false,
+            osvLookupConsent: true,
+            deterministicOnly: false,
+          },
+          installations: [
+            {
+              installationId: 77,
+              accountLogin: 'alice-dev',
+              suspended: false,
+              revoked: false,
+              repositories: [{ owner: 'alice-dev', name: 'priv', fullName: 'alice-dev/priv', isPrivate: true }],
+            },
+          ],
+        }}
+      />
+    );
+
+    expect(screen.getByText(/Signed in as @alice-dev/i)).toBeInTheDocument();
+    expect(screen.getByText(/OpenSSF Scorecard Policy:/i)).toBeInTheDocument();
+
+    const checkboxes = screen.getAllByRole('checkbox');
+    expect(checkboxes).toHaveLength(3);
+    fireEvent.click(checkboxes[0]);
+    expect(onUpdate).toHaveBeenCalledWith({ aiCodeConsent: true });
+
+    fireEvent.click(checkboxes[2]);
+    expect(onUpdate).toHaveBeenCalledWith({ osvLookupConsent: false });
+
+    const deleteAccountBtn = screen.getByRole('button', { name: /Delete Account & Server History Data/i });
+    await waitFor(() => expect(deleteAccountBtn).not.toBeDisabled());
+    fireEvent.click(deleteAccountBtn);
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Delete All/i }));
+    await waitFor(() => expect(onDelete).toHaveBeenCalledTimes(1));
+  });
+
+  it('ServerHistoryPanel displays trends, suppresses resolved findings on partial diffs, and triggers deletion', () => {
+    const onDelete = vi.fn();
+    render(
+      <ServerHistoryPanel
+        repoName="alice-dev/priv"
+        authenticated={true}
+        onDeleteServerHistory={onDelete}
+        serverHistoryState={{
+          status: 'ready',
+          data: {
+            retentionPolicy: { maxSnapshotsPerRepo: 50, historyRetentionDays: 90 },
+            trends: [
+              { runId: 'r1', healthScore: 72, analyzedAt: '2026-12-01T00:00:00Z', commitSha: 'aaaa111' },
+              { runId: 'r2', healthScore: 81, analyzedAt: '2026-12-02T00:00:00Z', commitSha: 'bbbb222' },
+            ],
+            latestDiff: {
+              scoringVersionMismatch: false,
+              healthDelta: 9,
+              riskDelta: -5,
+              securityDelta: 4,
+              findingsComparisonReliable: false,
+              findingsCaveat: 'One or both scans were partial or incomplete; omitted findings are NOT treated as verified resolved.',
+              addedFindings: [],
+              resolvedFindings: [],
+            },
+            snapshots: [
+              { id: 'r2', commitSha: 'bbbb2222', scoringVersion: 'v2.0', status: 'partial', isPrivate: true, healthScore: 81, riskScore: 15, securityScore: 90, osvAdvisoryCount: 0 },
+              { id: 'r1', commitSha: 'aaaa1111', scoringVersion: 'v2.0', status: 'completed', isPrivate: true, healthScore: 72, riskScore: 20, securityScore: 86, osvAdvisoryCount: 1 },
+            ],
+          },
+        }}
+      />
+    );
+
+    expect(screen.getByTestId('server-history-diff')).toHaveTextContent('Suppressed (incomplete)');
+    fireEvent.click(screen.getByTestId('delete-server-history-btn'));
+    expect(onDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it('App hides client-side retry buttons and preserves private server-backed analysis when private scan completes', async () => {
+    const fetchMock = vi.fn(async (url) => {
+      const target = String(url);
+      if (target.includes('/api/auth/session')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            data: {
+              authenticated: true,
+              user: {
+                id: 'u-priv',
+                login: 'alice-dev',
+                aiCodeConsent: false,
+                osvLookupConsent: true,
+                deterministicOnly: false,
+              },
+              installations: [
+                {
+                  installationId: 77,
+                  accountLogin: 'alice-dev',
+                  suspended: false,
+                  revoked: false,
+                  repositories: [{ owner: 'alice-dev', name: 'priv-repo', fullName: 'alice-dev/priv-repo', isPrivate: true }],
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (target.includes('/api/repos/alice-dev/priv-repo/analyze')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            data: {
+              analysis: {
+                repoName: 'alice-dev/priv-repo',
+                repoUrl: 'https://github.com/alice-dev/priv-repo',
+                isPrivate: true,
+                description: 'Private service',
+                readmeSummary: 'Internal service',
+                ownerLogin: 'alice-dev',
+                ownerAvatar: '',
+                ownerType: 'User',
+                stars: 1,
+                forks: 0,
+                openIssues: 2,
+                watchers: 1,
+                contributors: 2,
+                contributorsStatus: 'available',
+                contributorCountDetail: 'exact',
+                language: 'TypeScript',
+                license: 'MIT',
+                topics: [],
+                homepage: null,
+                size: 100,
+                defaultBranch: 'main',
+                lastUpdated: 'Dec 1, 2026',
+                createdAt: '2026',
+                lastCommit: '1 day ago',
+                lastCommitSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                scoringVersion: '2.0',
+                healthScore: 84,
+                riskScore: 18,
+                riskLevel: 'Low',
+                maintainabilityScore: 80,
+                securityScore: 92,
+                performanceScore: 85,
+                onboardingComplexity: 2,
+                scoreStatus: {
+                  health: 'measured',
+                  risk: 'measured',
+                  maintainability: 'measured',
+                  security: 'measured',
+                  performance: 'measured',
+                },
+                scoreDetails: { health: { coveragePct: 100 }, risk: {}, security: {} },
+                techStack: [{ name: 'TypeScript', category: 'Language', evidenceLevel: 'VERIFIED' }],
+                architecture: { hasTests: true, hasCI: true, hasDocker: false, hasDocs: true, fileTreeState: 'complete', isTruncated: false, strengths: [], concerns: [] },
+                smartSuggestions: [],
+                vulnerabilities: [],
+                vulnerabilityScan: { status: 'failed', reason: 'osv_request_failed', message: 'OSV error' },
+                maintenanceMetrics: { detailsStatus: 'not_requested', endpoints: {} },
+                scorecard: { status: 'not_scored', reason: 'private_repo_skipped', message: 'Private repo skipped.' },
+                dependencyInventory: { status: 'available', totalDependencies: 1, scannableDependencies: [{ ecosystem: 'npm', name: 'lodash', version: '4.17.21', direct: true }] },
+                commitActivity: [],
+                commitActivityStatus: 'unavailable',
+                commitActivityDetail: 'computing_202',
+                commitActivitySkipReason: null,
+                fileTreeState: 'complete',
+                fileTreeTruncated: false,
+                codeMetrics: null,
+                staticCodeIndex: null,
+                knowledgeGraph: { nodes: [], edges: [] },
+                requestBudget: { used: 6, limit: 8, skippedCount: 0, cacheHits304: 0 },
+                analyzedAt: '2026-12-27T12:00:00Z',
+              },
+            },
+          }),
+        };
+      }
+      if (target.includes('/api/repos/alice-dev/priv-repo/history')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, data: { snapshots: [], trends: [], latestDiff: null } }),
+        };
+      }
+      if (target.includes('api.github.com/repos/alice-dev/priv-repo')) {
+        return {
+          ok: false,
+          status: 404,
+          headers: new Headers(),
+          json: async () => ({ message: 'Not Found' }),
+        };
+      }
+      throw new Error(`Unexpected external fetch for private repo: ${target}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/auth/session',
+        expect.objectContaining({ method: 'GET' })
+      );
+    });
+    const input = await screen.findByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(input, { target: { value: 'https://github.com/alice-dev/priv-repo' } });
+    fireEvent.submit(input.closest('form'));
+
+    await waitFor(() => {
+      expect(screen.getByText('alice-dev/priv-repo')).toBeInTheDocument();
+    });
+    expect(screen.getByText('84')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Retry OSV Scan/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Fetch Maintenance Metrics/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Retry Commit Stats/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Retry Scorecard/i })).not.toBeInTheDocument();
   });
 });

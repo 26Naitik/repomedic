@@ -429,6 +429,7 @@ export function buildAnalysis(rawData = {}, options = {}) {
     // Identity
     repoName:    rawData.repoName,
     repoUrl:     rawData.repoUrl,
+    isPrivate:   Boolean(rawData.isPrivate),
     description: rawData.description,
     readmeSummary,
 

@@ -3,6 +3,8 @@
  * Public repositories only; never transmits client GitHub PATs.
  */
 
+import { buildMutatingHeaders } from "./authApi.js";
+
 export class TriageApiError extends Error {
   constructor(message, { status = 0, code = "triage_failed", requestId = null } = {}) {
     super(message);
@@ -37,9 +39,8 @@ export async function requestFindingTriage({
 
   const res = await fetchFn("/api/triage", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    credentials: "same-origin",
+    headers: buildMutatingHeaders(),
     body: JSON.stringify({
       repoUrl,
       evidenceId,

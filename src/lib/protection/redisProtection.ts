@@ -238,6 +238,15 @@ export class InMemoryRedisStore implements RedisLike {
   }
 
   async eval(script: string, keys: string[], args: Array<string | number>): Promise<unknown> {
+    if (script.includes("-- RELEASE_CRON_LOCK") && keys.length === 1) {
+      const current = this.getEntry(keys[0]);
+      if (current !== null && current === String(args[0])) {
+        await this.del(keys[0]);
+        return 1;
+      }
+      return 0;
+    }
+
     if (script.includes("-- SETTLE_LATE_USAGE") && keys.length === 6) {
       const [spendKey, reqKey, inKey, outKey, alertKey, idempotencyKey] = keys;
       const delta = Math.max(0, Math.trunc(Number(args[0]) || 0));

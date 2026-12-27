@@ -17,11 +17,24 @@ import {
   DailyBudgetExceededError,
   runAskRepoMedic,
 } from "../src/lib/ask/askService.ts";
-import type { Phase4Store } from "../src/lib/db/repositories.ts";
+import {
+  AiConsentForbiddenError,
+  authorizeRepoAccess,
+  AuthRequiredError,
+  type RepoAccessDecision,
+} from "../src/lib/auth/authorizeRepoAccess.ts";
+import { readSessionCookie, verifyCsrfHeader } from "../src/lib/auth/session.ts";
+import { getDatabaseClient, isDatabaseConfigured } from "../src/lib/db/client.ts";
+import { createDrizzlePhase4Store, type Phase4Store } from "../src/lib/db/repositories.ts";
 import {
   InvalidRepoUrlError,
   PrivateRepoForbiddenError,
 } from "../src/lib/evidence/builder.ts";
+import {
+  createGitHubAppAdapter,
+  InstallationAccessError,
+  type GitHubAppAdapter,
+} from "../src/lib/githubApp/appAuth.ts";
 import {
   LlmConfigError,
   LlmProviderError,
@@ -40,10 +53,12 @@ export interface AskHandlerDeps {
   redis?: RedisLike;
   ratelimit?: RateLimiterLike;
   store?: Phase4Store | null;
+  appAdapter?: GitHubAppAdapter;
+  authorizeRepoAccessFn?: typeof authorizeRepoAccess;
   resolveRepoTargetFn?: (
     owner: string,
     repo: string,
-    opts: { githubToken?: string | null; signal?: AbortSignal; requestedSha?: string }
+    opts: { githubToken?: string | null; allowPrivate?: boolean; signal?: AbortSignal; requestedSha?: string }
   ) => Promise<ResolvedPublicRepoTarget>;
   fetchFn?: typeof fetch;
   createLlmAdapterFn?: (mode: "fast" | "reasoning") => LlmAdapter;
@@ -145,6 +160,16 @@ export function createAskHandler(deps: AskHandlerDeps = {}) {
       );
     }
 
+    if (readSessionCookie(req, env, nowMs) && !verifyCsrfHeader(req)) {
+      return sendApiError(
+        res,
+        403,
+        requestId,
+        "csrf_token_invalid",
+        "Missing or invalid CSRF verification token."
+      );
+    }
+
     const abortController = new AbortController();
     res.on?.("close", () => {
       if (!res.writableEnded) {
@@ -152,11 +177,39 @@ export function createAskHandler(deps: AskHandlerDeps = {}) {
       }
     });
 
+    let store: Phase4Store | null = deps.store ?? null;
+    if (!store && isDatabaseConfigured(env)) {
+      const db = getDatabaseClient(env);
+      if (db) store = createDrizzlePhase4Store(db);
+    }
+    const appAdapter = deps.appAdapter || createGitHubAppAdapter(env);
+
     try {
+      let accessDecision: RepoAccessDecision | null = null;
+      const hasCustomMock = Boolean(deps.resolveRepoTargetFn);
+      const shouldAuthorize = Boolean(
+        deps.authorizeRepoAccessFn || readSessionCookie(req, env, nowMs) || !hasCustomMock
+      );
+
+      if (shouldAuthorize) {
+        const authorizeFn = deps.authorizeRepoAccessFn || authorizeRepoAccess;
+        accessDecision = await authorizeFn({
+          req,
+          repoUrl: parsedReq.data.repoUrl,
+          requiresAi: true,
+          store,
+          appAdapter,
+          env,
+          fetchFn: deps.fetchFn,
+          signal: abortController.signal,
+        });
+      }
+
       const result = await runAskRepoMedic(parsedReq.data, {
         env,
         redis: upstash.redis,
-        store: deps.store,
+        store,
+        accessDecision,
         resolveRepoTargetFn: deps.resolveRepoTargetFn,
         fetchFn: deps.fetchFn,
         createLlmAdapterFn: deps.createLlmAdapterFn,
@@ -183,6 +236,9 @@ export function createAskHandler(deps: AskHandlerDeps = {}) {
       if (
         err instanceof InvalidRepoUrlError ||
         err instanceof PrivateRepoForbiddenError ||
+        err instanceof AuthRequiredError ||
+        err instanceof AiConsentForbiddenError ||
+        err instanceof InstallationAccessError ||
         err instanceof AskSessionAuthError ||
         err instanceof AskSessionCapError ||
         err instanceof DailyBudgetExceededError ||

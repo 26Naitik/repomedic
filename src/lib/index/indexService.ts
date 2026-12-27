@@ -44,6 +44,7 @@ export interface ResolvedPublicRepoTarget {
   repoUrl: string;
   defaultBranch: string;
   resolvedCommitSha: string | null;
+  isPrivate?: boolean;
 }
 
 export interface BuildStaticIndexDeps {
@@ -82,6 +83,7 @@ export async function defaultResolvePublicRepoTarget(
   repo: string,
   options: {
     githubToken?: string | null;
+    allowPrivate?: boolean;
     signal?: AbortSignal;
     requestedSha?: string;
     fetchFn?: typeof globalThis.fetch;
@@ -116,7 +118,7 @@ export async function defaultResolvePublicRepoTarget(
   }
 
   const repoData = (await repoRes.json()) as Record<string, any>;
-  if (repoData?.private === true) {
+  if (repoData?.private === true && !options.allowPrivate) {
     throw new PrivateRepoForbiddenError();
   }
 
@@ -155,6 +157,7 @@ export async function defaultResolvePublicRepoTarget(
     repoUrl: htmlUrl,
     defaultBranch,
     resolvedCommitSha,
+    isPrivate: Boolean(repoData?.private),
   };
 }
 
@@ -170,6 +173,9 @@ export async function runStaticCodeIndexWithSymbols(
     commitSha?: string;
     bypassCache?: boolean;
     githubToken?: string | null;
+    allowPrivateAuthorized?: boolean;
+    allowSharedRedisCache?: boolean;
+    lockTenantScope?: string | null;
     env?: Record<string, string | undefined>;
     redis?: RedisLike | null;
     parseBudgetMs?: number;
@@ -203,18 +209,29 @@ export async function runStaticCodeIndexWithSymbols(
   const resolveFn = options.deps?.resolveRepoTargetFn || defaultResolvePublicRepoTarget;
   const target = await resolveFn(parsedUrl.owner, parsedUrl.repo, {
     githubToken: authToken,
+    allowPrivate: Boolean(options.allowPrivateAuthorized),
     signal: options.signal,
     requestedSha: options.commitSha,
   });
+
+  if (target.isPrivate && !options.allowPrivateAuthorized) {
+    throw new PrivateRepoForbiddenError();
+  }
+
+  // Strictly prevent private repository AST cache reads/writes in shared global Redis
+  const allowRedisCache =
+    options.allowSharedRedisCache !== false && !target.isPrivate && !options.allowPrivateAuthorized;
 
   const cacheKey = buildIndexCacheKey(
     target.repoKey,
     target.resolvedCommitSha,
     INDEX_ANALYZER_VERSION
   );
-  const lockKey = `${cacheKey}:lock`;
+  const lockKey = allowRedisCache
+    ? `${cacheKey}:lock`
+    : `${cacheKey}:priv:${options.lockTenantScope || "anon"}:lock`;
 
-  if (!options.bypassCache && options.redis) {
+  if (allowRedisCache && !options.bypassCache && options.redis) {
     let cached: StaticCodeIndex | null = null;
     try {
       cached = await getCachedIndex<StaticCodeIndex>(options.redis, cacheKey);
@@ -245,7 +262,7 @@ export async function runStaticCodeIndexWithSymbols(
       );
     }
     if (!lockAcquired) {
-      if (!options.bypassCache) {
+      if (allowRedisCache && !options.bypassCache) {
         // Wait briefly once if another request is mid-flight, then re-check cache
         await new Promise((r) => setTimeout(r, 350));
         try {
@@ -504,7 +521,7 @@ export async function runStaticCodeIndexWithSymbols(
       },
     };
 
-    if (options.redis) {
+    if (allowRedisCache && options.redis) {
       await setCachedIndex(options.redis, cacheKey, result).catch(() => false);
     }
 

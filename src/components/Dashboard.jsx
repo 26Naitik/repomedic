@@ -17,6 +17,7 @@ const HistoryPanel = lazy(() => import("./HistoryPanel"));
 const ExplainPlanPanel = lazy(() => import("./ExplainPlanPanel"));
 const StaticIndexPanel = lazy(() => import("./StaticIndexPanel"));
 const AskRepoMedicPanel = lazy(() => import("./AskRepoMedicPanel"));
+const ServerHistoryPanel = lazy(() => import("./ServerHistoryPanel"));
 
 function StaticIndexFallback() {
   return (
@@ -246,7 +247,31 @@ export default function Dashboard({
   onResetAskSession = null,
   triageByEvidenceId = {},
   onTriageFinding = null,
+  authState = null,
+  onOpenConsentModal = null,
+  serverHistoryState = null,
+  onRefreshServerHistory = null,
+  onDeleteServerHistory = null,
 }) {
+  const repoParts = typeof data?.repoName === "string" ? data.repoName.toLowerCase().split("/") : [];
+  const hasAuthorizedInstall = Boolean(
+    authState?.authenticated &&
+      Array.isArray(authState?.installations) &&
+      authState.installations.some(
+        (inst) =>
+          !inst.suspended &&
+          !inst.revoked &&
+          Array.isArray(inst.repositories) &&
+          inst.repositories.some(
+            (r) => r.owner === repoParts[0] && r.name === repoParts[1]
+          )
+      )
+  );
+  const detOnlyActive = Boolean(authState?.user?.deterministicOnly);
+  const canRunServerStatic = !isPrivate || hasAuthorizedInstall;
+  const canRunAi = !isPrivate
+    ? !detOnlyActive
+    : Boolean(hasAuthorizedInstall && authState?.user?.aiCodeConsent && !detOnlyActive);
   const [mdCopyState, setMdCopyState] = useState({ status: "idle", message: null });
   const copyTimerRef = useRef(null);
 
@@ -500,6 +525,8 @@ export default function Dashboard({
           <StaticIndexPanel
             repoName={data.repoName}
             isPrivate={isPrivate}
+            allowServerAccess={canRunServerStatic}
+            allowAiTriage={canRunAi}
             staticCodeIndex={data.staticCodeIndex}
             indexState={staticIndexState || undefined}
             onRunStaticIndex={onRunStaticIndex}
@@ -519,6 +546,8 @@ export default function Dashboard({
           <ExplainPlanPanel
             repoName={data.repoName}
             isPrivate={isPrivate}
+            allowAiAccess={canRunAi}
+            onOpenConsentModal={onOpenConsentModal}
             explainState={explainState || undefined}
             onGenerateExplain={onGenerateExplain}
           />
@@ -529,11 +558,25 @@ export default function Dashboard({
             repoName={data.repoName}
             repoUrl={data.repoUrl}
             isPrivate={isPrivate}
+            allowAiAccess={canRunAi}
+            onOpenConsentModal={onOpenConsentModal}
             askState={askState || undefined}
             onSendQuestion={onSendAskQuestion}
             onResetSession={onResetAskSession}
           />
         </Suspense>
+
+        {serverHistoryState && (authState?.authenticated || serverHistoryState?.data?.snapshots?.length > 0) && (
+          <Suspense fallback={null}>
+            <ServerHistoryPanel
+              repoName={data.repoName}
+              authenticated={Boolean(authState?.authenticated)}
+              serverHistoryState={serverHistoryState}
+              onRefreshHistory={onRefreshServerHistory}
+              onDeleteServerHistory={onDeleteServerHistory}
+            />
+          </Suspense>
+        )}
 
         {historyState && (
           <Suspense fallback={<HistoryPanelFallback />}>

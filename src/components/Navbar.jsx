@@ -15,6 +15,8 @@ export default function Navbar({
   tokenModalOpen = null,
   onOpenTokenModal = null,
   onCloseTokenModal = null,
+  authState = null,
+  onOpenAccountModal = null,
 }) {
   const initialPat = getStoredPatInfo();
   const [internalModalOpen, setInternalModalOpen] = useState(false);
@@ -222,6 +224,31 @@ export default function Navbar({
                   </span>
                 )}
               </div>
+            )}
+
+            {/* GitHub App Auth / Privacy button */}
+            {typeof onOpenAccountModal === "function" && (
+              <button
+                type="button"
+                onClick={onOpenAccountModal}
+                data-testid="navbar-auth-btn"
+                className="btn-ghost"
+                style={{
+                  fontSize: 13,
+                  padding: "7px 12px",
+                  borderColor: authState?.authenticated ? "rgba(82, 196, 138, 0.45)" : "var(--purple-border)",
+                  background: authState?.authenticated ? "rgba(82, 196, 138, 0.1)" : "rgba(130, 117, 143, 0.12)",
+                  color: authState?.authenticated ? "#52C48A" : "var(--text-primary)",
+                }}
+                title="GitHub App Sign-In and Privacy Consent Settings"
+              >
+                <Shield size={13} />
+                <span className="hide-mobile">
+                  {authState?.authenticated && authState?.user?.login
+                    ? `@${authState.user.login}`
+                    : "GitHub App"}
+                </span>
+              </button>
             )}
 
             {/* Token settings trigger button */}

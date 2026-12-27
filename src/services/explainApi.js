@@ -4,6 +4,8 @@
  * for public repositories and never transmits client-stored GitHub PATs.
  */
 
+import { buildMutatingHeaders } from "./authApi.js";
+
 export class ExplainApiError extends Error {
   constructor(message, { status = 0, code = "explain_failed", requestId = null } = {}) {
     super(message);
@@ -36,9 +38,8 @@ export async function requestRepoExplain({
   const endpoint = "/api/explain";
   const res = await fetchFn(endpoint, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    credentials: "same-origin",
+    headers: buildMutatingHeaders(),
     body: JSON.stringify({
       repoUrl,
       mode,

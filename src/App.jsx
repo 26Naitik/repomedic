@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import Navbar from "./components/Navbar";
 import HeroSection from "./components/HeroSection";
 import LoadingScreen from "./components/LoadingScreen";
-import Dashboard from "./components/Dashboard";
 import OnboardingGuide from "./components/OnboardingGuide";
 import ErrorScreen from "./components/ErrorScreen";
 import {
@@ -30,6 +29,18 @@ import { ExplainApiError, requestRepoExplain } from "./services/explainApi";
 import { IndexApiError, requestStaticCodeIndex } from "./services/indexApi";
 import { AskApiError, requestAskRepoMedic } from "./services/askApi";
 import { TriageApiError, requestFindingTriage } from "./services/triageApi";
+import {
+  deleteAccountData,
+  deleteServerRepoHistory,
+  fetchAuthSession,
+  fetchServerRepoHistory,
+  logoutAuthSession,
+  runServerPrivateAnalyze,
+  updatePrivacyPreferences,
+} from "./services/authApi";
+
+const Dashboard = lazy(() => import("./components/Dashboard"));
+const AuthConsentModal = lazy(() => import("./components/AuthConsentModal"));
 
 // App state machine: "idle" | "loading" | "results" | "error"
 function formatRetryTiming(rateLimit) {
@@ -95,6 +106,19 @@ export default function App() {
     error: null,
   });
   const [triageByEvidenceId, setTriageByEvidenceId] = useState({});
+  const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
+  const [authState, setAuthState] = useState({
+    authenticated: false,
+    githubAppConfigured: false,
+    user: null,
+    installations: [],
+    installUrl: null,
+  });
+  const [serverHistoryState, setServerHistoryState] = useState({
+    status: "idle",
+    data: null,
+    error: null,
+  });
   const scanGenerationRef = useRef(0);
   const activeScanIdRef = useRef(null);
   const historyQueueRef = useRef(Promise.resolve());
@@ -111,8 +135,24 @@ export default function App() {
   const rawDataRef = useRef(null);
 
   useEffect(() => {
+    let mounted = true;
+    fetchAuthSession()
+      .then((sessionData) => {
+        if (mounted && sessionData && typeof sessionData === "object") {
+          setAuthState({
+            authenticated: Boolean(sessionData.authenticated),
+            githubAppConfigured: Boolean(sessionData.githubAppConfigured),
+            user: sessionData.user || null,
+            installations: Array.isArray(sessionData.installations) ? sessionData.installations : [],
+            installUrl: sessionData.installUrl || null,
+          });
+        }
+      })
+      .catch(() => {});
+
     const triageAborts = triageAbortMapRef.current;
     return () => {
+      mounted = false;
       analyzeAbortRef.current?.abort();
       commitRetryAbortRef.current?.abort();
       osvAbortRef.current?.abort();
@@ -346,6 +386,95 @@ export default function App() {
     }
   }
 
+  function hasServerRepoPermissions(snapshot) {
+    if (!snapshot?.isPrivate) return { canStatic: true, canAi: !authState.user?.deterministicOnly };
+    if (!authState.authenticated || !snapshot?.owner || !snapshot?.repo) {
+      return { canStatic: false, canAi: false };
+    }
+    const lowerOwner = snapshot.owner.toLowerCase();
+    const lowerRepo = snapshot.repo.toLowerCase();
+    const authorized = authState.installations.some(
+      (inst) =>
+        !inst.suspended &&
+        !inst.revoked &&
+        Array.isArray(inst.repositories) &&
+        inst.repositories.some((r) => r.owner === lowerOwner && r.name === lowerRepo)
+    );
+    return {
+      canStatic: authorized,
+      canAi: authorized && Boolean(authState.user?.aiCodeConsent) && !authState.user?.deterministicOnly,
+    };
+  }
+
+  async function refreshServerHistory(owner, repo, generation) {
+    if (!authState.authenticated || !owner || !repo) return;
+    setServerHistoryState((prev) => ({ ...prev, status: "loading", error: null }));
+    try {
+      const data = await fetchServerRepoHistory(owner, repo);
+      if (generation !== scanGenerationRef.current) return;
+      setServerHistoryState({ status: "ready", data, error: null });
+    } catch (err) {
+      if (generation !== scanGenerationRef.current) return;
+      setServerHistoryState({
+        status: "error",
+        data: null,
+        error: err?.message || "Failed to load server history.",
+      });
+    }
+  }
+
+  async function handleUpdatePrivacyPreferences(patch) {
+    const updated = await updatePrivacyPreferences(patch);
+    setAuthState((prev) => ({
+      ...prev,
+      user: prev.user ? { ...prev.user, ...updated } : prev.user,
+    }));
+  }
+
+  async function handleLogoutAuth() {
+    await logoutAuthSession();
+    setAuthState((prev) => ({
+      ...prev,
+      authenticated: false,
+      user: null,
+      installations: [],
+    }));
+    setServerHistoryState({ status: "idle", data: null, error: null });
+  }
+
+  async function handleDeleteAccount() {
+    await deleteAccountData();
+    setAuthState((prev) => ({
+      ...prev,
+      authenticated: false,
+      user: null,
+      installations: [],
+    }));
+    setServerHistoryState({ status: "idle", data: null, error: null });
+    if (rawDataRef.current?.isPrivate) {
+      handleReset();
+    }
+  }
+
+  async function handleDeleteServerHistory() {
+    const snapshot = rawDataRef.current || rawData;
+    if (!snapshot?.owner || !snapshot?.repo) return;
+    try {
+      await deleteServerRepoHistory(snapshot.owner, snapshot.repo);
+      setServerHistoryState({
+        status: "ready",
+        data: { snapshots: [], trends: [], latestDiff: null },
+        error: null,
+      });
+    } catch (err) {
+      setServerHistoryState((prev) => ({
+        ...prev,
+        status: "error",
+        error: err?.message || "Failed to delete server repository history.",
+      }));
+    }
+  }
+
   async function handleAnalyze(url) {
     analyzeAbortRef.current?.abort();
     commitRetryAbortRef.current?.abort();
@@ -391,6 +520,7 @@ export default function App() {
       error: null,
     });
     setTriageByEvidenceId({});
+    setServerHistoryState({ status: "idle", data: null, error: null });
     rawDataRef.current = null;
     setRawData(null);
     setAnalysis(null);
@@ -459,6 +589,9 @@ export default function App() {
       setAnalysis(result);
       setState("results");
       queueHistoryUpsert(result, initialRaw, generation, scanId);
+      if (authState.authenticated) {
+        void refreshServerHistory(parsed.owner, parsed.repo, generation);
+      }
 
       if (hasScannableDeps) {
         void runProgressiveOsvScan(raw.dependencyInventory, generation, { emitScanningState: false });
@@ -476,6 +609,51 @@ export default function App() {
     } catch (err) {
       if (err?.name === "AbortError" || controller?.signal?.aborted || generation !== scanGenerationRef.current) {
         return;
+      }
+
+      // If client-side public GitHub probe returns 404/403 while user is signed in with GitHub App,
+      // attempt server-side authorized private repository deterministic scan cleanly.
+      if (
+        authState.authenticated &&
+        err instanceof GHError &&
+        (err.status === 404 || err.status === 403 || err.code === "private_repo_unsupported")
+      ) {
+        try {
+          const srv = await runServerPrivateAnalyze({
+            repoUrl: url,
+            deterministicOnly: Boolean(authState.user?.deterministicOnly),
+            disableOsv: !authState.user?.osvLookupConsent,
+            saveHistory: true,
+            signal: controller?.signal || null,
+          });
+          if (controller?.signal?.aborted || generation !== scanGenerationRef.current) return;
+          const srvAnalysis = srv.analysis;
+          const srvRaw = {
+            owner: parsed.owner,
+            repo: parsed.repo,
+            repoName: srvAnalysis.repoName,
+            repoUrl: srvAnalysis.repoUrl,
+            lastCommitSha: srvAnalysis.lastCommitSha,
+            isPrivate: Boolean(srvAnalysis.isPrivate),
+            serverBacked: true,
+            fetchedAtMs: Date.now(),
+          };
+          rawDataRef.current = srvRaw;
+          setRawData(srvRaw);
+          setAnalysis(srvAnalysis);
+          setState("results");
+          setHistoryState({ status: "skipped_private", snapshots: [], corruptedCount: 0, error: null });
+          void refreshServerHistory(parsed.owner, parsed.repo, generation);
+          return;
+        } catch (srvErr) {
+          if (srvErr?.name === "AbortError") return;
+          setError({
+            type: srvErr?.code === "installation_suspended" || srvErr?.code === "installation_revoked" ? "forbidden" : "unknown",
+            message: srvErr?.message || "Private repository authorization or analysis failed.",
+          });
+          setState("error");
+          return;
+        }
       }
       let type = "unknown";
       let message = "An unexpected error occurred. Please try again.";
@@ -531,7 +709,7 @@ export default function App() {
 
   async function handleRetryCommitActivity() {
     const snapshot = rawDataRef.current || rawData;
-    if (!snapshot || commitRetryInFlightRef.current || commitRetryState.loading) return;
+    if (!snapshot || snapshot.serverBacked || commitRetryInFlightRef.current || commitRetryState.loading) return;
 
     const currentRateLimit = getLatestRateLimit();
     if (isRateLimitBlocked(currentRateLimit)) {
@@ -615,14 +793,14 @@ export default function App() {
 
   function handleRetryOsvScan() {
     const snapshot = rawDataRef.current || rawData;
-    if (!snapshot?.dependencyInventory) return;
+    if (!snapshot?.dependencyInventory || snapshot.serverBacked) return;
     if (snapshot.vulnerabilityScan?.status === "scanning") return;
     void runProgressiveOsvScan(snapshot.dependencyInventory, scanGenerationRef.current);
   }
 
   function handleRetryScorecard() {
     const snapshot = rawDataRef.current || rawData;
-    if (!snapshot?.owner || !snapshot?.repo) return;
+    if (!snapshot?.owner || !snapshot?.repo || snapshot.serverBacked) return;
     if (snapshot.scorecard?.status === "loading") return;
     void runProgressiveScorecardFetch(
       snapshot.owner,
@@ -634,7 +812,7 @@ export default function App() {
 
   async function handleFetchMaintenanceMetrics() {
     const snapshot = rawDataRef.current || rawData;
-    if (!snapshot?.owner || !snapshot?.repo) return;
+    if (!snapshot?.owner || !snapshot?.repo || snapshot.serverBacked) return;
     if (snapshot.maintenanceDetails?.detailsStatus === "loading") return;
 
     maintenanceAbortRef.current?.abort();
@@ -765,7 +943,7 @@ export default function App() {
   async function handleGenerateExplain(mode = "fast", { bypassCache = false } = {}) {
     const snapshot = rawDataRef.current || rawData;
     const targetUrl = snapshot?.repoUrl || repoUrl;
-    if (!targetUrl || snapshot?.isPrivate === true) return;
+    if (!targetUrl || !hasServerRepoPermissions(snapshot).canAi) return;
 
     explainAbortRef.current?.abort();
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -819,7 +997,7 @@ export default function App() {
   async function handleRunStaticIndex({ bypassCache = false } = {}) {
     const snapshot = rawDataRef.current || rawData;
     const targetUrl = snapshot?.repoUrl || repoUrl;
-    if (!targetUrl || snapshot?.isPrivate === true) return;
+    if (!targetUrl || !hasServerRepoPermissions(snapshot).canStatic) return;
     if (staticIndexState.status === "loading") return;
 
     staticIndexAbortRef.current?.abort();
@@ -890,7 +1068,7 @@ export default function App() {
   async function handleSendAskQuestion(questionText, { mode = "fast" } = {}) {
     const snapshot = rawDataRef.current || rawData;
     const targetUrl = snapshot?.repoUrl || repoUrl;
-    if (!targetUrl || snapshot?.isPrivate === true) return;
+    if (!targetUrl || !hasServerRepoPermissions(snapshot).canAi) return;
     if (askState.status === "loading") return;
 
     askAbortRef.current?.abort();
@@ -986,7 +1164,7 @@ export default function App() {
   async function handleTriageFinding(finding, { bypassCache = false } = {}) {
     const snapshot = rawDataRef.current || rawData;
     const targetUrl = snapshot?.repoUrl || repoUrl;
-    if (!targetUrl || snapshot?.isPrivate === true || !finding?.id) return;
+    if (!targetUrl || !hasServerRepoPermissions(snapshot).canAi || !finding?.id) return;
 
     const prevCtrl = triageAbortMapRef.current.get(finding.id);
     prevCtrl?.abort();
@@ -1085,6 +1263,7 @@ export default function App() {
       error: null,
     });
     setTriageByEvidenceId({});
+    setServerHistoryState({ status: "idle", data: null, error: null });
     rawDataRef.current = null;
     setState("idle");
     setRepoUrl("");
@@ -1110,7 +1289,23 @@ export default function App() {
           tokenModalOpen={isTokenModalOpen}
           onOpenTokenModal={() => setIsTokenModalOpen(true)}
           onCloseTokenModal={() => setIsTokenModalOpen(false)}
+          authState={authState}
+          onOpenAccountModal={() => setIsAccountModalOpen(true)}
         />
+
+        {isAccountModalOpen && (
+          <Suspense fallback={null}>
+            <AuthConsentModal
+              isOpen={isAccountModalOpen}
+              onClose={() => setIsAccountModalOpen(false)}
+              authState={authState}
+              onUpdatePreferences={handleUpdatePrivacyPreferences}
+              onLogout={handleLogoutAuth}
+              onDeleteAccount={handleDeleteAccount}
+              onSelectPrivateRepo={(privateUrl) => handleAnalyze(privateUrl)}
+            />
+          </Suspense>
+        )}
 
         <main style={{ flex: 1 }}>
           <AnimatePresence mode="wait" initial={false}>
@@ -1144,19 +1339,20 @@ export default function App() {
                 initial={{ opacity: 0 }} animate={{ opacity: 1 }}
                 transition={{ duration: 0.3 }}
               >
-                <Dashboard
-                  data={analysis}
-                  isPrivate={Boolean(rawData?.isPrivate)}
-                  historyState={historyState}
-                  activeScanId={activeScanId}
-                  onDeleteHistorySnapshot={handleDeleteHistorySnapshot}
-                  onClearRepoHistory={handleClearRepoHistory}
-                  onReset={handleReset}
-                  onRetryCommitActivity={handleRetryCommitActivity}
-                  commitRetryState={commitRetryState}
-                  onRetryOsvScan={handleRetryOsvScan}
-                  onFetchMaintenanceMetrics={handleFetchMaintenanceMetrics}
-                  onRetryScorecard={handleRetryScorecard}
+                <Suspense fallback={<LoadingScreen repoUrl={repoUrl} currentStep={3} />}>
+                  <Dashboard
+                    data={analysis}
+                    isPrivate={Boolean(rawData?.isPrivate)}
+                    historyState={historyState}
+                    activeScanId={activeScanId}
+                    onDeleteHistorySnapshot={handleDeleteHistorySnapshot}
+                    onClearRepoHistory={handleClearRepoHistory}
+                    onReset={handleReset}
+                    onRetryCommitActivity={rawData?.serverBacked ? null : handleRetryCommitActivity}
+                    commitRetryState={commitRetryState}
+                    onRetryOsvScan={rawData?.serverBacked ? null : handleRetryOsvScan}
+                    onFetchMaintenanceMetrics={rawData?.serverBacked ? null : handleFetchMaintenanceMetrics}
+                    onRetryScorecard={rawData?.serverBacked ? null : handleRetryScorecard}
                   explainState={explainState}
                   onGenerateExplain={handleGenerateExplain}
                   staticIndexState={staticIndexState}
@@ -1166,7 +1362,19 @@ export default function App() {
                   onResetAskSession={handleResetAskSession}
                   triageByEvidenceId={triageByEvidenceId}
                   onTriageFinding={handleTriageFinding}
-                />
+                  authState={authState}
+                  onOpenConsentModal={() => setIsAccountModalOpen(true)}
+                  serverHistoryState={serverHistoryState}
+                  onRefreshServerHistory={() =>
+                    refreshServerHistory(
+                      (rawDataRef.current || rawData)?.owner,
+                      (rawDataRef.current || rawData)?.repo,
+                      scanGenerationRef.current
+                    )
+                  }
+                    onDeleteServerHistory={handleDeleteServerHistory}
+                  />
+                </Suspense>
               </motion.div>
             )}
 

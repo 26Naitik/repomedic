@@ -3,6 +3,8 @@
  * Explicitly user-triggered for public repositories only; never transmits client GitHub PATs.
  */
 
+import { buildMutatingHeaders } from "./authApi.js";
+
 export class IndexApiError extends Error {
   constructor(message, { status = 0, code = "index_failed", requestId = null } = {}) {
     super(message);
@@ -34,9 +36,8 @@ export async function requestStaticCodeIndex({
 
   const res = await fetchFn("/api/index", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    credentials: "same-origin",
+    headers: buildMutatingHeaders(),
     body: JSON.stringify({
       repoUrl,
       ...(typeof commitSha === "string" && commitSha.trim() ? { commitSha: commitSha.trim() } : {}),

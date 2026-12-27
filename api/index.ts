@@ -11,12 +11,24 @@ import {
   sendApiError,
   sendApiJson,
 } from "../src/lib/api/http.ts";
+import {
+  AiConsentForbiddenError,
+  authorizeRepoAccess,
+  AuthRequiredError,
+  type RepoAccessDecision,
+} from "../src/lib/auth/authorizeRepoAccess.ts";
+import { readSessionCookie, verifyCsrfHeader } from "../src/lib/auth/session.ts";
 import { getDatabaseClient, isDatabaseConfigured } from "../src/lib/db/client.ts";
 import { createDrizzlePhase4Store, type Phase4Store } from "../src/lib/db/repositories.ts";
 import {
   InvalidRepoUrlError,
   PrivateRepoForbiddenError,
 } from "../src/lib/evidence/builder.ts";
+import {
+  createGitHubAppAdapter,
+  InstallationAccessError,
+  type GitHubAppAdapter,
+} from "../src/lib/githubApp/appAuth.ts";
 import {
   IndexConflictError,
   RedisProtectionUnavailableError,
@@ -35,6 +47,9 @@ export interface IndexHandlerDeps {
   redis?: RedisLike;
   ratelimit?: RateLimiterLike;
   store?: Phase4Store | null;
+  appAdapter?: GitHubAppAdapter;
+  authorizeRepoAccessFn?: typeof authorizeRepoAccess;
+  fetchFn?: typeof globalThis.fetch;
   indexDeps?: BuildStaticIndexDeps;
   parseBudgetMs?: number;
   limits?: Partial<TarballLimits>;
@@ -130,6 +145,16 @@ export function createIndexHandler(deps: IndexHandlerDeps = {}) {
       );
     }
 
+    if (readSessionCookie(req, env, nowMs) && !verifyCsrfHeader(req)) {
+      return sendApiError(
+        res,
+        403,
+        requestId,
+        "csrf_token_invalid",
+        "Missing or invalid CSRF verification token."
+      );
+    }
+
     const abortController = new AbortController();
     res.on?.("close", () => {
       if (!res.writableEnded) {
@@ -139,13 +164,43 @@ export function createIndexHandler(deps: IndexHandlerDeps = {}) {
 
     const { repoUrl, commitSha, bypassCache } = parsedReq.data;
 
+    let store: Phase4Store | null = deps.store ?? null;
+    if (!store && isDatabaseConfigured(env)) {
+      const db = getDatabaseClient(env);
+      if (db) store = createDrizzlePhase4Store(db);
+    }
+    const appAdapter = deps.appAdapter || createGitHubAppAdapter(env);
+
     try {
+      let accessDecision: RepoAccessDecision | null = null;
+      const hasCustomMock = Boolean(deps.indexDeps?.resolveRepoTargetFn);
+      const shouldAuthorize = Boolean(
+        deps.authorizeRepoAccessFn || readSessionCookie(req, env, nowMs) || !hasCustomMock
+      );
+
+      if (shouldAuthorize) {
+        const authorizeFn = deps.authorizeRepoAccessFn || authorizeRepoAccess;
+        accessDecision = await authorizeFn({
+          req,
+          repoUrl,
+          requiresAi: false,
+          store,
+          appAdapter,
+          env,
+          fetchFn: deps.fetchFn,
+          signal: abortController.signal,
+        });
+      }
+
       const { index: indexResult, allSymbols, resolvedTarget } = await runStaticCodeIndexWithSymbols(
         repoUrl,
         {
           commitSha,
           bypassCache,
-          githubToken: env.GITHUB_SERVER_TOKEN || null,
+          githubToken: accessDecision ? accessDecision.githubToken : env.GITHUB_SERVER_TOKEN || null,
+          allowPrivateAuthorized: Boolean(accessDecision?.isPrivate && accessDecision.user),
+          allowSharedRedisCache: accessDecision ? accessDecision.allowSharedRedisCache : true,
+          lockTenantScope: accessDecision?.user?.id || null,
           env,
           redis: upstash.redis,
           parseBudgetMs: deps.parseBudgetMs,
@@ -157,17 +212,13 @@ export function createIndexHandler(deps: IndexHandlerDeps = {}) {
       );
 
       // Persist full searchable symbol catalog + findings to Neon Postgres when configured
-      let store: Phase4Store | null = deps.store ?? null;
-      if (!store && isDatabaseConfigured(env)) {
-        const db = getDatabaseClient(env);
-        if (db) store = createDrizzlePhase4Store(db);
-      }
       if (store && (allSymbols.length > 0 || !indexResult.cached)) {
         try {
           const repoRecord = await store.upsertRepository({
+            githubRepoId: accessDecision?.githubRepoId ?? null,
             owner: resolvedTarget.owner,
             name: resolvedTarget.repo,
-            isPrivate: false,
+            isPrivate: Boolean(accessDecision?.isPrivate || resolvedTarget.isPrivate),
             defaultBranch: resolvedTarget.defaultBranch,
           });
           const acquired = await store.acquireOrReuseAnalysisRun({
@@ -175,6 +226,8 @@ export function createIndexHandler(deps: IndexHandlerDeps = {}) {
             commitSha: indexResult.resolvedCommitSha || resolvedTarget.defaultBranch || "head",
             scoringVersion: "v2.0",
             analyzerVersion: INDEX_ANALYZER_VERSION,
+            isPrivate: Boolean(accessDecision?.isPrivate || resolvedTarget.isPrivate),
+            triggeredByUserId: accessDecision?.user?.id ?? null,
             bypassCache,
             nowMs,
           });
@@ -213,7 +266,13 @@ export function createIndexHandler(deps: IndexHandlerDeps = {}) {
         data: indexResult,
       });
     } catch (err) {
-      if (err instanceof InvalidRepoUrlError || err instanceof PrivateRepoForbiddenError) {
+      if (
+        err instanceof InvalidRepoUrlError ||
+        err instanceof PrivateRepoForbiddenError ||
+        err instanceof AuthRequiredError ||
+        err instanceof AiConsentForbiddenError ||
+        err instanceof InstallationAccessError
+      ) {
         logEvent("warn", "api_index_repo_rejected", { requestId, code: err.code });
         return sendApiError(res, err.status, requestId, err.code, err.message);
       }

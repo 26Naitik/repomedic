@@ -27,10 +27,13 @@ export default function AskRepoMedicPanel({
   repoName,
   repoUrl,
   isPrivate = false,
+  allowAiAccess = undefined,
+  onOpenConsentModal = null,
   askState = null,
   onSendQuestion = null,
   onResetSession = null,
 }) {
+  const canRunAi = typeof allowAiAccess === "boolean" ? allowAiAccess : !isPrivate;
   const [question, setQuestion] = useState("");
   const [mode, setMode] = useState("fast");
   const [selectedCitationKey, setSelectedCitationKey] = useState(null);
@@ -47,7 +50,7 @@ export default function AskRepoMedicPanel({
   function handleSubmit(e) {
     e.preventDefault();
     const trimmed = question.trim();
-    if (!trimmed || loading || isPrivate || atCap || typeof onSendQuestion !== "function") {
+    if (!trimmed || loading || !canRunAi || atCap || typeof onSendQuestion !== "function") {
       return;
     }
     setQuestion("");
@@ -104,7 +107,7 @@ export default function AskRepoMedicPanel({
         </div>
 
         {/* Session controls */}
-        {!isPrivate && (
+        {canRunAi && (
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <div
               data-testid="ask-session-meter"
@@ -175,12 +178,14 @@ export default function AskRepoMedicPanel({
       </div>
 
       {/* Private repository guard */}
-      {isPrivate && (
+      {!canRunAi && (
         <div
           data-testid="ask-private-notice"
           style={{
             display: "flex",
             alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
             gap: 10,
             padding: "12px 16px",
             borderRadius: 12,
@@ -190,16 +195,24 @@ export default function AskRepoMedicPanel({
             color: "var(--text-secondary)",
           }}
         >
-          <ShieldAlert size={16} color="#E7C84B" style={{ flexShrink: 0 }} />
-          <span>
-            Ask RepoMedic is disabled for private repositories so private code slices and user tokens are
-            never transmitted to third-party LLM providers.
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <ShieldAlert size={16} color="#E7C84B" style={{ flexShrink: 0 }} />
+            <span>
+              {isPrivate
+                ? "Ask RepoMedic is disabled for private repositories unless authorized via GitHub App with explicit AI code consent."
+                : "Ask RepoMedic is paused while Deterministic-Only mode is enabled."}
+            </span>
+          </div>
+          {typeof onOpenConsentModal === "function" && (
+            <button type="button" className="btn-ghost" onClick={onOpenConsentModal} style={{ fontSize: 12 }}>
+              Privacy &amp; Consent Settings
+            </button>
+          )}
         </div>
       )}
 
       {/* Conversation history */}
-      {!isPrivate && messages.length > 0 && (
+      {canRunAi && messages.length > 0 && (
         <div
           data-testid="ask-thread"
           style={{
@@ -410,7 +423,7 @@ export default function AskRepoMedicPanel({
       )}
 
       {/* Error banner */}
-      {!isPrivate && askState?.error && (
+      {canRunAi && askState?.error && (
         <div
           role="alert"
           style={{
@@ -432,7 +445,7 @@ export default function AskRepoMedicPanel({
       )}
 
       {/* Input form */}
-      {!isPrivate && (
+      {canRunAi && (
         <form onSubmit={handleSubmit} style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <input
             type="text"

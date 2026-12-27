@@ -47,7 +47,7 @@ export const EvidenceBundleSchema = z.object({
   defaultBranch: z.string().nullable(),
   resolvedCommitSha: z.string().nullable(),
   scoringVersion: z.string().min(1),
-  isPrivate: z.literal(false),
+  isPrivate: z.boolean(),
   analyzedAt: z.string().min(1),
   summaryMetrics: z.object({
     healthScore: z.number().nullable(),
@@ -397,3 +397,30 @@ export const ValidatedTriageResponseSchema = RawTriageVerdictSchema.extend({
   fallbackReason: z.string().nullable(),
 });
 export type ValidatedTriageResponse = z.infer<typeof ValidatedTriageResponseSchema>;
+
+export const ConsentUpdateSchema = z.object({
+  aiCodeConsent: z.boolean().optional(),
+  osvLookupConsent: z.boolean().optional(),
+  deterministicOnly: z.boolean().optional(),
+});
+export type ConsentUpdateRequest = z.infer<typeof ConsentUpdateSchema>;
+
+export const PrivateAnalyzeRequestSchema = z.object({
+  repoUrl: z
+    .string()
+    .trim()
+    .min(1, "Repository URL is required.")
+    .max(2048, "Repository URL is too long."),
+  deterministicOnly: z.boolean().optional().default(false),
+  disableOsv: z.boolean().optional().default(false),
+  saveHistory: z.boolean().optional().default(true),
+  scheduleDaily: z.boolean().optional().default(false),
+});
+export type PrivateAnalyzeRequest = z.infer<typeof PrivateAnalyzeRequestSchema>;
+
+export const HistoryQuerySchema = z.object({
+  owner: z.string().trim().min(1).max(120),
+  repo: z.string().trim().min(1).max(120),
+  limit: z.coerce.number().int().min(1).max(50).optional().default(20),
+});
+export type HistoryQuery = z.infer<typeof HistoryQuerySchema>;

@@ -10,12 +10,16 @@ import {
   type ValidatedTriageResponse,
 } from "../api/contracts.ts";
 import {
+  AiConsentForbiddenError,
+  type RepoAccessDecision,
+} from "../auth/authorizeRepoAccess.ts";
+import {
   PLATFORM_TRIAGE_MAX_DURATION_MS,
   resolveEffectiveAskDeadlineMs,
 } from "../config/platformLimits.ts";
 import { getDatabaseClient, isDatabaseConfigured } from "../db/client.ts";
 import { createDrizzlePhase4Store, type Phase4Store } from "../db/repositories.ts";
-import { InvalidRepoUrlError } from "../evidence/builder.ts";
+import { InvalidRepoUrlError, PrivateRepoForbiddenError } from "../evidence/builder.ts";
 import { extractJsonObjectFromText } from "../ask/citationValidator.ts";
 import { DailyBudgetExceededError } from "../ask/askService.ts";
 import {
@@ -69,10 +73,11 @@ export interface TriageServiceDeps {
   env?: Record<string, string | undefined>;
   redis: RedisLike;
   store?: Phase4Store | null;
+  accessDecision?: RepoAccessDecision | null;
   resolveRepoTargetFn?: (
     owner: string,
     repo: string,
-    opts: { githubToken?: string | null; signal?: AbortSignal; requestedSha?: string }
+    opts: { githubToken?: string | null; allowPrivate?: boolean; signal?: AbortSignal; requestedSha?: string }
   ) => Promise<ResolvedPublicRepoTarget>;
   fetchFn?: typeof fetch;
   createLlmAdapterFn?: (mode: "fast" | "reasoning") => LlmAdapter;
@@ -91,10 +96,24 @@ export async function runFindingTriage(
     throw new InvalidRepoUrlError();
   }
 
+  const access = deps.accessDecision || null;
+  if (access && !access.aiAllowed) {
+    throw new AiConsentForbiddenError(
+      access.user?.deterministicOnly
+        ? "Deterministic-only mode is active: repository code and evidence cannot be sent to AI."
+        : "Explicit AI code-processing consent is required before invoking AI triage.",
+      access.user?.deterministicOnly ? "deterministic_only_mode" : "ai_consent_required"
+    );
+  }
+  const allowPrivateAuthorized = Boolean(access?.isPrivate && access.user && access.aiAllowed);
+  const allowSharedRedisCache = access ? access.allowSharedRedisCache : true;
+  const authenticatedUserId = access?.user?.id ?? null;
+
   const githubToken =
-    typeof env.GITHUB_SERVER_TOKEN === "string" && env.GITHUB_SERVER_TOKEN.trim()
+    access?.githubToken ??
+    (typeof env.GITHUB_SERVER_TOKEN === "string" && env.GITHUB_SERVER_TOKEN.trim()
       ? env.GITHUB_SERVER_TOKEN.trim()
-      : null;
+      : null);
 
   const deadlineResolution = resolveEffectiveAskDeadlineMs(
     env,
@@ -118,9 +137,16 @@ export async function runFindingTriage(
   const resolveTarget = deps.resolveRepoTargetFn || defaultResolvePublicRepoTarget;
   const target = await resolveTarget(parsedUrl.owner, parsedUrl.repo, {
     githubToken,
+    allowPrivate: allowPrivateAuthorized,
     signal: deadlineController.signal,
     requestedSha: request.commitSha,
   });
+
+  if (target.isPrivate && !allowPrivateAuthorized) {
+    throw new PrivateRepoForbiddenError();
+  }
+
+  const useSharedCache = allowSharedRedisCache && !target.isPrivate;
 
   let store: Phase4Store | null = deps.store ?? null;
   if (!store && isDatabaseConfigured(env)) {
@@ -135,9 +161,10 @@ export async function runFindingTriage(
 
   if (store) {
     const repoRecord = await store.upsertRepository({
+      githubRepoId: access?.githubRepoId ?? null,
       owner: target.owner,
       name: target.repo,
-      isPrivate: false,
+      isPrivate: Boolean(target.isPrivate || access?.isPrivate),
       defaultBranch: target.defaultBranch,
     });
     const commitSha = target.resolvedCommitSha || target.defaultBranch || "head";
@@ -145,8 +172,13 @@ export async function runFindingTriage(
       repositoryId: repoRecord.id,
       commitSha,
       analyzerVersion: INDEX_ANALYZER_VERSION,
+      userId: authenticatedUserId,
     });
-    if (usableRun) {
+    if (
+      usableRun &&
+      (!usableRun.isPrivate ||
+        (authenticatedUserId && usableRun.triggeredByUserId === authenticatedUserId))
+    ) {
       runId = usableRun.id;
       dbFinding = await store.getFindingByEvidenceId(usableRun.id, request.evidenceId);
     }
@@ -173,7 +205,7 @@ export async function runFindingTriage(
     TRIAGE_PROMPT_VERSION
   );
 
-  if (!request.bypassCache) {
+  if (useSharedCache && !request.bypassCache) {
     try {
       const cached = await getCachedExplain<ValidatedTriageResponse>(deps.redis, triageCacheKey);
       if (cached && cached.evidenceId === request.evidenceId) {
@@ -185,9 +217,9 @@ export async function runFindingTriage(
     }
   }
 
-  // Check server-computed Phase 3 Redis index cache as secondary trusted source
+  // Check server-computed Phase 3 Redis index cache ONLY for shared public repos
   let cachedIndexFinding: StaticFinding | null = null;
-  if (!dbFinding) {
+  if (!dbFinding && useSharedCache) {
     try {
       const idxKey = buildIndexCacheKey(
         target.repoKey,
@@ -247,7 +279,7 @@ export async function runFindingTriage(
     path: targetFinding.filePath,
     startLine: contextStart,
     endLine: contextEnd,
-    redis: deps.redis,
+    redis: useSharedCache ? deps.redis : null,
     githubToken,
     signal: deadlineController.signal,
     fetchFn: deps.fetchFn,
@@ -322,6 +354,7 @@ export async function runFindingTriage(
         await store.upsertLlmUsage({
           invocationId: settlement.invocationId,
           analysisRunId: runId,
+          userId: authenticatedUserId,
           feature: "triage",
           model: adapter.config.modelId,
           promptVersion: TRIAGE_PROMPT_VERSION,
@@ -351,6 +384,7 @@ export async function runFindingTriage(
                 .upsertLlmUsage({
                   invocationId: id,
                   analysisRunId: runId,
+                  userId: authenticatedUserId,
                   feature: "triage",
                   model: outcome.model || adapter.config.modelId,
                   promptVersion: TRIAGE_PROMPT_VERSION,
@@ -421,7 +455,9 @@ export async function runFindingTriage(
     };
   }
 
-  await setCachedExplain(deps.redis, triageCacheKey, response).catch(() => {});
+  if (useSharedCache) {
+    await setCachedExplain(deps.redis, triageCacheKey, response).catch(() => {});
+  }
 
   if (store && runId && dbFinding) {
     await store.saveFindingTriage(

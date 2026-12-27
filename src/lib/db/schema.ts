@@ -46,8 +46,14 @@ export const analysisRuns = pgTable(
     analyzerVersion: text("analyzer_version").notNull(),
     status: text("status").notNull(),
     attemptCount: integer("attempt_count").notNull().default(1),
+    isPrivate: boolean("is_private").notNull().default(false),
+    triggeredByUserId: uuid("triggered_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
     healthScore: real("health_score"),
     riskScore: real("risk_score"),
+    securityScore: real("security_score"),
+    osvSummaryJson: jsonb("osv_summary_json").$type<Record<string, unknown>>().notNull().default({}),
     metricsJson: jsonb("metrics_json").$type<Record<string, unknown>>().notNull().default({}),
     partialReasons: jsonb("partial_reasons").$type<string[]>().notNull().default([]),
     errorCode: text("error_code"),
@@ -63,10 +69,18 @@ export const analysisRuns = pgTable(
       "chk_analysis_runs_status",
       sql`${t.status} IN ('queued','running','completed','partial','superseded','failed')`
     ),
-    uniqueIndex("idx_runs_active_cache_key")
+    uniqueIndex("idx_runs_active_public_cache_key")
       .on(t.repositoryId, t.commitSha, t.scoringVersion, t.analyzerVersion)
-      .where(sql`${t.status} IN ('queued','running','completed','partial')`),
+      .where(
+        sql`${t.isPrivate} = false AND ${t.status} IN ('queued','running','completed','partial')`
+      ),
+    uniqueIndex("idx_runs_active_private_cache_key")
+      .on(t.repositoryId, t.commitSha, t.scoringVersion, t.analyzerVersion, t.triggeredByUserId)
+      .where(
+        sql`${t.isPrivate} = true AND ${t.status} IN ('queued','running','completed','partial')`
+      ),
     index("idx_runs_repo_history").on(t.repositoryId, t.createdAt),
+    index("idx_runs_created_at").on(t.createdAt),
   ]
 );
 
@@ -124,19 +138,24 @@ export const findings = pgTable(
   ]
 );
 
-export const chatSessions = pgTable("chat_sessions", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  analysisRunId: uuid("analysis_run_id")
-    .notNull()
-    .references(() => analysisRuns.id, { onDelete: "cascade" }),
-  anonTokenHash: text("anon_token_hash").notNull(),
-  model: text("model"),
-  promptVersion: text("prompt_version"),
-  turnCount: integer("turn_count").notNull().default(0),
-  tokensUsed: integer("tokens_used").notNull().default(0),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const chatSessions = pgTable(
+  "chat_sessions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    analysisRunId: uuid("analysis_run_id")
+      .notNull()
+      .references(() => analysisRuns.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+    anonTokenHash: text("anon_token_hash").notNull(),
+    model: text("model"),
+    promptVersion: text("prompt_version"),
+    turnCount: integer("turn_count").notNull().default(0),
+    tokensUsed: integer("tokens_used").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("idx_chat_sessions_updated_at").on(t.updatedAt)]
+);
 
 export const chatMessages = pgTable(
   "chat_messages",
@@ -167,6 +186,7 @@ export const llmUsage = pgTable(
     chatSessionId: uuid("chat_session_id").references(() => chatSessions.id, {
       onDelete: "set null",
     }),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
     feature: text("feature").notNull(),
     model: text("model").notNull(),
     promptVersion: text("prompt_version").notNull(),
@@ -182,5 +202,104 @@ export const llmUsage = pgTable(
       .on(t.invocationId)
       .where(sql`${t.invocationId} IS NOT NULL`),
     index("idx_llm_usage_created_at").on(t.createdAt),
+  ]
+);
+
+export const users = pgTable("users", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  githubUserId: bigint("github_user_id", { mode: "number" }).notNull().unique(),
+  login: text("login").notNull(),
+  aiCodeConsent: boolean("ai_code_consent").notNull().default(false),
+  osvLookupConsent: boolean("osv_lookup_consent").notNull().default(true),
+  deterministicOnly: boolean("deterministic_only").notNull().default(false),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const userSessions = pgTable(
+  "user_sessions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    tokenHash: text("token_hash").notNull().unique(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("idx_user_sessions_user_id").on(t.userId)]
+);
+
+export const githubInstallations = pgTable("github_installations", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  installationId: bigint("installation_id", { mode: "number" }).notNull().unique(),
+  accountId: bigint("account_id", { mode: "number" }).notNull(),
+  accountType: text("account_type").notNull(),
+  accountLogin: text("account_login").notNull(),
+  permissionsJson: jsonb("permissions_json").$type<Record<string, unknown>>().notNull().default({}),
+  suspendedAt: timestamp("suspended_at", { withTimezone: true }),
+  revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const userInstallations = pgTable(
+  "user_installations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    installationId: uuid("installation_id")
+      .notNull()
+      .references(() => githubInstallations.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("uq_user_installations_user_inst").on(t.userId, t.installationId),
+    index("idx_user_installations_inst_id").on(t.installationId),
+  ]
+);
+
+export const installationRepositories = pgTable(
+  "installation_repositories",
+  {
+    installationId: uuid("installation_id")
+      .notNull()
+      .references(() => githubInstallations.id, { onDelete: "cascade" }),
+    repositoryId: uuid("repository_id")
+      .notNull()
+      .references(() => repositories.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("idx_installation_repos_repo_id").on(t.repositoryId),
+    uniqueIndex("pk_installation_repositories").on(t.installationId, t.repositoryId),
+  ]
+);
+
+export const repoSubscriptions = pgTable(
+  "repo_subscriptions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    repositoryId: uuid("repository_id")
+      .notNull()
+      .references(() => repositories.id, { onDelete: "cascade" }),
+    installationId: uuid("installation_id").references(() => githubInstallations.id, {
+      onDelete: "set null",
+    }),
+    deterministicOnly: boolean("deterministic_only").notNull().default(false),
+    allowOsvLookup: boolean("allow_osv_lookup").notNull().default(true),
+    cadence: text("cadence").notNull().default("daily"),
+    lastScannedAt: timestamp("last_scanned_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check("chk_repo_subscriptions_cadence", sql`${t.cadence} IN ('daily','manual')`),
+    uniqueIndex("uq_repo_subscriptions_user_repo").on(t.userId, t.repositoryId),
+    index("idx_repo_subscriptions_cadence_scanned").on(t.cadence, t.lastScannedAt),
   ]
 );

@@ -8,13 +8,22 @@ export const PLATFORM_ASK_MAX_DURATION_MS =
   readConfiguredVercelMaxDurationSeconds("api/ask.ts") * 1000;
 export const PLATFORM_TRIAGE_MAX_DURATION_MS =
   readConfiguredVercelMaxDurationSeconds("api/triage.ts") * 1000;
+export const PLATFORM_CRON_MAX_DURATION_MS =
+  readConfiguredVercelMaxDurationSeconds("api/cron.ts") * 1000;
+export const CRON_SAFETY_MARGIN_MS = 2_500;
 
 /**
  * Read deployed `maxDuration` from checked-in vercel.json as the platform authority.
  * Falls back conservatively to Hobby 10s if absent or unreadable.
  */
 export function readConfiguredVercelMaxDurationSeconds(
-  routeKey: "api/ask.ts" | "api/triage.ts" | "api/index.ts" = "api/ask.ts",
+  routeKey:
+    | "api/ask.ts"
+    | "api/triage.ts"
+    | "api/index.ts"
+    | "api/cron.ts"
+    | "api/auth.ts"
+    | "api/history.ts" = "api/ask.ts",
   vercelJsonPath = path.join(process.cwd(), "vercel.json")
 ): number {
   try {
@@ -63,6 +72,34 @@ export function resolveEffectiveAskDeadlineMs(
         ? Math.floor(envRequested)
         : maxSafeDeadlineMs;
 
+  const effectiveDeadlineMs = Math.min(candidate, maxSafeDeadlineMs);
+  return {
+    platformMaxDurationMs: safePlatformMs,
+    maxSafeDeadlineMs,
+    effectiveDeadlineMs,
+    clampedByPlatform: candidate > maxSafeDeadlineMs,
+  };
+}
+
+export function resolveEffectiveCronDeadlineMs(
+  env: Record<string, string | undefined> = process.env,
+  platformMaxDurationMs = PLATFORM_CRON_MAX_DURATION_MS
+): {
+  platformMaxDurationMs: number;
+  maxSafeDeadlineMs: number;
+  effectiveDeadlineMs: number;
+  clampedByPlatform: boolean;
+} {
+  const safePlatformMs =
+    Number.isFinite(platformMaxDurationMs) && platformMaxDurationMs > CRON_SAFETY_MARGIN_MS
+      ? Math.floor(platformMaxDurationMs)
+      : DEFAULT_VERCEL_HOBBY_MAX_DURATION_SECONDS * 1000;
+  const maxSafeDeadlineMs = Math.max(500, safePlatformMs - CRON_SAFETY_MARGIN_MS);
+  const envRequested = Number(env.CRON_DEADLINE_MS);
+  const candidate =
+    Number.isFinite(envRequested) && envRequested > 0
+      ? Math.floor(envRequested)
+      : maxSafeDeadlineMs;
   const effectiveDeadlineMs = Math.min(candidate, maxSafeDeadlineMs);
   return {
     platformMaxDurationMs: safePlatformMs,

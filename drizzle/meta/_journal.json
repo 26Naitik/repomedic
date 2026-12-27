@@ -8,6 +8,20 @@
       "when": 1798314576668,
       "tag": "0000_phase4_initial",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798390140124,
+      "tag": "0001_phase5_auth_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798391020686,
+      "tag": "0002_phase5_retention_indexes",
+      "breakpoints": true
     }
   ]
 }

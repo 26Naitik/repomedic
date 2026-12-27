@@ -40,12 +40,16 @@ const TRIAGE_VERDICT_BADGE = {
 export default function StaticIndexPanel({
   repoName,
   isPrivate = false,
+  allowServerAccess = undefined,
+  allowAiTriage = undefined,
   staticCodeIndex = null,
   indexState = { status: "idle", error: null },
   onRunStaticIndex = null,
   triageByEvidenceId = {},
   onTriageFinding = null,
 }) {
+  const canRunStatic = typeof allowServerAccess === "boolean" ? allowServerAccess : !isPrivate;
+  const canRunAiTriage = typeof allowAiTriage === "boolean" ? allowAiTriage : canRunStatic;
   const [showUnresolved, setShowUnresolved] = useState(false);
   const [showDeadModules, setShowDeadModules] = useState(false);
 
@@ -122,7 +126,7 @@ export default function StaticIndexPanel({
           </p>
         </div>
 
-        {!isPrivate && (
+        {canRunStatic && (
           <button
             type="button"
             className="btn-primary"
@@ -151,7 +155,7 @@ export default function StaticIndexPanel({
       </div>
 
       {/* Private repository guard */}
-      {isPrivate && (
+      {!canRunStatic && (
         <div
           style={{
             display: "flex",
@@ -174,7 +178,7 @@ export default function StaticIndexPanel({
       )}
 
       {/* Error alert */}
-      {!isPrivate && indexState?.status === "error" && indexState?.error && (
+      {canRunStatic && indexState?.status === "error" && indexState?.error && (
         <div
           role="alert"
           style={{
@@ -199,7 +203,7 @@ export default function StaticIndexPanel({
       )}
 
       {/* Ready state */}
-      {!isPrivate && data && stats && metrics && (
+      {canRunStatic && data && stats && metrics && (
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
           {/* Partial warning banner */}
           {data.partial && (
@@ -341,7 +345,7 @@ export default function StaticIndexPanel({
                         <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-secondary)", marginLeft: "auto" }}>
                           {f.filePath}:{f.startLine}
                         </span>
-                        {!isPrivate && typeof onTriageFinding === "function" && (
+                        {canRunAiTriage && typeof onTriageFinding === "function" && (
                           <button
                             type="button"
                             data-testid={`triage-btn-${f.id}`}
