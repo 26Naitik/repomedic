@@ -14,6 +14,7 @@ import {
 import { getDatabaseClient, isDatabaseConfigured } from "../src/lib/db/client.ts";
 import { createDrizzlePhase4Store, type Phase4Store } from "../src/lib/db/repositories.ts";
 import type { BuildServerEvidenceDeps } from "../src/lib/evidence/builder.ts";
+import type { PrReviewRunnerDeps } from "../src/lib/prReview/diffAnalyzer.ts";
 import {
   createGitHubAppAdapter,
   type GitHubAppAdapter,
@@ -30,6 +31,9 @@ export interface CronHandlerDeps {
   redis?: RedisLike | null;
   lockTtlSeconds?: number;
   evidenceDeps?: BuildServerEvidenceDeps;
+  fetchFn?: typeof globalThis.fetch;
+  scanOsvFn?: PrReviewRunnerDeps["scanOsvFn"];
+  publishFn?: PrReviewRunnerDeps["publishFn"];
   nowFn?: () => number;
   maxRepos?: number;
 }
@@ -107,6 +111,9 @@ export function createCronHandler(deps: CronHandlerDeps = {}) {
         redis: upstash.redis,
         lockTtlSeconds: deps.lockTtlSeconds,
         evidenceDeps: deps.evidenceDeps,
+        fetchFn: deps.fetchFn,
+        scanOsvFn: deps.scanOsvFn,
+        publishFn: deps.publishFn,
         nowMs,
         maxRepos: deps.maxRepos,
       });

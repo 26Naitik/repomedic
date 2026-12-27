@@ -303,3 +303,64 @@ export const repoSubscriptions = pgTable(
     index("idx_repo_subscriptions_cadence_scanned").on(t.cadence, t.lastScannedAt),
   ]
 );
+
+export const webhookDeliveries = pgTable(
+  "webhook_deliveries",
+  {
+    deliveryId: text("delivery_id").primaryKey(),
+    installationId: bigint("installation_id", { mode: "number" }),
+    eventType: text("event_type").notNull(),
+    status: text("status").notNull(),
+    receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check(
+      "chk_webhook_deliveries_status",
+      sql`${t.status} IN ('accepted','processed','ignored','failed')`
+    ),
+  ]
+);
+
+export const analysisJobs = pgTable(
+  "analysis_jobs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    deliveryId: text("delivery_id").references(() => webhookDeliveries.deliveryId, {
+      onDelete: "set null",
+    }),
+    repositoryId: uuid("repository_id")
+      .notNull()
+      .references(() => repositories.id, { onDelete: "cascade" }),
+    installationId: bigint("installation_id", { mode: "number" }),
+    jobType: text("job_type").notNull().default("pr_review"),
+    commitSha: text("commit_sha").notNull(),
+    baseSha: text("base_sha"),
+    prNumber: integer("pr_number"),
+    status: text("status").notNull().default("queued"),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(3),
+    checkpointJson: jsonb("checkpoint_json").$type<Record<string, unknown>>().notNull().default({}),
+    errorCode: text("error_code"),
+    errorMessage: text("error_message"),
+    heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    nextRetryAt: timestamp("next_retry_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check(
+      "chk_analysis_jobs_job_type",
+      sql`${t.jobType} IN ('pr_review','repo_rescan')`
+    ),
+    check(
+      "chk_analysis_jobs_status",
+      sql`${t.status} IN ('queued','running','completed','failed','superseded')`
+    ),
+    index("idx_analysis_jobs_status_created").on(t.status, t.createdAt),
+    index("idx_analysis_jobs_repo_pr").on(t.repositoryId, t.prNumber, t.commitSha),
+    uniqueIndex("uq_analysis_jobs_active_pr_sha")
+      .on(t.repositoryId, t.prNumber, t.commitSha)
+      .where(sql`${t.status} IN ('queued','running')`),
+  ]
+);

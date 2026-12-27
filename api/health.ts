@@ -75,6 +75,12 @@ export function createHealthHandler(
           databaseConfigured: isDatabaseConfigured(env),
           githubAppConfigured: isGitHubAppConfigured(env),
           sessionSecretConfigured: isSessionSecretConfigured(env),
+          webhookSecretConfigured: Boolean(
+            typeof env.GITHUB_WEBHOOK_SECRET === "string" && env.GITHUB_WEBHOOK_SECRET.trim()
+          ),
+          qstashConfigured: Boolean(
+            typeof env.QSTASH_TOKEN === "string" && env.QSTASH_TOKEN.trim()
+          ),
           githubServerTokenConfigured: Boolean(
             typeof env.GITHUB_SERVER_TOKEN === "string" && env.GITHUB_SERVER_TOKEN.trim()
           ),

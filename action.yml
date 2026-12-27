@@ -1,0 +1,69 @@
+name: "RepoMedic Security & Health Check"
+description: "Run RepoMedic deterministic secret, lockfile OSV, and hygiene checks directly in your CI runner without uploading private source tarballs."
+branding:
+  icon: "shield"
+  color: "yellow"
+
+inputs:
+  path:
+    description: "Repository workspace directory to scan"
+    required: false
+    default: "."
+  github-token:
+    description: "GitHub token used strictly to post or update a PR summary comment if enabled"
+    required: false
+    default: ""
+  pr-number:
+    description: "Optional Pull Request number (auto-detected from GITHUB_EVENT_PATH when unset)"
+    required: false
+    default: ""
+  comment-pr:
+    description: "Set 'true' to post/update idempotent <!-- repomedic-pr-review --> PR comment"
+    required: false
+    default: "true"
+  osv-check:
+    description: "Set 'false' to opt out of querying OSV.dev with lockfile (ecosystem, package, version) pairs"
+    required: false
+    default: "true"
+  fail-on-severity:
+    description: "Exit non-zero when findings meet threshold: none | CRITICAL | HIGH | MEDIUM | LOW"
+    required: false
+    default: "none"
+  annotate:
+    description: "Emit GitHub Actions ::error/::warning annotations"
+    required: false
+    default: "true"
+
+outputs:
+  findings-count:
+    description: "Total deterministic static findings count"
+    value: ${{ steps.repomedic.outputs.findings-count }}
+  osv-count:
+    description: "Total VERIFIED OSV advisories count"
+    value: ${{ steps.repomedic.outputs.osv-count }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Install RepoMedic production dependencies
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: npm ci --omit=dev --ignore-scripts
+
+    - id: repomedic
+      name: Run RepoMedic Local Check
+      shell: bash
+      env:
+        REPOMEDIC_INPUT_PATH: ${{ inputs.path }}
+        REPOMEDIC_GITHUB_TOKEN: ${{ inputs.github-token }}
+        REPOMEDIC_PR_NUMBER: ${{ inputs.pr-number }}
+        REPOMEDIC_COMMENT_PR: ${{ inputs.comment-pr }}
+        REPOMEDIC_OSV_CHECK: ${{ inputs.osv-check }}
+        REPOMEDIC_FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
+        REPOMEDIC_ANNOTATE: ${{ inputs.annotate }}
+      run: node --experimental-strip-types "${{ github.action_path }}/scripts/repomedicActionRunner.mjs"

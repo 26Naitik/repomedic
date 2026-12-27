@@ -19,6 +19,13 @@
     },
     "api/cron.ts": {
       "maxDuration": 30
+    },
+    "api/webhooks.ts": {
+      "includeFiles": "{node_modules/web-tree-sitter/tree-sitter.wasm,node_modules/@vscode/tree-sitter-wasm/wasm/tree-sitter-{javascript,typescript,tsx,python}.wasm}",
+      "maxDuration": 10
+    },
+    "api/badge.ts": {
+      "maxDuration": 10
     }
   },
   "rewrites": [
@@ -30,7 +37,10 @@
     { "source": "/api/auth/account", "destination": "/api/auth?action=delete_account" },
     { "source": "/api/repos/:owner/:repo/history", "destination": "/api/history?owner=:owner&repo=:repo" },
     { "source": "/api/repos/:owner/:repo/analyze", "destination": "/api/history?action=analyze&owner=:owner&repo=:repo" },
-    { "source": "/api/cron/rescan", "destination": "/api/cron" }
+    { "source": "/api/cron/rescan", "destination": "/api/cron" },
+    { "source": "/api/webhooks/github", "destination": "/api/webhooks?action=github" },
+    { "source": "/api/jobs/run", "destination": "/api/webhooks?action=run_job" },
+    { "source": "/api/badge/:owner/:repo.svg", "destination": "/api/badge?owner=:owner&repo=:repo" }
   ],
   "crons": [
     {
@@ -47,7 +57,7 @@
       ]
     },
     {
-      "source": "/api/(.*)",
+      "source": "/api/(auth|cron|explain|history|index|ask|triage|usage|health|webhooks|jobs)(.*)",
       "headers": [
         { "key": "Cache-Control", "value": "no-store, max-age=0" },
         { "key": "X-Content-Type-Options", "value": "nosniff" },
@@ -61,7 +71,7 @@
       ]
     },
     {
-      "source": "/(.*)\\.(webp|png|svg|ico)",
+      "source": "/((?!api/).*)\\.(webp|png|svg|ico)",
       "headers": [
         { "key": "Cache-Control", "value": "public, max-age=86400, must-revalidate" }
       ]

@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
-import { and, asc, desc, eq, ilike, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { StaticFinding, StaticSymbol } from "../api/contracts.ts";
 import type { DrizzleDb } from "./client.ts";
 import {
+  analysisJobs,
   analysisRuns,
   chatMessages,
   chatSessions,
@@ -16,6 +17,7 @@ import {
   userInstallations,
   userSessions,
   users,
+  webhookDeliveries,
 } from "./schema.ts";
 
 export const RETENTION_POLICY = {
@@ -23,6 +25,55 @@ export const RETENTION_POLICY = {
   historyRetentionDays: 90,
   chatRetentionDays: 30,
 };
+
+export interface WebhookDeliveryRecord {
+  deliveryId: string;
+  installationId: number | null;
+  eventType: string;
+  status: "accepted" | "processed" | "ignored" | "failed";
+  receivedAt: Date;
+}
+
+export interface AnalysisJobRecord {
+  id: string;
+  deliveryId: string | null;
+  repositoryId: string;
+  installationId: number | null;
+  jobType: "pr_review" | "repo_rescan";
+  commitSha: string;
+  baseSha: string | null;
+  prNumber: number | null;
+  status: "queued" | "running" | "completed" | "failed" | "superseded";
+  attempts: number;
+  maxAttempts: number;
+  checkpointJson: Record<string, unknown>;
+  errorCode: string | null;
+  errorMessage: string | null;
+  heartbeatAt: Date | null;
+  leaseExpiresAt: Date | null;
+  nextRetryAt: Date | null;
+  completedAt: Date | null;
+  createdAt: Date;
+}
+
+export interface PublicBadgeSummary {
+  status: "available" | "unavailable_or_private";
+  repoName?: string;
+  healthScore?: number | null;
+  riskScore?: number | null;
+  securityScore?: number | null;
+  scoringVersion?: string;
+  runStatus?: string;
+  coveragePct?: number | null;
+  analyzedAt?: string;
+}
+
+export interface RepoAutomationPolicy {
+  isPrivate: boolean;
+  aiAllowed: boolean;
+  allowOsvLookup: boolean;
+  deterministicOnly: boolean;
+}
 
 export interface RepositoryRecord {
   id: string;
@@ -356,6 +407,121 @@ export interface Phase4Store {
     nowMs?: number,
     batchLimit?: number
   ): Promise<{ deletedRunsCount: number; deletedChatSessionsCount: number }>;
+
+  // Phase 6 — Webhooks, Durable Jobs, Badges & Automation Policy
+  recordWebhookDeliveryIfNew(input: {
+    deliveryId: string;
+    installationId: number | null;
+    eventType: string;
+    status: WebhookDeliveryRecord["status"];
+    nowMs?: number;
+  }): Promise<{ inserted: boolean; record: WebhookDeliveryRecord | null }>;
+
+  reclaimWebhookDelivery(
+    deliveryId: string,
+    nowMs?: number,
+    staleAcceptedAgeMs?: number
+  ): Promise<{ reclaimed: boolean; record: WebhookDeliveryRecord | null }>;
+
+  updateWebhookDeliveryStatus(
+    deliveryId: string,
+    status: WebhookDeliveryRecord["status"]
+  ): Promise<void>;
+
+  getAnalysisJobByDeliveryId(deliveryId: string): Promise<AnalysisJobRecord | null>;
+
+  applyInstallationWebhookEvent(input: {
+    action: string;
+    installationId: number;
+    accountId?: number;
+    accountType?: "User" | "Organization";
+    accountLogin?: string;
+    permissions?: Record<string, string>;
+    suspendedAt?: Date | null;
+    revokedAt?: Date | null;
+    repositoriesAdded?: Array<{
+      githubRepoId: number;
+      owner: string;
+      name: string;
+      isPrivate: boolean;
+      defaultBranch: string | null;
+    }>;
+    repositoriesRemoved?: Array<{
+      githubRepoId: number;
+      owner: string;
+      name: string;
+    }>;
+  }): Promise<void>;
+
+  getInstallationByGitHubId(
+    installationId: number
+  ): Promise<GitHubInstallationRecord | null>;
+
+  enqueueAnalysisJob(input: {
+    deliveryId: string | null;
+    repositoryId: string;
+    installationId: number | null;
+    jobType?: "pr_review" | "repo_rescan";
+    commitSha: string;
+    baseSha?: string | null;
+    prNumber?: number | null;
+    maxAttempts?: number;
+    nowMs?: number;
+  }): Promise<{ action: "enqueued" | "duplicate"; job: AnalysisJobRecord }>;
+
+  getAnalysisJobById(jobId: string): Promise<AnalysisJobRecord | null>;
+
+  getRepositoryById(repositoryId: string): Promise<RepositoryRecord | null>;
+
+  claimAnalysisJob(input: {
+    jobId?: string;
+    leaseDurationMs?: number;
+    nowMs?: number;
+  }): Promise<
+    | { claimed: true; job: AnalysisJobRecord }
+    | { claimed: false; reason: "not_found" | "not_due_or_busy" | "exhausted" | "terminal" }
+  >;
+
+  heartbeatAnalysisJob(input: {
+    jobId: string;
+    leaseDurationMs?: number;
+    checkpointJson?: Record<string, unknown>;
+    nowMs?: number;
+  }): Promise<void>;
+
+  rescheduleAnalysisJob(input: {
+    jobId: string;
+    checkpointJson?: Record<string, unknown>;
+    delayMs?: number;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    nowMs?: number;
+  }): Promise<AnalysisJobRecord | null>;
+
+  completeAnalysisJob(input: {
+    jobId: string;
+    checkpointJson?: Record<string, unknown>;
+    nowMs?: number;
+  }): Promise<void>;
+
+  failAnalysisJob(input: {
+    jobId: string;
+    errorCode: string;
+    errorMessage: string;
+    checkpointJson?: Record<string, unknown>;
+    nowMs?: number;
+  }): Promise<void>;
+
+  listRecoverableAnalysisJobs(limit: number, nowMs?: number): Promise<AnalysisJobRecord[]>;
+
+  isLatestPrJob(jobId: string): Promise<boolean>;
+
+  getRepoAutomationPolicy(
+    repositoryId: string,
+    installationId: number | null
+  ): Promise<RepoAutomationPolicy>;
+
+  getPublicBadgeSummary(owner: string, name: string): Promise<PublicBadgeSummary>;
 }
 
 export function hashSessionToken(token: string): string {
@@ -1355,6 +1521,629 @@ export function createDrizzlePhase4Store(db: DrizzleDb): Phase4Store {
 
       return { deletedRunsCount, deletedChatSessionsCount };
     },
+
+    async recordWebhookDeliveryIfNew(input) {
+      const now = new Date(input.nowMs ?? Date.now());
+      const [inserted] = await db
+        .insert(webhookDeliveries)
+        .values({
+          deliveryId: input.deliveryId,
+          installationId: input.installationId,
+          eventType: input.eventType,
+          status: input.status,
+          receivedAt: now,
+        })
+        .onConflictDoNothing()
+        .returning();
+      if (inserted) {
+        return { inserted: true, record: inserted as WebhookDeliveryRecord };
+      }
+      const [existing] = await db
+        .select()
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.deliveryId, input.deliveryId))
+        .limit(1);
+      return {
+        inserted: false,
+        record: (existing as WebhookDeliveryRecord) || null,
+      };
+    },
+
+    async reclaimWebhookDelivery(deliveryId, nowMs = Date.now(), staleAcceptedAgeMs = 15_000) {
+      const staleCutoff = new Date(nowMs - Math.max(1_000, staleAcceptedAgeMs));
+      const now = new Date(nowMs);
+      const [reclaimed] = await db
+        .update(webhookDeliveries)
+        .set({ status: "accepted", receivedAt: now })
+        .where(
+          and(
+            eq(webhookDeliveries.deliveryId, deliveryId),
+            or(
+              eq(webhookDeliveries.status, "failed"),
+              and(
+                eq(webhookDeliveries.status, "accepted"),
+                lte(webhookDeliveries.receivedAt, staleCutoff)
+              )
+            )
+          )
+        )
+        .returning();
+      if (reclaimed) {
+        return { reclaimed: true, record: reclaimed as WebhookDeliveryRecord };
+      }
+      const [existing] = await db
+        .select()
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.deliveryId, deliveryId))
+        .limit(1);
+      return {
+        reclaimed: false,
+        record: (existing as WebhookDeliveryRecord) || null,
+      };
+    },
+
+    async updateWebhookDeliveryStatus(deliveryId, status) {
+      await db
+        .update(webhookDeliveries)
+        .set({ status })
+        .where(eq(webhookDeliveries.deliveryId, deliveryId));
+    },
+
+    async getAnalysisJobByDeliveryId(deliveryId) {
+      const [row] = await db
+        .select()
+        .from(analysisJobs)
+        .where(eq(analysisJobs.deliveryId, deliveryId))
+        .limit(1);
+      return (row as AnalysisJobRecord) || null;
+    },
+
+    async getInstallationByGitHubId(installationId) {
+      const [row] = await db
+        .select()
+        .from(githubInstallations)
+        .where(eq(githubInstallations.installationId, installationId))
+        .limit(1);
+      return (row as GitHubInstallationRecord) || null;
+    },
+
+    async applyInstallationWebhookEvent(input) {
+      const [existing] = await db
+        .select()
+        .from(githubInstallations)
+        .where(eq(githubInstallations.installationId, input.installationId))
+        .limit(1);
+
+      let instDbId: string | null = existing?.id || null;
+
+      if (input.action === "deleted") {
+        if (instDbId) {
+          await db
+            .update(githubInstallations)
+            .set({ revokedAt: input.revokedAt ?? new Date() })
+            .where(eq(githubInstallations.id, instDbId));
+        }
+        return;
+      }
+
+      if (input.action === "suspend") {
+        if (instDbId) {
+          await db
+            .update(githubInstallations)
+            .set({ suspendedAt: input.suspendedAt ?? new Date() })
+            .where(eq(githubInstallations.id, instDbId));
+        }
+        return;
+      }
+
+      if (input.action === "unsuspend") {
+        if (instDbId) {
+          await db
+            .update(githubInstallations)
+            .set({ suspendedAt: null })
+            .where(eq(githubInstallations.id, instDbId));
+        }
+        return;
+      }
+
+      if (!instDbId && typeof input.accountId === "number" && input.accountLogin) {
+        const [created] = await db
+          .insert(githubInstallations)
+          .values({
+            installationId: input.installationId,
+            accountId: input.accountId,
+            accountType: input.accountType || "User",
+            accountLogin: input.accountLogin,
+            permissionsJson: input.permissions || {},
+            suspendedAt: input.suspendedAt ?? null,
+            revokedAt: null,
+          })
+          .onConflictDoUpdate({
+            target: githubInstallations.installationId,
+            set: {
+              accountLogin: input.accountLogin,
+              permissionsJson: input.permissions || {},
+              suspendedAt: input.suspendedAt ?? null,
+              revokedAt: null,
+            },
+          })
+          .returning();
+        instDbId = created.id;
+      } else if (instDbId && input.permissions) {
+        await db
+          .update(githubInstallations)
+          .set({ permissionsJson: input.permissions, revokedAt: null })
+          .where(eq(githubInstallations.id, instDbId));
+      }
+
+      if (!instDbId) return;
+
+      for (const r of input.repositoriesAdded || []) {
+        const [repoRow] = await db
+          .insert(repositories)
+          .values({
+            githubRepoId: r.githubRepoId,
+            owner: r.owner.toLowerCase(),
+            name: r.name.toLowerCase(),
+            isPrivate: Boolean(r.isPrivate),
+            defaultBranch: r.defaultBranch,
+          })
+          .onConflictDoUpdate({
+            target: repositories.githubRepoId,
+            set: {
+              owner: r.owner.toLowerCase(),
+              name: r.name.toLowerCase(),
+              isPrivate: Boolean(r.isPrivate),
+              defaultBranch: r.defaultBranch,
+              updatedAt: new Date(),
+            },
+          })
+          .returning();
+        await db
+          .insert(installationRepositories)
+          .values({ installationId: instDbId, repositoryId: repoRow.id })
+          .onConflictDoNothing();
+      }
+
+      for (const rem of input.repositoriesRemoved || []) {
+        const [repoRow] = await db
+          .select({ id: repositories.id })
+          .from(repositories)
+          .where(
+            and(
+              eq(repositories.owner, rem.owner.toLowerCase()),
+              eq(repositories.name, rem.name.toLowerCase())
+            )
+          )
+          .limit(1);
+        if (repoRow) {
+          await db
+            .delete(installationRepositories)
+            .where(
+              and(
+                eq(installationRepositories.installationId, instDbId),
+                eq(installationRepositories.repositoryId, repoRow.id)
+              )
+            );
+        }
+      }
+    },
+
+    async enqueueAnalysisJob(input) {
+      const now = new Date(input.nowMs ?? Date.now());
+
+      // Insert replacement job FIRST so an enqueue error never supersedes older active jobs.
+      const [inserted] = await db
+        .insert(analysisJobs)
+        .values({
+          deliveryId: input.deliveryId,
+          repositoryId: input.repositoryId,
+          installationId: input.installationId,
+          jobType: input.jobType || "pr_review",
+          commitSha: input.commitSha,
+          baseSha: input.baseSha ?? null,
+          prNumber: input.prNumber ?? null,
+          status: "queued",
+          attempts: 0,
+          maxAttempts: input.maxAttempts ?? 3,
+          checkpointJson: {},
+          createdAt: now,
+        })
+        .onConflictDoNothing()
+        .returning();
+
+      if (inserted) {
+        if (typeof input.prNumber === "number") {
+          try {
+            // Supersede older queued jobs only after the replacement job is durably inserted.
+            await db
+              .update(analysisJobs)
+              .set({ status: "superseded", completedAt: now })
+              .where(
+                and(
+                  eq(analysisJobs.repositoryId, input.repositoryId),
+                  eq(analysisJobs.prNumber, input.prNumber),
+                  eq(analysisJobs.status, "queued"),
+                  ne(analysisJobs.commitSha, input.commitSha),
+                  ne(analysisJobs.id, inserted.id)
+                )
+              );
+          } catch {
+            // Safe fallback: `isLatestPrJob` rejects older jobs by createdAt even if supersede fails.
+          }
+        }
+        return { action: "enqueued", job: inserted as AnalysisJobRecord };
+      }
+
+      const [existing] = await db
+        .select()
+        .from(analysisJobs)
+        .where(
+          and(
+            eq(analysisJobs.repositoryId, input.repositoryId),
+            eq(analysisJobs.commitSha, input.commitSha),
+            input.prNumber != null
+              ? eq(analysisJobs.prNumber, input.prNumber)
+              : isNull(analysisJobs.prNumber),
+            inArray(analysisJobs.status, ["queued", "running"])
+          )
+        )
+        .limit(1);
+      return { action: "duplicate", job: existing as AnalysisJobRecord };
+    },
+
+    async getAnalysisJobById(jobId) {
+      const [row] = await db
+        .select()
+        .from(analysisJobs)
+        .where(eq(analysisJobs.id, jobId))
+        .limit(1);
+      return (row as AnalysisJobRecord) || null;
+    },
+
+    async getRepositoryById(repositoryId) {
+      const [row] = await db
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repositoryId))
+        .limit(1);
+      return (row as RepositoryRecord) || null;
+    },
+
+    async claimAnalysisJob(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const now = new Date(nowMs);
+      const leaseMs = input.leaseDurationMs ?? 8_000;
+      const leaseExpiresAt = new Date(nowMs + leaseMs);
+
+      let target: AnalysisJobRecord | null = null;
+      if (input.jobId) {
+        const [found] = await db
+          .select()
+          .from(analysisJobs)
+          .where(eq(analysisJobs.id, input.jobId))
+          .limit(1);
+        target = (found as AnalysisJobRecord) || null;
+        if (!target) return { claimed: false, reason: "not_found" };
+      } else {
+        const [found] = await db
+          .select()
+          .from(analysisJobs)
+          .where(
+            or(
+              and(
+                eq(analysisJobs.status, "queued"),
+                or(isNull(analysisJobs.nextRetryAt), lte(analysisJobs.nextRetryAt, now))
+              ),
+              and(
+                eq(analysisJobs.status, "running"),
+                lte(analysisJobs.leaseExpiresAt, now)
+              )
+            )
+          )
+          .orderBy(asc(analysisJobs.createdAt))
+          .limit(1);
+        target = (found as AnalysisJobRecord) || null;
+        if (!target) return { claimed: false, reason: "not_found" };
+      }
+
+      if (["completed", "failed", "superseded"].includes(target.status)) {
+        return { claimed: false, reason: "terminal" };
+      }
+      if (
+        target.status === "running" &&
+        target.leaseExpiresAt &&
+        target.leaseExpiresAt.getTime() > nowMs
+      ) {
+        return { claimed: false, reason: "not_due_or_busy" };
+      }
+      if (
+        target.status === "queued" &&
+        target.nextRetryAt &&
+        target.nextRetryAt.getTime() > nowMs
+      ) {
+        return { claimed: false, reason: "not_due_or_busy" };
+      }
+      if (target.attempts >= target.maxAttempts) {
+        await db
+          .update(analysisJobs)
+          .set({
+            status: "failed",
+            errorCode: "MAX_ATTEMPTS_EXCEEDED",
+            errorMessage: "Job exceeded maximum allowed retry attempts.",
+            completedAt: now,
+          })
+          .where(eq(analysisJobs.id, target.id));
+        return { claimed: false, reason: "exhausted" };
+      }
+
+      const [claimed] = await db
+        .update(analysisJobs)
+        .set({
+          status: "running",
+          attempts: target.attempts + 1,
+          heartbeatAt: now,
+          leaseExpiresAt,
+          nextRetryAt: null,
+        })
+        .where(
+          and(
+            eq(analysisJobs.id, target.id),
+            eq(analysisJobs.status, target.status),
+            eq(analysisJobs.attempts, target.attempts)
+          )
+        )
+        .returning();
+
+      if (!claimed) {
+        return { claimed: false, reason: "not_due_or_busy" };
+      }
+      return { claimed: true, job: claimed as AnalysisJobRecord };
+    },
+
+    async heartbeatAnalysisJob(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const now = new Date(nowMs);
+      const leaseMs = input.leaseDurationMs ?? 8_000;
+      await db
+        .update(analysisJobs)
+        .set({
+          heartbeatAt: now,
+          leaseExpiresAt: new Date(nowMs + leaseMs),
+          ...(input.checkpointJson ? { checkpointJson: input.checkpointJson } : {}),
+        })
+        .where(and(eq(analysisJobs.id, input.jobId), eq(analysisJobs.status, "running")));
+    },
+
+    async rescheduleAnalysisJob(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const now = new Date(nowMs);
+      const [current] = await db
+        .select()
+        .from(analysisJobs)
+        .where(eq(analysisJobs.id, input.jobId))
+        .limit(1);
+      if (!current) return null;
+
+      if (current.attempts >= current.maxAttempts) {
+        const [failed] = await db
+          .update(analysisJobs)
+          .set({
+            status: "failed",
+            errorCode: input.errorCode || "RETRY_EXHAUSTED",
+            errorMessage: (input.errorMessage || "Job exhausted retry budget.").slice(0, 400),
+            ...(input.checkpointJson ? { checkpointJson: input.checkpointJson } : {}),
+            leaseExpiresAt: null,
+            completedAt: now,
+          })
+          .where(eq(analysisJobs.id, input.jobId))
+          .returning();
+        return (failed as AnalysisJobRecord) || null;
+      }
+
+      const [requeued] = await db
+        .update(analysisJobs)
+        .set({
+          status: "queued",
+          errorCode: input.errorCode ?? null,
+          errorMessage: input.errorMessage ? input.errorMessage.slice(0, 400) : null,
+          ...(input.checkpointJson ? { checkpointJson: input.checkpointJson } : {}),
+          leaseExpiresAt: null,
+          nextRetryAt: new Date(nowMs + Math.max(0, input.delayMs ?? 15_000)),
+        })
+        .where(eq(analysisJobs.id, input.jobId))
+        .returning();
+      return (requeued as AnalysisJobRecord) || null;
+    },
+
+    async completeAnalysisJob(input) {
+      const now = new Date(input.nowMs ?? Date.now());
+      await db
+        .update(analysisJobs)
+        .set({
+          status: "completed",
+          ...(input.checkpointJson ? { checkpointJson: input.checkpointJson } : {}),
+          leaseExpiresAt: null,
+          completedAt: now,
+        })
+        .where(eq(analysisJobs.id, input.jobId));
+    },
+
+    async failAnalysisJob(input) {
+      const now = new Date(input.nowMs ?? Date.now());
+      await db
+        .update(analysisJobs)
+        .set({
+          status: "failed",
+          errorCode: input.errorCode,
+          errorMessage: input.errorMessage.slice(0, 400),
+          ...(input.checkpointJson ? { checkpointJson: input.checkpointJson } : {}),
+          leaseExpiresAt: null,
+          completedAt: now,
+        })
+        .where(eq(analysisJobs.id, input.jobId));
+    },
+
+    async listRecoverableAnalysisJobs(limit, nowMs = Date.now()) {
+      const now = new Date(nowMs);
+      const rows = await db
+        .select()
+        .from(analysisJobs)
+        .where(
+          or(
+            and(
+              eq(analysisJobs.status, "queued"),
+              or(isNull(analysisJobs.nextRetryAt), lte(analysisJobs.nextRetryAt, now))
+            ),
+            and(
+              eq(analysisJobs.status, "running"),
+              lte(analysisJobs.leaseExpiresAt, now)
+            )
+          )
+        )
+        .orderBy(asc(analysisJobs.createdAt))
+        .limit(Math.max(1, limit));
+      return rows as AnalysisJobRecord[];
+    },
+
+    async isLatestPrJob(jobId) {
+      const [job] = await db
+        .select()
+        .from(analysisJobs)
+        .where(eq(analysisJobs.id, jobId))
+        .limit(1);
+      if (!job || job.status === "superseded") return false;
+      if (job.prNumber == null) return true;
+      const [newer] = await db
+        .select({ id: analysisJobs.id })
+        .from(analysisJobs)
+        .where(
+          and(
+            eq(analysisJobs.repositoryId, job.repositoryId),
+            eq(analysisJobs.prNumber, job.prNumber),
+            ne(analysisJobs.id, job.id),
+            inArray(analysisJobs.status, ["queued", "running"]),
+            sql`${analysisJobs.createdAt} > ${job.createdAt}`
+          )
+        )
+        .limit(1);
+      return !newer;
+    },
+
+    async getRepoAutomationPolicy(repositoryId, installationId) {
+      const [repo] = await db
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repositoryId))
+        .limit(1);
+      const isPrivate = Boolean(repo?.isPrivate);
+
+      const linkedUsers: UserRecord[] = [];
+      if (installationId != null) {
+        const [inst] = await db
+          .select()
+          .from(githubInstallations)
+          .where(eq(githubInstallations.installationId, installationId))
+          .limit(1);
+        if (inst) {
+          const links = await db
+            .select({ user: users })
+            .from(userInstallations)
+            .innerJoin(users, eq(userInstallations.userId, users.id))
+            .where(eq(userInstallations.installationId, inst.id));
+          for (const row of links) {
+            linkedUsers.push(row.user as UserRecord);
+          }
+        }
+      }
+
+      const subs = await db
+        .select({ sub: repoSubscriptions, user: users })
+        .from(repoSubscriptions)
+        .innerJoin(users, eq(repoSubscriptions.userId, users.id))
+        .where(eq(repoSubscriptions.repositoryId, repositoryId));
+
+      for (const s of subs) {
+        if (!linkedUsers.some((u) => u.id === s.user.id)) {
+          linkedUsers.push(s.user as UserRecord);
+        }
+      }
+
+      const deterministicOnly =
+        linkedUsers.some((u) => Boolean(u.deterministicOnly)) ||
+        subs.some((s) => Boolean(s.sub.deterministicOnly));
+      const anyOsvOptOut =
+        linkedUsers.some((u) => u.osvLookupConsent === false) ||
+        subs.some((s) => s.sub.allowOsvLookup === false);
+      const hasExplicitAiConsent = linkedUsers.some(
+        (u) => Boolean(u.aiCodeConsent) && !u.deterministicOnly
+      );
+
+      // Private repos require explicit consent; public repos allow AI only when not deterministicOnly
+      const aiAllowed = isPrivate
+        ? hasExplicitAiConsent && !deterministicOnly
+        : !deterministicOnly && linkedUsers.length > 0 && hasExplicitAiConsent;
+
+      return {
+        isPrivate,
+        aiAllowed,
+        allowOsvLookup: !anyOsvOptOut,
+        deterministicOnly,
+      };
+    },
+
+    async getPublicBadgeSummary(owner, name) {
+      const [repo] = await db
+        .select()
+        .from(repositories)
+        .where(
+          and(
+            eq(repositories.owner, owner.toLowerCase()),
+            eq(repositories.name, name.toLowerCase())
+          )
+        )
+        .limit(1);
+
+      // Strict non-disclosure for unknown OR private repositories
+      if (!repo || repo.isPrivate) {
+        return { status: "unavailable_or_private" };
+      }
+
+      const [latestRun] = await db
+        .select()
+        .from(analysisRuns)
+        .where(
+          and(
+            eq(analysisRuns.repositoryId, repo.id),
+            eq(analysisRuns.isPrivate, false),
+            inArray(analysisRuns.status, ["completed", "partial"])
+          )
+        )
+        .orderBy(desc(analysisRuns.createdAt))
+        .limit(1);
+
+      if (!latestRun) {
+        return { status: "unavailable_or_private" };
+      }
+
+      const metrics = (latestRun.metricsJson || {}) as Record<string, any>;
+      const coveragePct =
+        typeof metrics.coveragePct === "number" && Number.isFinite(metrics.coveragePct)
+          ? metrics.coveragePct
+          : null;
+
+      return {
+        status: "available",
+        repoName: `${repo.owner}/${repo.name}`,
+        healthScore: latestRun.healthScore,
+        riskScore: latestRun.riskScore,
+        securityScore: latestRun.securityScore,
+        scoringVersion: latestRun.scoringVersion,
+        runStatus: latestRun.status,
+        coveragePct,
+        analyzedAt: (latestRun.completedAt || latestRun.createdAt).toISOString(),
+      };
+    },
   };
 }
 
@@ -1373,6 +2162,8 @@ export class InMemoryPhase4Store implements Phase4Store {
   readonly userInstallationLinks = new Set<string>(); // `${userId}::${installationDbId}`
   readonly installationRepoLinks = new Set<string>(); // `${installationId}::${repositoryId}`
   readonly subscriptionsMap = new Map<string, RepoSubscriptionRecord>();
+  readonly deliveriesMap = new Map<string, WebhookDeliveryRecord>();
+  readonly jobsMap = new Map<string, AnalysisJobRecord>();
   private injectedFinalizeFailure: "after_symbols" | "after_findings" | null = null;
 
   setNextFinalizeFailureForTest(stage: "after_symbols" | "after_findings" | null): void {
@@ -2166,6 +2957,470 @@ export class InMemoryPhase4Store implements Phase4Store {
     }
 
     return { deletedRunsCount, deletedChatSessionsCount };
+  }
+
+  async recordWebhookDeliveryIfNew(input: {
+    deliveryId: string;
+    installationId: number | null;
+    eventType: string;
+    status: WebhookDeliveryRecord["status"];
+    nowMs?: number;
+  }) {
+    const existing = this.deliveriesMap.get(input.deliveryId);
+    if (existing) {
+      return { inserted: false, record: { ...existing } };
+    }
+    const rec: WebhookDeliveryRecord = {
+      deliveryId: input.deliveryId,
+      installationId: input.installationId,
+      eventType: input.eventType,
+      status: input.status,
+      receivedAt: new Date(input.nowMs ?? Date.now()),
+    };
+    this.deliveriesMap.set(rec.deliveryId, rec);
+    return { inserted: true, record: { ...rec } };
+  }
+
+  async reclaimWebhookDelivery(
+    deliveryId: string,
+    nowMs = Date.now(),
+    staleAcceptedAgeMs = 15_000
+  ) {
+    const existing = this.deliveriesMap.get(deliveryId);
+    if (!existing) return { reclaimed: false, record: null };
+    const staleCutoffMs = nowMs - Math.max(1_000, staleAcceptedAgeMs);
+    if (
+      existing.status === "failed" ||
+      (existing.status === "accepted" && existing.receivedAt.getTime() <= staleCutoffMs)
+    ) {
+      existing.status = "accepted";
+      existing.receivedAt = new Date(nowMs);
+      return { reclaimed: true, record: { ...existing } };
+    }
+    return { reclaimed: false, record: { ...existing } };
+  }
+
+  async updateWebhookDeliveryStatus(
+    deliveryId: string,
+    status: WebhookDeliveryRecord["status"]
+  ) {
+    const existing = this.deliveriesMap.get(deliveryId);
+    if (existing) existing.status = status;
+  }
+
+  async getAnalysisJobByDeliveryId(deliveryId: string) {
+    for (const job of this.jobsMap.values()) {
+      if (job.deliveryId === deliveryId) return { ...job };
+    }
+    return null;
+  }
+
+  async getInstallationByGitHubId(installationId: number) {
+    for (const inst of this.installationsMap.values()) {
+      if (inst.installationId === installationId) return { ...inst };
+    }
+    return null;
+  }
+
+  async applyInstallationWebhookEvent(input: {
+    action: string;
+    installationId: number;
+    accountId?: number;
+    accountType?: "User" | "Organization";
+    accountLogin?: string;
+    permissions?: Record<string, string>;
+    suspendedAt?: Date | null;
+    revokedAt?: Date | null;
+    repositoriesAdded?: Array<{
+      githubRepoId: number;
+      owner: string;
+      name: string;
+      isPrivate: boolean;
+      defaultBranch: string | null;
+    }>;
+    repositoriesRemoved?: Array<{
+      githubRepoId: number;
+      owner: string;
+      name: string;
+    }>;
+  }) {
+    let existing: GitHubInstallationRecord | null = null;
+    for (const inst of this.installationsMap.values()) {
+      if (inst.installationId === input.installationId) {
+        existing = inst;
+        break;
+      }
+    }
+
+    if (input.action === "deleted") {
+      if (existing) existing.revokedAt = input.revokedAt ?? new Date();
+      return;
+    }
+    if (input.action === "suspend") {
+      if (existing) existing.suspendedAt = input.suspendedAt ?? new Date();
+      return;
+    }
+    if (input.action === "unsuspend") {
+      if (existing) existing.suspendedAt = null;
+      return;
+    }
+
+    if (!existing && typeof input.accountId === "number" && input.accountLogin) {
+      existing = {
+        id: crypto.randomUUID(),
+        installationId: input.installationId,
+        accountId: input.accountId,
+        accountType: input.accountType || "User",
+        accountLogin: input.accountLogin,
+        permissionsJson: input.permissions || {},
+        suspendedAt: input.suspendedAt ?? null,
+        revokedAt: null,
+        createdAt: new Date(),
+      };
+      this.installationsMap.set(existing.id, existing);
+    } else if (existing && input.permissions) {
+      existing.permissionsJson = input.permissions;
+      existing.revokedAt = null;
+    }
+
+    if (!existing) return;
+
+    for (const r of input.repositoriesAdded || []) {
+      const repoRec = await this.upsertRepository(r);
+      this.installationRepoLinks.add(`${existing.id}::${repoRec.id}`);
+    }
+    for (const rem of input.repositoriesRemoved || []) {
+      const lowerOwner = rem.owner.toLowerCase();
+      const lowerName = rem.name.toLowerCase();
+      for (const r of this.repos.values()) {
+        if (r.owner === lowerOwner && r.name === lowerName) {
+          this.installationRepoLinks.delete(`${existing.id}::${r.id}`);
+        }
+      }
+    }
+  }
+
+  async enqueueAnalysisJob(input: {
+    deliveryId: string | null;
+    repositoryId: string;
+    installationId: number | null;
+    jobType?: "pr_review" | "repo_rescan";
+    commitSha: string;
+    baseSha?: string | null;
+    prNumber?: number | null;
+    maxAttempts?: number;
+    nowMs?: number;
+  }): Promise<{ action: "enqueued" | "duplicate"; job: AnalysisJobRecord }> {
+    const now = new Date(input.nowMs ?? Date.now());
+
+    for (const job of this.jobsMap.values()) {
+      if (
+        job.repositoryId === input.repositoryId &&
+        job.commitSha === input.commitSha &&
+        job.prNumber === (input.prNumber ?? null) &&
+        (job.status === "queued" || job.status === "running")
+      ) {
+        return { action: "duplicate", job: { ...job } };
+      }
+    }
+
+    const created: AnalysisJobRecord = {
+      id: crypto.randomUUID(),
+      deliveryId: input.deliveryId,
+      repositoryId: input.repositoryId,
+      installationId: input.installationId,
+      jobType: input.jobType || "pr_review",
+      commitSha: input.commitSha,
+      baseSha: input.baseSha ?? null,
+      prNumber: input.prNumber ?? null,
+      status: "queued",
+      attempts: 0,
+      maxAttempts: input.maxAttempts ?? 3,
+      checkpointJson: {},
+      errorCode: null,
+      errorMessage: null,
+      heartbeatAt: null,
+      leaseExpiresAt: null,
+      nextRetryAt: null,
+      completedAt: null,
+      createdAt: now,
+    };
+    this.jobsMap.set(created.id, created);
+
+    if (typeof input.prNumber === "number") {
+      try {
+        for (const job of this.jobsMap.values()) {
+          if (
+            job.id !== created.id &&
+            job.repositoryId === input.repositoryId &&
+            job.prNumber === input.prNumber &&
+            job.status === "queued" &&
+            job.commitSha !== input.commitSha
+          ) {
+            job.status = "superseded";
+            job.completedAt = now;
+          }
+        }
+      } catch {
+        // Safe fallback: `isLatestPrJob` rejects older jobs by createdAt.
+      }
+    }
+    return { action: "enqueued", job: { ...created } };
+  }
+
+  async getAnalysisJobById(jobId: string) {
+    const job = this.jobsMap.get(jobId);
+    return job ? { ...job } : null;
+  }
+
+  async getRepositoryById(repositoryId: string) {
+    const repo = this.repos.get(repositoryId);
+    return repo ? { ...repo } : null;
+  }
+
+  async claimAnalysisJob(input: {
+    jobId?: string;
+    leaseDurationMs?: number;
+    nowMs?: number;
+  }) {
+    const nowMs = input.nowMs ?? Date.now();
+    const now = new Date(nowMs);
+    const leaseMs = input.leaseDurationMs ?? 8_000;
+
+    let target: AnalysisJobRecord | undefined;
+    if (input.jobId) {
+      target = this.jobsMap.get(input.jobId);
+      if (!target) return { claimed: false as const, reason: "not_found" as const };
+    } else {
+      const candidates = Array.from(this.jobsMap.values())
+        .filter(
+          (j) =>
+            (j.status === "queued" && (!j.nextRetryAt || j.nextRetryAt.getTime() <= nowMs)) ||
+            (j.status === "running" && j.leaseExpiresAt && j.leaseExpiresAt.getTime() <= nowMs)
+        )
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+      target = candidates[0];
+      if (!target) return { claimed: false as const, reason: "not_found" as const };
+    }
+
+    if (["completed", "failed", "superseded"].includes(target.status)) {
+      return { claimed: false as const, reason: "terminal" as const };
+    }
+    if (
+      target.status === "running" &&
+      target.leaseExpiresAt &&
+      target.leaseExpiresAt.getTime() > nowMs
+    ) {
+      return { claimed: false as const, reason: "not_due_or_busy" as const };
+    }
+    if (
+      target.status === "queued" &&
+      target.nextRetryAt &&
+      target.nextRetryAt.getTime() > nowMs
+    ) {
+      return { claimed: false as const, reason: "not_due_or_busy" as const };
+    }
+    if (target.attempts >= target.maxAttempts) {
+      target.status = "failed";
+      target.errorCode = "MAX_ATTEMPTS_EXCEEDED";
+      target.errorMessage = "Job exceeded maximum allowed retry attempts.";
+      target.completedAt = now;
+      return { claimed: false as const, reason: "exhausted" as const };
+    }
+
+    target.status = "running";
+    target.attempts += 1;
+    target.heartbeatAt = now;
+    target.leaseExpiresAt = new Date(nowMs + leaseMs);
+    target.nextRetryAt = null;
+    return { claimed: true as const, job: { ...target } };
+  }
+
+  async heartbeatAnalysisJob(input: {
+    jobId: string;
+    leaseDurationMs?: number;
+    checkpointJson?: Record<string, unknown>;
+    nowMs?: number;
+  }) {
+    const nowMs = input.nowMs ?? Date.now();
+    const job = this.jobsMap.get(input.jobId);
+    if (!job || job.status !== "running") return;
+    job.heartbeatAt = new Date(nowMs);
+    job.leaseExpiresAt = new Date(nowMs + (input.leaseDurationMs ?? 8_000));
+    if (input.checkpointJson) job.checkpointJson = input.checkpointJson;
+  }
+
+  async rescheduleAnalysisJob(input: {
+    jobId: string;
+    checkpointJson?: Record<string, unknown>;
+    delayMs?: number;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    nowMs?: number;
+  }) {
+    const nowMs = input.nowMs ?? Date.now();
+    const now = new Date(nowMs);
+    const job = this.jobsMap.get(input.jobId);
+    if (!job) return null;
+    if (input.checkpointJson) job.checkpointJson = input.checkpointJson;
+    if (job.attempts >= job.maxAttempts) {
+      job.status = "failed";
+      job.errorCode = input.errorCode || "RETRY_EXHAUSTED";
+      job.errorMessage = (input.errorMessage || "Job exhausted retry budget.").slice(0, 400);
+      job.leaseExpiresAt = null;
+      job.completedAt = now;
+      return { ...job };
+    }
+    job.status = "queued";
+    job.errorCode = input.errorCode ?? null;
+    job.errorMessage = input.errorMessage ? input.errorMessage.slice(0, 400) : null;
+    job.leaseExpiresAt = null;
+    job.nextRetryAt = new Date(nowMs + Math.max(0, input.delayMs ?? 15_000));
+    return { ...job };
+  }
+
+  async completeAnalysisJob(input: {
+    jobId: string;
+    checkpointJson?: Record<string, unknown>;
+    nowMs?: number;
+  }) {
+    const job = this.jobsMap.get(input.jobId);
+    if (!job) return;
+    job.status = "completed";
+    if (input.checkpointJson) job.checkpointJson = input.checkpointJson;
+    job.leaseExpiresAt = null;
+    job.completedAt = new Date(input.nowMs ?? Date.now());
+  }
+
+  async failAnalysisJob(input: {
+    jobId: string;
+    errorCode: string;
+    errorMessage: string;
+    checkpointJson?: Record<string, unknown>;
+    nowMs?: number;
+  }) {
+    const job = this.jobsMap.get(input.jobId);
+    if (!job) return;
+    job.status = "failed";
+    job.errorCode = input.errorCode;
+    job.errorMessage = input.errorMessage.slice(0, 400);
+    if (input.checkpointJson) job.checkpointJson = input.checkpointJson;
+    job.leaseExpiresAt = null;
+    job.completedAt = new Date(input.nowMs ?? Date.now());
+  }
+
+  async listRecoverableAnalysisJobs(limit: number, nowMs = Date.now()) {
+    return Array.from(this.jobsMap.values())
+      .filter(
+        (j) =>
+          (j.status === "queued" && (!j.nextRetryAt || j.nextRetryAt.getTime() <= nowMs)) ||
+          (j.status === "running" && j.leaseExpiresAt && j.leaseExpiresAt.getTime() <= nowMs)
+      )
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .slice(0, Math.max(1, limit))
+      .map((j) => ({ ...j }));
+  }
+
+  async isLatestPrJob(jobId: string) {
+    const job = this.jobsMap.get(jobId);
+    if (!job || job.status === "superseded") return false;
+    if (job.prNumber == null) return true;
+    for (const other of this.jobsMap.values()) {
+      if (
+        other.id !== job.id &&
+        other.repositoryId === job.repositoryId &&
+        other.prNumber === job.prNumber &&
+        (other.status === "queued" || other.status === "running") &&
+        other.createdAt.getTime() > job.createdAt.getTime()
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async getRepoAutomationPolicy(repositoryId: string, installationId: number | null) {
+    const repo = this.repos.get(repositoryId);
+    const isPrivate = Boolean(repo?.isPrivate);
+    const linkedUsers: UserRecord[] = [];
+    if (installationId != null) {
+      for (const inst of this.installationsMap.values()) {
+        if (inst.installationId !== installationId) continue;
+        for (const key of this.userInstallationLinks) {
+          const [uid, iid] = key.split("::");
+          if (iid === inst.id) {
+            const u = this.usersMap.get(uid);
+            if (u) linkedUsers.push(u);
+          }
+        }
+      }
+    }
+    const matchingSubs: RepoSubscriptionRecord[] = [];
+    for (const sub of this.subscriptionsMap.values()) {
+      if (sub.repositoryId === repositoryId) {
+        matchingSubs.push(sub);
+        const u = this.usersMap.get(sub.userId);
+        if (u && !linkedUsers.some((x) => x.id === u.id)) {
+          linkedUsers.push(u);
+        }
+      }
+    }
+    const deterministicOnly =
+      linkedUsers.some((u) => Boolean(u.deterministicOnly)) ||
+      matchingSubs.some((s) => Boolean(s.deterministicOnly));
+    const anyOsvOptOut =
+      linkedUsers.some((u) => u.osvLookupConsent === false) ||
+      matchingSubs.some((s) => s.allowOsvLookup === false);
+    const hasExplicitAiConsent = linkedUsers.some(
+      (u) => Boolean(u.aiCodeConsent) && !u.deterministicOnly
+    );
+    const aiAllowed = isPrivate
+      ? hasExplicitAiConsent && !deterministicOnly
+      : !deterministicOnly && linkedUsers.length > 0 && hasExplicitAiConsent;
+    return {
+      isPrivate,
+      aiAllowed,
+      allowOsvLookup: !anyOsvOptOut,
+      deterministicOnly,
+    };
+  }
+
+  async getPublicBadgeSummary(owner: string, name: string): Promise<PublicBadgeSummary> {
+    const lowerOwner = owner.toLowerCase();
+    const lowerName = name.toLowerCase();
+    const repo = Array.from(this.repos.values()).find(
+      (r) => r.owner === lowerOwner && r.name === lowerName
+    );
+    if (!repo || repo.isPrivate) {
+      return { status: "unavailable_or_private" };
+    }
+    const latestRun = Array.from(this.runs.values())
+      .filter(
+        (r) =>
+          r.repositoryId === repo.id &&
+          !r.isPrivate &&
+          (r.status === "completed" || r.status === "partial")
+      )
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
+    if (!latestRun) {
+      return { status: "unavailable_or_private" };
+    }
+    const metrics = (latestRun.metricsJson || {}) as Record<string, any>;
+    const coveragePct =
+      typeof metrics.coveragePct === "number" && Number.isFinite(metrics.coveragePct)
+        ? metrics.coveragePct
+        : null;
+    return {
+      status: "available",
+      repoName: `${repo.owner}/${repo.name}`,
+      healthScore: latestRun.healthScore,
+      riskScore: latestRun.riskScore,
+      securityScore: latestRun.securityScore,
+      scoringVersion: latestRun.scoringVersion,
+      runStatus: latestRun.status,
+      coveragePct,
+      analyzedAt: (latestRun.completedAt || latestRun.createdAt).toISOString(),
+    };
   }
 }
 

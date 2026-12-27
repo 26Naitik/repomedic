@@ -13,6 +13,8 @@ import {
   type GitHubAppAdapter,
 } from "../githubApp/appAuth.ts";
 import type { RedisLike } from "../protection/redisProtection.ts";
+import { executePrReviewJob, type PrReviewRunnerDeps } from "../prReview/diffAnalyzer.ts";
+import { processAnalysisJob } from "../webhooks/jobQueue.ts";
 
 export const DEFAULT_CRON_MAX_REPOS_PER_TICK = 3;
 export const CRON_RESCAN_INTERVAL_MS = 23 * 60 * 60 * 1000; // daily cadence buffer
@@ -99,6 +101,9 @@ export interface CronRescanDeps {
   redis?: RedisLike | null;
   lockTtlSeconds?: number;
   evidenceDeps?: BuildServerEvidenceDeps;
+  fetchFn?: typeof globalThis.fetch;
+  scanOsvFn?: PrReviewRunnerDeps["scanOsvFn"];
+  publishFn?: PrReviewRunnerDeps["publishFn"];
   nowMs?: number;
   maxRepos?: number;
 }
@@ -109,6 +114,7 @@ export interface CronTickSummary {
   skippedUnauthorized: number;
   stoppedByBudget: boolean;
   skippedByLock: boolean;
+  jobsRecovered: number;
   retentionPruned: {
     deletedRunsCount: number;
     deletedChatSessionsCount: number;
@@ -169,6 +175,7 @@ export async function runScheduledRescanTick(
       skippedUnauthorized: 0,
       stoppedByBudget: false,
       skippedByLock: true,
+      jobsRecovered: 0,
       retentionPruned: null,
       deadlineMs,
       results: [],
@@ -197,6 +204,7 @@ export async function runScheduledRescanTick(
       skippedUnauthorized: 0,
       stoppedByBudget: false,
       skippedByLock: false,
+      jobsRecovered: 0,
       retentionPruned,
       deadlineMs,
       results: [],
@@ -347,6 +355,39 @@ export async function runScheduledRescanTick(
       clearTimeout(timer);
     }
   }
+
+    // Daily fallback sweep (Vercel Hobby runs `0 3 * * *`, NOT near-real-time recovery):
+    // picks up up to 2 queued/stale-leased PR jobs within remaining cron deadline budget.
+    if (Date.now() - startedAt < deadlineMs - 2_000) {
+      const recoverable = await deps.store.listRecoverableAnalysisJobs(2, nowMs);
+      for (const job of recoverable) {
+        const remaining = deadlineMs - (Date.now() - startedAt);
+        if (remaining < 1_500) {
+          summary.stoppedByBudget = true;
+          break;
+        }
+        const jobRes = await processAnalysisJob(job.id, {
+          store: deps.store,
+          redis: deps.redis,
+          appAdapter: deps.appAdapter,
+          budgetMs: Math.min(6_500, remaining),
+          nowMs,
+          executePrJobFn: (ctx) =>
+            executePrReviewJob(ctx, {
+              env,
+              store: deps.store,
+              redis: deps.redis!,
+              fetchFn: deps.fetchFn,
+              scanOsvFn: deps.scanOsvFn,
+              publishFn: deps.publishFn,
+              nowMs,
+            }),
+        });
+        if (jobRes.processed) {
+          summary.jobsRecovered += 1;
+        }
+      }
+    }
 
     return summary;
   } finally {
