@@ -224,6 +224,8 @@ export const userSessions = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     tokenHash: text("token_hash").notNull().unique(),
+    encryptedOauthToken: text("encrypted_oauth_token"),
+    oauthTokenUpdatedAt: timestamp("oauth_token_updated_at", { withTimezone: true }),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -362,5 +364,71 @@ export const analysisJobs = pgTable(
     uniqueIndex("uq_analysis_jobs_active_pr_sha")
       .on(t.repositoryId, t.prNumber, t.commitSha)
       .where(sql`${t.status} IN ('queued','running')`),
+  ]
+);
+
+export const fixSuggestions = pgTable(
+  "fix_suggestions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    repositoryId: uuid("repository_id")
+      .notNull()
+      .references(() => repositories.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    installationId: bigint("installation_id", { mode: "number" }),
+    analysisRunId: uuid("analysis_run_id").references(() => analysisRuns.id, {
+      onDelete: "set null",
+    }),
+    findingKind: text("finding_kind").notNull(),
+    evidenceId: text("evidence_id").notNull(),
+    evidenceLevel: text("evidence_level").notNull(),
+    targetBranch: text("target_branch").notNull(),
+    baseCommitSha: text("base_commit_sha").notNull(),
+    filePath: text("file_path").notNull(),
+    title: text("title").notNull(),
+    rationale: text("rationale").notNull(),
+    diffPatch: text("diff_patch").notNull(),
+    metadataJson: jsonb("metadata_json").$type<Record<string, unknown>>().notNull().default({}),
+    status: text("status").notNull().default("suggested"),
+    headBranch: text("head_branch"),
+    prNumber: integer("pr_number"),
+    prUrl: text("pr_url"),
+    headSha: text("head_sha"),
+    ciConclusion: text("ci_conclusion"),
+    errorCode: text("error_code"),
+    errorMessage: text("error_message"),
+    prLeaseExpiresAt: timestamp("pr_lease_expires_at", { withTimezone: true }),
+    mergedAt: timestamp("merged_at", { withTimezone: true }),
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+    lastEventAt: timestamp("last_event_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check(
+      "chk_fix_suggestions_kind",
+      sql`${t.findingKind} IN ('osv_upgrade','secret_env_extract')`
+    ),
+    check(
+      "chk_fix_suggestions_evidence",
+      sql`${t.evidenceLevel} IN ('VERIFIED','STATIC')`
+    ),
+    check(
+      "chk_fix_suggestions_status",
+      sql`${t.status} IN ('suggested','pr_opening','pr_opened','ci_pending','ci_passed','ci_failed','merged','closed_unmerged','superseded','failed')`
+    ),
+    uniqueIndex("uq_fix_suggestions_user_draft")
+      .on(t.repositoryId, t.userId, t.baseCommitSha, t.evidenceId)
+      .where(sql`${t.status} = 'suggested'`),
+    uniqueIndex("uq_fix_suggestions_active_pr")
+      .on(t.repositoryId, t.baseCommitSha, t.evidenceId)
+      .where(
+        sql`${t.status} IN ('pr_opening','pr_opened','ci_pending','ci_passed','ci_failed')`
+      ),
+    index("idx_fix_suggestions_repo_created").on(t.repositoryId, t.createdAt),
+    index("idx_fix_suggestions_head_sha").on(t.headSha),
+    index("idx_fix_suggestions_repo_pr").on(t.repositoryId, t.prNumber),
   ]
 );

@@ -418,6 +418,56 @@ export const PrivateAnalyzeRequestSchema = z.object({
 });
 export type PrivateAnalyzeRequest = z.infer<typeof PrivateAnalyzeRequestSchema>;
 
+export const FixSuggestRequestSchema = z.object({
+  repoUrl: z
+    .string()
+    .trim()
+    .min(1, "Repository URL is required.")
+    .max(2048, "Repository URL is too long."),
+  findingKind: z.enum(["osv_upgrade", "secret_env_extract"]),
+  evidenceId: z.string().trim().min(1, "Evidence ID is required.").max(180),
+  filePath: z.string().trim().min(1, "Target file path is required.").max(512),
+  baseCommitSha: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{40}$/i, "baseCommitSha must be a full 40-character hex SHA.")
+    .optional(),
+  targetBranch: z.string().trim().min(1).max(160).optional(),
+  // Advisory metadata hints (verified against pinned GitHub file & OSV.dev server-side)
+  advisoryId: z.string().trim().min(1).max(80).optional(),
+  ecosystem: z.enum(["npm", "PyPI"]).optional(),
+  packageName: z.string().trim().min(1).max(214).optional(),
+  // Secret metadata hints (verified against pinned GitHub file & staticScanner server-side)
+  ruleId: z.string().trim().min(1).max(80).optional(),
+  startLine: z.number().int().positive().max(100_000).optional(),
+  endLine: z.number().int().positive().max(100_000).optional(),
+});
+export type FixSuggestRequest = z.infer<typeof FixSuggestRequestSchema>;
+
+export const FixOpenPrRequestSchema = z.object({
+  suggestionId: z.string().uuid("Valid suggestionId UUID is required."),
+  confirmCreatePr: z.literal(true, {
+    message: "Explicit user confirmation (confirmCreatePr: true) is required to open a PR.",
+  }),
+  expectedBaseSha: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{40}$/i, "expectedBaseSha must be a full 40-character hex SHA.")
+    .optional(),
+});
+export type FixOpenPrRequest = z.infer<typeof FixOpenPrRequestSchema>;
+
+export const FixSyncRequestSchema = z.object({
+  repoUrl: z
+    .string()
+    .trim()
+    .min(1, "Repository URL is required.")
+    .max(2048, "Repository URL is too long."),
+  suggestionId: z.string().uuid().optional(),
+});
+export type FixSyncRequest = z.infer<typeof FixSyncRequestSchema>;
+
+
 export const HistoryQuerySchema = z.object({
   owner: z.string().trim().min(1).max(120),
   repo: z.string().trim().min(1).max(120),

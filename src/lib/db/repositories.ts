@@ -1,5 +1,14 @@
 import crypto from "node:crypto";
-import { and, asc, desc, eq, ilike, inArray, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
+
+export const DEFAULT_PR_CLAIM_LEASE_MS = 75_000;
+export const MIN_PR_CLAIM_LEASE_MS = 60_000;
+export const MAX_PR_CLAIM_LEASE_MS = 90_000;
+
+function normalizePrClaimLeaseMs(raw?: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_PR_CLAIM_LEASE_MS;
+  return Math.max(MIN_PR_CLAIM_LEASE_MS, Math.min(MAX_PR_CLAIM_LEASE_MS, Math.floor(raw)));
+}
 import type { StaticFinding, StaticSymbol } from "../api/contracts.ts";
 import type { DrizzleDb } from "./client.ts";
 import {
@@ -8,6 +17,7 @@ import {
   chatMessages,
   chatSessions,
   findings,
+  fixSuggestions,
   githubInstallations,
   indexSymbols,
   installationRepositories,
@@ -122,9 +132,57 @@ export interface UserSessionRecord {
   id: string;
   userId: string;
   tokenHash: string;
+  encryptedOauthToken: string | null;
+  oauthTokenUpdatedAt: Date | null;
   expiresAt: Date;
   revokedAt: Date | null;
   createdAt: Date;
+}
+
+export type FixFindingKind = "osv_upgrade" | "secret_env_extract";
+export type FixEvidenceLevel = "VERIFIED" | "STATIC";
+export type FixSuggestionStatus =
+  | "suggested"
+  | "pr_opening"
+  | "pr_opened"
+  | "ci_pending"
+  | "ci_passed"
+  | "ci_failed"
+  | "merged"
+  | "closed_unmerged"
+  | "superseded"
+  | "failed";
+
+export interface FixSuggestionRecord {
+  id: string;
+  repositoryId: string;
+  userId: string;
+  installationId: number | null;
+  analysisRunId: string | null;
+  findingKind: FixFindingKind;
+  evidenceId: string;
+  evidenceLevel: FixEvidenceLevel;
+  targetBranch: string;
+  baseCommitSha: string;
+  filePath: string;
+  title: string;
+  rationale: string;
+  diffPatch: string;
+  metadataJson: Record<string, unknown>;
+  status: FixSuggestionStatus;
+  headBranch: string | null;
+  prNumber: number | null;
+  prUrl: string | null;
+  headSha: string | null;
+  ciConclusion: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  prLeaseExpiresAt: Date | null;
+  mergedAt: Date | null;
+  closedAt: Date | null;
+  lastEventAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
 }
 
 export interface GitHubInstallationRecord {
@@ -321,6 +379,8 @@ export interface Phase4Store {
     id?: string;
     userId: string;
     tokenHash: string;
+    encryptedOauthToken?: string | null;
+    oauthTokenUpdatedAt?: Date | null;
     expiresAt: Date;
   }): Promise<UserSessionRecord>;
   getActiveUserSession(
@@ -522,6 +582,75 @@ export interface Phase4Store {
   ): Promise<RepoAutomationPolicy>;
 
   getPublicBadgeSummary(owner: string, name: string): Promise<PublicBadgeSummary>;
+
+  // Phase 7 — Deterministic Fix Suggestions & Tracked PR Outcomes
+  upsertFixSuggestion(input: {
+    repositoryId: string;
+    userId: string;
+    installationId?: number | null;
+    analysisRunId?: string | null;
+    findingKind: FixFindingKind;
+    evidenceId: string;
+    evidenceLevel: FixEvidenceLevel;
+    targetBranch: string;
+    baseCommitSha: string;
+    filePath: string;
+    title: string;
+    rationale: string;
+    diffPatch: string;
+    metadataJson: Record<string, unknown>;
+    nowMs?: number;
+  }): Promise<{ action: "created" | "existing"; suggestion: FixSuggestionRecord }>;
+
+  getFixSuggestionById(id: string): Promise<FixSuggestionRecord | null>;
+
+  listFixSuggestionsByRepo(
+    repositoryId: string,
+    userId: string,
+    limit?: number
+  ): Promise<FixSuggestionRecord[]>;
+
+  claimFixSuggestionForPr(input: {
+    id: string;
+    userId: string;
+    headBranch: string;
+    leaseDurationMs?: number;
+    nowMs?: number;
+  }): Promise<{ claimed: boolean; suggestion: FixSuggestionRecord | null; reason?: string }>;
+
+  updateFixSuggestionPrResult(input: {
+    id: string;
+    status: FixSuggestionStatus;
+    headBranch?: string | null;
+    prNumber?: number | null;
+    prUrl?: string | null;
+    headSha?: string | null;
+    ciConclusion?: string | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    mergedAt?: Date | null;
+    closedAt?: Date | null;
+    lastEventAt?: Date | null;
+    nowMs?: number;
+  }): Promise<FixSuggestionRecord | null>;
+
+  markFixSuggestionSuperseded(
+    id: string,
+    errorCode: string,
+    errorMessage: string,
+    nowMs?: number
+  ): Promise<void>;
+
+  updateFixOutcomeFromWebhook(input: {
+    repositoryId: string;
+    prNumber?: number | null;
+    headBranch?: string | null;
+    headSha?: string | null;
+    outcome: "merged" | "closed_unmerged" | "ci_passed" | "ci_failed" | "ci_pending";
+    ciConclusion?: string | null;
+    isCompleteReevaluation?: boolean;
+    eventAtMs: number;
+  }): Promise<number>;
 }
 
 export function hashSessionToken(token: string): string {
@@ -1073,6 +1202,8 @@ export function createDrizzlePhase4Store(db: DrizzleDb): Phase4Store {
           ...(input.id ? { id: input.id } : {}),
           userId: input.userId,
           tokenHash: input.tokenHash,
+          encryptedOauthToken: input.encryptedOauthToken ?? null,
+          oauthTokenUpdatedAt: input.oauthTokenUpdatedAt ?? null,
           expiresAt: input.expiresAt,
         })
         .returning();
@@ -1103,14 +1234,22 @@ export function createDrizzlePhase4Store(db: DrizzleDb): Phase4Store {
     async revokeUserSession(sessionId) {
       await db
         .update(userSessions)
-        .set({ revokedAt: new Date() })
+        .set({
+          revokedAt: new Date(),
+          encryptedOauthToken: null,
+          oauthTokenUpdatedAt: null,
+        })
         .where(eq(userSessions.id, sessionId));
     },
 
     async revokeAllUserSessions(userId) {
       await db
         .update(userSessions)
-        .set({ revokedAt: new Date() })
+        .set({
+          revokedAt: new Date(),
+          encryptedOauthToken: null,
+          oauthTokenUpdatedAt: null,
+        })
         .where(and(eq(userSessions.userId, userId), isNull(userSessions.revokedAt)));
     },
 
@@ -1470,7 +1609,12 @@ export function createDrizzlePhase4Store(db: DrizzleDb): Phase4Store {
     },
 
     async deleteAllUserAccountData(userId) {
+      await db
+        .update(userSessions)
+        .set({ encryptedOauthToken: null, oauthTokenUpdatedAt: null })
+        .where(eq(userSessions.userId, userId));
       await db.delete(userSessions).where(eq(userSessions.userId, userId));
+      await db.delete(fixSuggestions).where(eq(fixSuggestions.userId, userId));
       await db.delete(repoSubscriptions).where(eq(repoSubscriptions.userId, userId));
       await db.delete(chatSessions).where(eq(chatSessions.userId, userId));
       const deletedRuns = await db
@@ -2144,6 +2288,381 @@ export function createDrizzlePhase4Store(db: DrizzleDb): Phase4Store {
         analyzedAt: (latestRun.completedAt || latestRun.createdAt).toISOString(),
       };
     },
+
+    async upsertFixSuggestion(input) {
+      const now = new Date(input.nowMs ?? Date.now());
+      const activeStatuses: FixSuggestionStatus[] = [
+        "suggested",
+        "pr_opening",
+        "pr_opened",
+        "ci_pending",
+        "ci_passed",
+        "ci_failed",
+      ];
+
+      const [existingSameUser] = await db
+        .select()
+        .from(fixSuggestions)
+        .where(
+          and(
+            eq(fixSuggestions.repositoryId, input.repositoryId),
+            eq(fixSuggestions.userId, input.userId),
+            eq(fixSuggestions.baseCommitSha, input.baseCommitSha),
+            eq(fixSuggestions.evidenceId, input.evidenceId),
+            inArray(fixSuggestions.status, activeStatuses)
+          )
+        )
+        .limit(1);
+
+      if (existingSameUser) {
+        return {
+          action: "existing",
+          suggestion: existingSameUser as FixSuggestionRecord,
+        };
+      }
+
+      const [inserted] = await db
+        .insert(fixSuggestions)
+        .values({
+          repositoryId: input.repositoryId,
+          userId: input.userId,
+          installationId: input.installationId ?? null,
+          analysisRunId: input.analysisRunId ?? null,
+          findingKind: input.findingKind,
+          evidenceId: input.evidenceId,
+          evidenceLevel: input.evidenceLevel,
+          targetBranch: input.targetBranch,
+          baseCommitSha: input.baseCommitSha,
+          filePath: input.filePath,
+          title: input.title,
+          rationale: input.rationale,
+          diffPatch: input.diffPatch,
+          metadataJson: input.metadataJson,
+          status: "suggested",
+          prLeaseExpiresAt: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing()
+        .returning();
+
+      if (inserted) {
+        try {
+          await db
+            .update(fixSuggestions)
+            .set({ status: "superseded", updatedAt: now })
+            .where(
+              and(
+                eq(fixSuggestions.repositoryId, input.repositoryId),
+                eq(fixSuggestions.userId, input.userId),
+                eq(fixSuggestions.evidenceId, input.evidenceId),
+                eq(fixSuggestions.status, "suggested"),
+                ne(fixSuggestions.baseCommitSha, input.baseCommitSha),
+                ne(fixSuggestions.id, inserted.id)
+              )
+            );
+        } catch {
+          // Best-effort stale cleanup; unique index protects per user & target
+        }
+        return { action: "created", suggestion: inserted as FixSuggestionRecord };
+      }
+
+      const [concurrentRow] = await db
+        .select()
+        .from(fixSuggestions)
+        .where(
+          and(
+            eq(fixSuggestions.repositoryId, input.repositoryId),
+            eq(fixSuggestions.userId, input.userId),
+            eq(fixSuggestions.baseCommitSha, input.baseCommitSha),
+            eq(fixSuggestions.evidenceId, input.evidenceId),
+            inArray(fixSuggestions.status, activeStatuses)
+          )
+        )
+        .limit(1);
+      return { action: "existing", suggestion: concurrentRow as FixSuggestionRecord };
+    },
+
+    async getFixSuggestionById(id) {
+      const [row] = await db
+        .select()
+        .from(fixSuggestions)
+        .where(eq(fixSuggestions.id, id))
+        .limit(1);
+      return (row as FixSuggestionRecord) || null;
+    },
+
+    async listFixSuggestionsByRepo(repositoryId, userId, limit = 25) {
+      const cap = Math.max(1, Math.min(50, limit));
+      const rows = await db
+        .select()
+        .from(fixSuggestions)
+        .where(
+          and(
+            eq(fixSuggestions.repositoryId, repositoryId),
+            eq(fixSuggestions.userId, userId)
+          )
+        )
+        .orderBy(desc(fixSuggestions.createdAt))
+        .limit(cap);
+      return rows as FixSuggestionRecord[];
+    },
+
+    async claimFixSuggestionForPr(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const now = new Date(nowMs);
+      const leaseMs = normalizePrClaimLeaseMs(input.leaseDurationMs);
+      const leaseExpiresAt = new Date(nowMs + leaseMs);
+      const expiryCutoff = new Date(nowMs - leaseMs);
+
+      const [existing] = await db
+        .select()
+        .from(fixSuggestions)
+        .where(eq(fixSuggestions.id, input.id))
+        .limit(1);
+      if (!existing) {
+        return { claimed: false, suggestion: null, reason: "not_found" };
+      }
+      if (existing.userId !== input.userId) {
+        return { claimed: false, suggestion: null, reason: "forbidden" };
+      }
+      if (existing.prNumber != null) {
+        return {
+          claimed: false,
+          suggestion: existing as FixSuggestionRecord,
+          reason: "pr_already_exists",
+        };
+      }
+
+      const isExpiredOpening =
+        existing.status === "pr_opening" &&
+        existing.prNumber == null &&
+        (existing.prLeaseExpiresAt
+          ? existing.prLeaseExpiresAt.getTime() <= nowMs
+          : existing.updatedAt.getTime() <= expiryCutoff.getTime());
+
+      if (existing.status !== "suggested" && existing.status !== "failed" && !isExpiredOpening) {
+        return {
+          claimed: false,
+          suggestion: existing as FixSuggestionRecord,
+          reason: existing.prNumber != null ? "pr_already_exists" : "already_in_progress",
+        };
+      }
+
+      const prActiveStatuses: FixSuggestionStatus[] = [
+        "pr_opening",
+        "pr_opened",
+        "ci_pending",
+        "ci_passed",
+        "ci_failed",
+      ];
+      const [otherActivePr] = await db
+        .select()
+        .from(fixSuggestions)
+        .where(
+          and(
+            eq(fixSuggestions.repositoryId, existing.repositoryId),
+            eq(fixSuggestions.baseCommitSha, existing.baseCommitSha),
+            eq(fixSuggestions.evidenceId, existing.evidenceId),
+            ne(fixSuggestions.id, existing.id),
+            inArray(fixSuggestions.status, prActiveStatuses)
+          )
+        )
+        .limit(1);
+      if (otherActivePr) {
+        return {
+          claimed: false,
+          suggestion: null,
+          reason:
+            otherActivePr.prNumber != null ? "pr_already_exists" : "already_in_progress",
+        };
+      }
+
+      const claimWhere =
+        existing.status === "pr_opening"
+          ? and(
+              eq(fixSuggestions.id, input.id),
+              eq(fixSuggestions.userId, input.userId),
+              eq(fixSuggestions.status, "pr_opening"),
+              isNull(fixSuggestions.prNumber),
+              or(
+                and(
+                  isNotNull(fixSuggestions.prLeaseExpiresAt),
+                  lte(fixSuggestions.prLeaseExpiresAt, now)
+                ),
+                and(
+                  isNull(fixSuggestions.prLeaseExpiresAt),
+                  lte(fixSuggestions.updatedAt, expiryCutoff)
+                )
+              )
+            )
+          : and(
+              eq(fixSuggestions.id, input.id),
+              eq(fixSuggestions.userId, input.userId),
+              eq(fixSuggestions.status, existing.status),
+              isNull(fixSuggestions.prNumber)
+            );
+
+      const [claimed] = await db
+        .update(fixSuggestions)
+        .set({
+          status: "pr_opening",
+          headBranch: existing.headBranch || input.headBranch,
+          prLeaseExpiresAt: leaseExpiresAt,
+          errorCode: null,
+          errorMessage: null,
+          updatedAt: now,
+        })
+        .where(claimWhere)
+        .returning();
+      if (!claimed) {
+        const [latest] = await db
+          .select()
+          .from(fixSuggestions)
+          .where(eq(fixSuggestions.id, input.id))
+          .limit(1);
+        return {
+          claimed: false,
+          suggestion: (latest as FixSuggestionRecord) || null,
+          reason: latest?.prNumber != null ? "pr_already_exists" : "concurrent_claim",
+        };
+      }
+      return { claimed: true, suggestion: claimed as FixSuggestionRecord };
+    },
+
+    async updateFixSuggestionPrResult(input) {
+      const now = new Date(input.nowMs ?? Date.now());
+      const updates: Partial<typeof fixSuggestions.$inferInsert> = {
+        status: input.status,
+        updatedAt: now,
+      };
+      if (input.status !== "pr_opening") {
+        updates.prLeaseExpiresAt = null;
+      }
+      if ("headBranch" in input) updates.headBranch = input.headBranch ?? null;
+      if ("prNumber" in input) updates.prNumber = input.prNumber ?? null;
+      if ("prUrl" in input) updates.prUrl = input.prUrl ?? null;
+      if ("headSha" in input) updates.headSha = input.headSha ?? null;
+      if ("ciConclusion" in input) updates.ciConclusion = input.ciConclusion ?? null;
+      if ("errorCode" in input) updates.errorCode = input.errorCode ?? null;
+      if ("errorMessage" in input) {
+        updates.errorMessage = input.errorMessage ? input.errorMessage.slice(0, 400) : null;
+      }
+      if ("mergedAt" in input) updates.mergedAt = input.mergedAt ?? null;
+      if ("closedAt" in input) updates.closedAt = input.closedAt ?? null;
+      if ("lastEventAt" in input) updates.lastEventAt = input.lastEventAt ?? null;
+
+      const [row] = await db
+        .update(fixSuggestions)
+        .set(updates)
+        .where(eq(fixSuggestions.id, input.id))
+        .returning();
+      return (row as FixSuggestionRecord) || null;
+    },
+
+    async markFixSuggestionSuperseded(id, errorCode, errorMessage, nowMs = Date.now()) {
+      await db
+        .update(fixSuggestions)
+        .set({
+          status: "superseded",
+          prLeaseExpiresAt: null,
+          errorCode,
+          errorMessage: errorMessage.slice(0, 400),
+          updatedAt: new Date(nowMs),
+        })
+        .where(eq(fixSuggestions.id, id));
+    },
+
+    async updateFixOutcomeFromWebhook(input) {
+      const eventDate = new Date(input.eventAtMs);
+      const conditions = [eq(fixSuggestions.repositoryId, input.repositoryId)];
+      if (typeof input.prNumber === "number" && Number.isFinite(input.prNumber)) {
+        conditions.push(eq(fixSuggestions.prNumber, input.prNumber));
+      } else if (input.headSha) {
+        conditions.push(eq(fixSuggestions.headSha, input.headSha));
+      } else if (input.headBranch) {
+        conditions.push(eq(fixSuggestions.headBranch, input.headBranch));
+      } else {
+        return 0;
+      }
+
+      const candidates = await db
+        .select()
+        .from(fixSuggestions)
+        .where(and(...conditions));
+
+      const incomingSha =
+        typeof input.headSha === "string" && input.headSha.trim()
+          ? input.headSha.trim().toLowerCase()
+          : null;
+
+      let updatedCount = 0;
+      for (const row of candidates as FixSuggestionRecord[]) {
+        if (row.lastEventAt && eventDate.getTime() < row.lastEventAt.getTime()) {
+          continue; // Reject out-of-order stale webhook event
+        }
+        if (row.status === "merged" && input.outcome !== "merged") {
+          continue; // Terminal merged PR is never overwritten by delayed CI/close events
+        }
+        if (
+          row.status === "closed_unmerged" &&
+          (input.outcome === "ci_passed" ||
+            input.outcome === "ci_failed" ||
+            input.outcome === "ci_pending")
+        ) {
+          continue; // Delayed CI completion must not reopen closed PR state
+        }
+
+        const rowSha =
+          typeof row.headSha === "string" && row.headSha.trim()
+            ? row.headSha.trim().toLowerCase()
+            : null;
+        const isNewHeadSha = Boolean(incomingSha && rowSha && incomingSha !== rowSha);
+
+        if (
+          input.outcome === "ci_passed" &&
+          !isNewHeadSha &&
+          !input.isCompleteReevaluation &&
+          row.status === "ci_failed"
+        ) {
+          continue; // Individual passing check cannot override an existing failure on same SHA
+        }
+
+        if (input.outcome === "ci_pending" && !isNewHeadSha && row.status !== "pr_opened") {
+          continue; // Ignore redundant synchronize when head SHA did not change
+        }
+
+        const updates: Partial<typeof fixSuggestions.$inferInsert> = {
+          lastEventAt: eventDate,
+          updatedAt: eventDate,
+        };
+        if (incomingSha) {
+          updates.headSha = incomingSha;
+        }
+        if (input.outcome === "merged") {
+          updates.status = "merged";
+          updates.mergedAt = row.mergedAt ?? eventDate;
+          updates.closedAt = row.closedAt ?? eventDate;
+        } else if (input.outcome === "closed_unmerged") {
+          updates.status = "closed_unmerged";
+          updates.closedAt = row.closedAt ?? eventDate;
+        } else if (input.outcome === "ci_pending") {
+          updates.status = "ci_pending";
+          updates.ciConclusion = null;
+        } else {
+          updates.status = input.outcome;
+          updates.ciConclusion =
+            input.ciConclusion ?? (input.outcome === "ci_passed" ? "success" : "failure");
+        }
+
+        await db
+          .update(fixSuggestions)
+          .set(updates)
+          .where(eq(fixSuggestions.id, row.id));
+        updatedCount += 1;
+      }
+      return updatedCount;
+    },
   };
 }
 
@@ -2163,6 +2682,7 @@ export class InMemoryPhase4Store implements Phase4Store {
   readonly installationRepoLinks = new Set<string>(); // `${installationId}::${repositoryId}`
   readonly subscriptionsMap = new Map<string, RepoSubscriptionRecord>();
   readonly deliveriesMap = new Map<string, WebhookDeliveryRecord>();
+  readonly fixSuggestionsMap = new Map<string, FixSuggestionRecord>();
   readonly jobsMap = new Map<string, AnalysisJobRecord>();
   private injectedFinalizeFailure: "after_symbols" | "after_findings" | null = null;
 
@@ -2579,12 +3099,16 @@ export class InMemoryPhase4Store implements Phase4Store {
     id?: string;
     userId: string;
     tokenHash: string;
+    encryptedOauthToken?: string | null;
+    oauthTokenUpdatedAt?: Date | null;
     expiresAt: Date;
   }): Promise<UserSessionRecord> {
     const rec: UserSessionRecord = {
       id: input.id || crypto.randomUUID(),
       userId: input.userId,
       tokenHash: input.tokenHash,
+      encryptedOauthToken: input.encryptedOauthToken ?? null,
+      oauthTokenUpdatedAt: input.oauthTokenUpdatedAt ?? null,
       expiresAt: input.expiresAt,
       revokedAt: null,
       createdAt: new Date(),
@@ -2604,12 +3128,20 @@ export class InMemoryPhase4Store implements Phase4Store {
 
   async revokeUserSession(sessionId: string): Promise<void> {
     const sess = this.userSessionsMap.get(sessionId);
-    if (sess) sess.revokedAt = new Date();
+    if (sess) {
+      sess.revokedAt = new Date();
+      sess.encryptedOauthToken = null;
+      sess.oauthTokenUpdatedAt = null;
+    }
   }
 
   async revokeAllUserSessions(userId: string): Promise<void> {
     for (const sess of this.userSessionsMap.values()) {
-      if (sess.userId === userId && !sess.revokedAt) sess.revokedAt = new Date();
+      if (sess.userId === userId && !sess.revokedAt) {
+        sess.revokedAt = new Date();
+        sess.encryptedOauthToken = null;
+        sess.oauthTokenUpdatedAt = null;
+      }
     }
   }
 
@@ -2895,7 +3427,14 @@ export class InMemoryPhase4Store implements Phase4Store {
 
   async deleteAllUserAccountData(userId: string) {
     for (const [sid, s] of Array.from(this.userSessionsMap.entries())) {
-      if (s.userId === userId) this.userSessionsMap.delete(sid);
+      if (s.userId === userId) {
+        s.encryptedOauthToken = null;
+        s.oauthTokenUpdatedAt = null;
+        this.userSessionsMap.delete(sid);
+      }
+    }
+    for (const [fid, f] of Array.from(this.fixSuggestionsMap.entries())) {
+      if (f.userId === userId) this.fixSuggestionsMap.delete(fid);
     }
     for (const [subId, sub] of Array.from(this.subscriptionsMap.entries())) {
       if (sub.userId === userId) this.subscriptionsMap.delete(subId);
@@ -3421,6 +3960,310 @@ export class InMemoryPhase4Store implements Phase4Store {
       coveragePct,
       analyzedAt: (latestRun.completedAt || latestRun.createdAt).toISOString(),
     };
+  }
+
+  async upsertFixSuggestion(input: {
+    repositoryId: string;
+    userId: string;
+    installationId?: number | null;
+    analysisRunId?: string | null;
+    findingKind: FixFindingKind;
+    evidenceId: string;
+    evidenceLevel: FixEvidenceLevel;
+    targetBranch: string;
+    baseCommitSha: string;
+    filePath: string;
+    title: string;
+    rationale: string;
+    diffPatch: string;
+    metadataJson: Record<string, unknown>;
+    nowMs?: number;
+  }): Promise<{ action: "created" | "existing"; suggestion: FixSuggestionRecord }> {
+    const now = new Date(input.nowMs ?? Date.now());
+    const activeSet = new Set<FixSuggestionStatus>([
+      "suggested",
+      "pr_opening",
+      "pr_opened",
+      "ci_pending",
+      "ci_passed",
+      "ci_failed",
+    ]);
+
+    for (const row of this.fixSuggestionsMap.values()) {
+      if (
+        row.repositoryId === input.repositoryId &&
+        row.userId === input.userId &&
+        row.baseCommitSha === input.baseCommitSha &&
+        row.evidenceId === input.evidenceId &&
+        activeSet.has(row.status)
+      ) {
+        return { action: "existing", suggestion: { ...row } };
+      }
+    }
+
+    const created: FixSuggestionRecord = {
+      id: crypto.randomUUID(),
+      repositoryId: input.repositoryId,
+      userId: input.userId,
+      installationId: input.installationId ?? null,
+      analysisRunId: input.analysisRunId ?? null,
+      findingKind: input.findingKind,
+      evidenceId: input.evidenceId,
+      evidenceLevel: input.evidenceLevel,
+      targetBranch: input.targetBranch,
+      baseCommitSha: input.baseCommitSha,
+      filePath: input.filePath,
+      title: input.title,
+      rationale: input.rationale,
+      diffPatch: input.diffPatch,
+      metadataJson: { ...input.metadataJson },
+      status: "suggested",
+      headBranch: null,
+      prNumber: null,
+      prUrl: null,
+      headSha: null,
+      ciConclusion: null,
+      errorCode: null,
+      errorMessage: null,
+      prLeaseExpiresAt: null,
+      mergedAt: null,
+      closedAt: null,
+      lastEventAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.fixSuggestionsMap.set(created.id, created);
+
+    for (const row of this.fixSuggestionsMap.values()) {
+      if (
+        row.id !== created.id &&
+        row.repositoryId === input.repositoryId &&
+        row.userId === input.userId &&
+        row.evidenceId === input.evidenceId &&
+        row.status === "suggested" &&
+        row.baseCommitSha !== input.baseCommitSha
+      ) {
+        row.status = "superseded";
+        row.updatedAt = now;
+      }
+    }
+    return { action: "created", suggestion: { ...created } };
+  }
+
+  async getFixSuggestionById(id: string) {
+    const row = this.fixSuggestionsMap.get(id);
+    return row ? { ...row } : null;
+  }
+
+  async listFixSuggestionsByRepo(repositoryId: string, userId: string, limit = 25) {
+    const cap = Math.max(1, Math.min(50, limit));
+    return Array.from(this.fixSuggestionsMap.values())
+      .filter((r) => r.repositoryId === repositoryId && r.userId === userId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .slice(0, cap)
+      .map((r) => ({ ...r }));
+  }
+
+  async claimFixSuggestionForPr(input: {
+    id: string;
+    userId: string;
+    headBranch: string;
+    leaseDurationMs?: number;
+    nowMs?: number;
+  }) {
+    const nowMs = input.nowMs ?? Date.now();
+    const now = new Date(nowMs);
+    const leaseMs = normalizePrClaimLeaseMs(input.leaseDurationMs);
+    const leaseExpiresAt = new Date(nowMs + leaseMs);
+    const expiryCutoff = nowMs - leaseMs;
+
+    const row = this.fixSuggestionsMap.get(input.id);
+    if (!row) return { claimed: false, suggestion: null, reason: "not_found" };
+    if (row.userId !== input.userId) return { claimed: false, suggestion: null, reason: "forbidden" };
+    if (row.prNumber != null) {
+      return {
+        claimed: false,
+        suggestion: { ...row },
+        reason: "pr_already_exists",
+      };
+    }
+
+    const isExpiredOpening =
+      row.status === "pr_opening" &&
+      row.prNumber == null &&
+      (row.prLeaseExpiresAt
+        ? row.prLeaseExpiresAt.getTime() <= nowMs
+        : row.updatedAt.getTime() <= expiryCutoff);
+
+    if (row.status !== "suggested" && row.status !== "failed" && !isExpiredOpening) {
+      return {
+        claimed: false,
+        suggestion: { ...row },
+        reason: row.prNumber != null ? "pr_already_exists" : "already_in_progress",
+      };
+    }
+    const prActive = new Set<FixSuggestionStatus>([
+      "pr_opening",
+      "pr_opened",
+      "ci_pending",
+      "ci_passed",
+      "ci_failed",
+    ]);
+    for (const other of this.fixSuggestionsMap.values()) {
+      if (
+        other.id !== row.id &&
+        other.repositoryId === row.repositoryId &&
+        other.baseCommitSha === row.baseCommitSha &&
+        other.evidenceId === row.evidenceId &&
+        prActive.has(other.status)
+      ) {
+        return {
+          claimed: false,
+          suggestion: null,
+          reason: other.prNumber != null ? "pr_already_exists" : "already_in_progress",
+        };
+      }
+    }
+    row.status = "pr_opening";
+    row.headBranch = row.headBranch || input.headBranch;
+    row.prLeaseExpiresAt = leaseExpiresAt;
+    row.errorCode = null;
+    row.errorMessage = null;
+    row.updatedAt = now;
+    return { claimed: true, suggestion: { ...row } };
+  }
+
+  async updateFixSuggestionPrResult(input: {
+    id: string;
+    status: FixSuggestionStatus;
+    headBranch?: string | null;
+    prNumber?: number | null;
+    prUrl?: string | null;
+    headSha?: string | null;
+    ciConclusion?: string | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    mergedAt?: Date | null;
+    closedAt?: Date | null;
+    lastEventAt?: Date | null;
+    nowMs?: number;
+  }) {
+    const row = this.fixSuggestionsMap.get(input.id);
+    if (!row) return null;
+    row.status = input.status;
+    if (input.status !== "pr_opening") {
+      row.prLeaseExpiresAt = null;
+    }
+    if ("headBranch" in input) row.headBranch = input.headBranch ?? null;
+    if ("prNumber" in input) row.prNumber = input.prNumber ?? null;
+    if ("prUrl" in input) row.prUrl = input.prUrl ?? null;
+    if ("headSha" in input) row.headSha = input.headSha ?? null;
+    if ("ciConclusion" in input) row.ciConclusion = input.ciConclusion ?? null;
+    if ("errorCode" in input) row.errorCode = input.errorCode ?? null;
+    if ("errorMessage" in input) {
+      row.errorMessage = input.errorMessage ? input.errorMessage.slice(0, 400) : null;
+    }
+    if ("mergedAt" in input) row.mergedAt = input.mergedAt ?? null;
+    if ("closedAt" in input) row.closedAt = input.closedAt ?? null;
+    if ("lastEventAt" in input) row.lastEventAt = input.lastEventAt ?? null;
+    row.updatedAt = new Date(input.nowMs ?? Date.now());
+    return { ...row };
+  }
+
+  async markFixSuggestionSuperseded(
+    id: string,
+    errorCode: string,
+    errorMessage: string,
+    nowMs = Date.now()
+  ) {
+    const row = this.fixSuggestionsMap.get(id);
+    if (!row) return;
+    row.status = "superseded";
+    row.prLeaseExpiresAt = null;
+    row.errorCode = errorCode;
+    row.errorMessage = errorMessage.slice(0, 400);
+    row.updatedAt = new Date(nowMs);
+  }
+
+  async updateFixOutcomeFromWebhook(input: {
+    repositoryId: string;
+    prNumber?: number | null;
+    headBranch?: string | null;
+    headSha?: string | null;
+    outcome: "merged" | "closed_unmerged" | "ci_passed" | "ci_failed" | "ci_pending";
+    ciConclusion?: string | null;
+    isCompleteReevaluation?: boolean;
+    eventAtMs: number;
+  }) {
+    const eventDate = new Date(input.eventAtMs);
+    const incomingSha =
+      typeof input.headSha === "string" && input.headSha.trim()
+        ? input.headSha.trim().toLowerCase()
+        : null;
+    let updatedCount = 0;
+    for (const row of this.fixSuggestionsMap.values()) {
+      if (row.repositoryId !== input.repositoryId) continue;
+      const matched =
+        typeof input.prNumber === "number"
+          ? row.prNumber === input.prNumber
+          : input.headSha
+            ? row.headSha === input.headSha
+            : input.headBranch
+              ? row.headBranch === input.headBranch
+              : false;
+      if (!matched) continue;
+      if (row.lastEventAt && eventDate.getTime() < row.lastEventAt.getTime()) continue;
+      if (row.status === "merged" && input.outcome !== "merged") continue;
+      if (
+        row.status === "closed_unmerged" &&
+        (input.outcome === "ci_passed" ||
+          input.outcome === "ci_failed" ||
+          input.outcome === "ci_pending")
+      ) {
+        continue;
+      }
+
+      const rowSha =
+        typeof row.headSha === "string" && row.headSha.trim()
+          ? row.headSha.trim().toLowerCase()
+          : null;
+      const isNewHeadSha = Boolean(incomingSha && rowSha && incomingSha !== rowSha);
+
+      if (
+        input.outcome === "ci_passed" &&
+        !isNewHeadSha &&
+        !input.isCompleteReevaluation &&
+        row.status === "ci_failed"
+      ) {
+        continue;
+      }
+      if (input.outcome === "ci_pending" && !isNewHeadSha && row.status !== "pr_opened") {
+        continue;
+      }
+
+      row.lastEventAt = eventDate;
+      row.updatedAt = eventDate;
+      if (incomingSha) {
+        row.headSha = incomingSha;
+      }
+      if (input.outcome === "merged") {
+        row.status = "merged";
+        row.mergedAt = row.mergedAt ?? eventDate;
+        row.closedAt = row.closedAt ?? eventDate;
+      } else if (input.outcome === "closed_unmerged") {
+        row.status = "closed_unmerged";
+        row.closedAt = row.closedAt ?? eventDate;
+      } else if (input.outcome === "ci_pending") {
+        row.status = "ci_pending";
+        row.ciConclusion = null;
+      } else {
+        row.status = input.outcome;
+        row.ciConclusion =
+          input.ciConclusion ?? (input.outcome === "ci_passed" ? "success" : "failure");
+      }
+      updatedCount += 1;
+    }
+    return updatedCount;
   }
 }
 

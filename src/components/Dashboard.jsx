@@ -252,6 +252,9 @@ export default function Dashboard({
   serverHistoryState = null,
   onRefreshServerHistory = null,
   onDeleteServerHistory = null,
+  fixByEvidenceId = {},
+  onSuggestDependencyFix = null,
+  onSuggestSecretFix = null,
 }) {
   const repoParts = typeof data?.repoName === "string" ? data.repoName.toLowerCase().split("/") : [];
   const hasAuthorizedInstall = Boolean(
@@ -505,6 +508,9 @@ export default function Dashboard({
             vulnerabilityScan={data.vulnerabilityScan}
             dependencyInventory={data.dependencyInventory}
             onRetryScan={onRetryOsvScan}
+            canSuggestFixes={hasAuthorizedInstall}
+            fixByEvidenceId={fixByEvidenceId}
+            onSuggestDependencyFix={onSuggestDependencyFix}
           />
         </div>
 
@@ -527,11 +533,14 @@ export default function Dashboard({
             isPrivate={isPrivate}
             allowServerAccess={canRunServerStatic}
             allowAiTriage={canRunAi}
+            canSuggestFixes={hasAuthorizedInstall}
             staticCodeIndex={data.staticCodeIndex}
             indexState={staticIndexState || undefined}
             onRunStaticIndex={onRunStaticIndex}
             triageByEvidenceId={triageByEvidenceId}
             onTriageFinding={onTriageFinding}
+            fixByEvidenceId={fixByEvidenceId}
+            onSuggestSecretFix={onSuggestSecretFix}
           />
         </Suspense>
         <Suspense fallback={<KnowledgeGraphFallback />}>

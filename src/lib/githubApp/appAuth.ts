@@ -45,6 +45,7 @@ export interface GitHubAppInstallationSummary {
 export interface MintedInstallationToken {
   token: string;
   expiresAt: string | null;
+  permissions?: Record<string, string>;
 }
 
 export interface UserInstallationsSyncResult {
@@ -281,6 +282,7 @@ export function createGitHubAppAdapter(
         return {
           token: authResult.token,
           expiresAt: authResult.expiresAt || null,
+          permissions: (installMeta.data.permissions as Record<string, string>) || undefined,
         };
       } catch (err: any) {
         if (err instanceof InstallationAccessError) throw err;

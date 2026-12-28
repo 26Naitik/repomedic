@@ -26,6 +26,10 @@ import {
   setOAuthStateCookie,
   verifyCsrfHeader,
 } from "../src/lib/auth/session.ts";
+import {
+  encryptOAuthAccessToken,
+  isOAuthTokenEncryptionConfigured,
+} from "../src/lib/auth/oauthTokenCrypto.ts";
 import { getDatabaseClient, isDatabaseConfigured } from "../src/lib/db/client.ts";
 import { createDrizzlePhase4Store, type Phase4Store } from "../src/lib/db/repositories.ts";
 import {
@@ -184,6 +188,10 @@ export function createAuthHandler(deps: AuthHandlerDeps = {}) {
           githubAppConfigured: appAdapter.isConfigured(),
           authBackendReady: configured,
           installUrl,
+          oauthWriteReady: Boolean(
+            active.session.encryptedOauthToken && isOAuthTokenEncryptionConfigured(env)
+          ),
+          oauthTokenEncryptionConfigured: isOAuthTokenEncryptionConfigured(env),
           user: {
             id: active.user.id,
             login: active.user.login,
@@ -196,6 +204,7 @@ export function createAuthHandler(deps: AuthHandlerDeps = {}) {
             installationId: entry.installation.installationId,
             accountLogin: entry.installation.accountLogin,
             accountType: entry.installation.accountType,
+            permissions: entry.installation.permissionsJson || {},
             suspended: Boolean(entry.installation.suspendedAt),
             revoked: Boolean(entry.installation.revokedAt),
             repositories: entry.repositories.map((r) => ({
@@ -303,10 +312,20 @@ export function createAuthHandler(deps: AuthHandlerDeps = {}) {
         await store.syncUserInstallations(user.id, installations, { complete: syncComplete });
 
         const sessionId = crypto.randomUUID();
+        const encryptedOauthToken =
+          identity.userAccessToken && isOAuthTokenEncryptionConfigured(env)
+            ? encryptOAuthAccessToken(
+                identity.userAccessToken,
+                { userId: user.id, sessionId },
+                env
+              )
+            : null;
         await store.createUserSession({
           id: sessionId,
           userId: user.id,
           tokenHash: hashOpaqueToken(sessionId),
+          encryptedOauthToken,
+          oauthTokenUpdatedAt: encryptedOauthToken ? new Date(nowMs) : null,
           expiresAt: new Date(nowMs + SESSION_TTL_SECONDS * 1000),
         });
 

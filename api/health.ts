@@ -8,6 +8,7 @@ import {
 } from "../src/lib/api/http.ts";
 import { isDatabaseConfigured } from "../src/lib/db/client.ts";
 import { isGitHubAppConfigured } from "../src/lib/githubApp/appAuth.ts";
+import { isOAuthTokenEncryptionConfigured } from "../src/lib/auth/oauthTokenCrypto.ts";
 import { isSessionSecretConfigured } from "../src/lib/auth/session.ts";
 import {
   isKillSwitchEnabled,
@@ -75,6 +76,7 @@ export function createHealthHandler(
           databaseConfigured: isDatabaseConfigured(env),
           githubAppConfigured: isGitHubAppConfigured(env),
           sessionSecretConfigured: isSessionSecretConfigured(env),
+          oauthTokenEncryptionConfigured: isOAuthTokenEncryptionConfigured(env),
           webhookSecretConfigured: Boolean(
             typeof env.GITHUB_WEBHOOK_SECRET === "string" && env.GITHUB_WEBHOOK_SECRET.trim()
           ),

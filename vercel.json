@@ -26,6 +26,9 @@
     },
     "api/badge.ts": {
       "maxDuration": 10
+    },
+    "api/fixes.ts": {
+      "maxDuration": 10
     }
   },
   "rewrites": [
@@ -40,7 +43,10 @@
     { "source": "/api/cron/rescan", "destination": "/api/cron" },
     { "source": "/api/webhooks/github", "destination": "/api/webhooks?action=github" },
     { "source": "/api/jobs/run", "destination": "/api/webhooks?action=run_job" },
-    { "source": "/api/badge/:owner/:repo.svg", "destination": "/api/badge?owner=:owner&repo=:repo" }
+    { "source": "/api/badge/:owner/:repo.svg", "destination": "/api/badge?owner=:owner&repo=:repo" },
+    { "source": "/api/fixes/suggest", "destination": "/api/fixes?action=suggest" },
+    { "source": "/api/fixes/pr", "destination": "/api/fixes?action=pr" },
+    { "source": "/api/fixes/status", "destination": "/api/fixes?action=status" }
   ],
   "crons": [
     {
@@ -57,7 +63,7 @@
       ]
     },
     {
-      "source": "/api/(auth|cron|explain|history|index|ask|triage|usage|health|webhooks|jobs)(.*)",
+      "source": "/api/(auth|cron|explain|fixes|history|index|ask|triage|usage|health|webhooks|jobs)(.*)",
       "headers": [
         { "key": "Cache-Control", "value": "no-store, max-age=0" },
         { "key": "X-Content-Type-Options", "value": "nosniff" },

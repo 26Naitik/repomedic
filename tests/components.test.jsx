@@ -15,6 +15,7 @@ import StaticIndexPanel from '../src/components/StaticIndexPanel.jsx';
 import AskRepoMedicPanel from '../src/components/AskRepoMedicPanel.jsx';
 import AuthConsentModal from '../src/components/AuthConsentModal.jsx';
 import ServerHistoryPanel from '../src/components/ServerHistoryPanel.jsx';
+import FixSuggestionModal from '../src/components/FixSuggestionModal.jsx';
 import { clearEtagCache, clearStoredPat, fetchCommitActivity, resetLatestRateLimit } from '../src/services/githubApi.js';
 import { clearOsvCache } from '../src/services/osvApi.js';
 import { clearScorecardCache } from '../src/services/scorecardApi.js';
@@ -2740,4 +2741,386 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     expect(screen.queryByRole('button', { name: /Retry Commit Stats/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Retry Scorecard/i })).not.toBeInTheDocument();
   });
+
+  it('Phase 7 FixSuggestionModal, SecurityPanel and StaticIndexPanel respect auth boundaries, require explicit confirmation, and render secret rotation warnings safely', async () => {
+    const onSuggestDep = vi.fn();
+    const onSuggestSecret = vi.fn();
+    const sampleVuln = {
+      id: 'GHSA-9wx4-h78v-qvm6',
+      ecosystem: 'PyPI',
+      package: 'requests',
+      installedVersion: '2.31.0',
+      severity: 'MEDIUM',
+      fixedVersions: ['2.32.3'],
+      sourceFiles: ['requirements.txt'],
+    };
+
+    // Unauthenticated / read-only mode hides Fix PR button cleanly
+    const { rerender } = render(
+      <SecurityPanel
+        vulnerabilities={[sampleVuln]}
+        scanStatus="completed"
+        vulnerabilityScan={{ status: 'completed', queriedPackages: 1 }}
+        canSuggestFixes={false}
+        onSuggestDependencyFix={onSuggestDep}
+      />
+    );
+    expect(screen.queryByTestId('suggest-fix-dep-GHSA-9wx4-h78v-qvm6-requests')).not.toBeInTheDocument();
+
+    // Authorized install enables Suggest Fix PR trigger cleanly
+    rerender(
+      <SecurityPanel
+        vulnerabilities={[sampleVuln]}
+        scanStatus="completed"
+        vulnerabilityScan={{ status: 'completed', queriedPackages: 1 }}
+        canSuggestFixes={true}
+        onSuggestDependencyFix={onSuggestDep}
+      />
+    );
+    fireEvent.click(screen.getByTestId('suggest-fix-dep-GHSA-9wx4-h78v-qvm6-requests'));
+    expect(onSuggestDep).toHaveBeenCalledWith(sampleVuln);
+
+    // StaticIndexPanel renders Remediate Secret ONLY for supported source files
+    const secFinding = {
+      id: 'SEC-1',
+      source: 'secret_scan',
+      ruleId: 'github-pat',
+      severity: 'CRITICAL',
+      title: 'Hard-coded GitHub PAT',
+      filePath: 'src/config.ts',
+      startLine: 4,
+      endLine: 4,
+      maskedSnippet: 'const tok = "[REDACTED]";',
+    };
+    render(
+      <StaticIndexPanel
+        repoName="acme/repo"
+        allowServerAccess={true}
+        allowAiTriage={false}
+        canSuggestFixes={true}
+        staticCodeIndex={{
+          resolvedCommitSha: '1'.repeat(40),
+          partial: false,
+          stats: {
+            indexedFilesCount: 1,
+            parsedAstFilesCount: 1,
+            importEdgesCount: 0,
+            unresolvedImportsCount: 0,
+            symbolsCount: 0,
+            deadModuleCandidatesCount: 0,
+          },
+          codeMetrics: { avgComplexity: 1, maxComplexity: 1, totalLines: 10 },
+          findings: [secFinding],
+          unresolvedImports: [],
+          deadModuleCandidates: [],
+          topComplexFunctions: [],
+        }}
+        onSuggestSecretFix={onSuggestSecret}
+      />
+    );
+    fireEvent.click(screen.getByTestId('suggest-fix-sec-SEC-1'));
+    expect(onSuggestSecret).toHaveBeenCalledWith(secFinding);
+
+    // FixSuggestionModal: disables Open PR until explicit confirmation checkbox checked, shows rotation warning
+    const onOpenFixPr = vi.fn();
+    const onSyncFixStatus = vi.fn();
+    const suggestion = {
+      id: '11111111-1111-4111-8111-111111111111',
+      findingKind: 'secret_env_extract',
+      evidenceId: 'SEC-1',
+      evidenceLevel: 'STATIC',
+      targetBranch: 'main',
+      baseCommitSha: '1'.repeat(40),
+      filePath: 'src/config.ts',
+      title: 'Extract secret to GITHUB_TOK',
+      rationale: 'Replaces hard-coded credential with process.env.GITHUB_TOK.',
+      diffPatch: '--- a/src/config.ts\n+++ b/src/config.ts\n@@ -4,1 +4,1 @@\n-const tok = "[REDACTED_SECRET]";\n+const tok = process.env.GITHUB_TOK;',
+      metadata: {
+        rotationRequired: true,
+        rotationWarning: 'Rotate this credential separately in provider settings.',
+      },
+      status: 'suggested',
+      prNumber: null,
+      prUrl: null,
+    };
+
+    const { rerender: rerenderModal } = render(
+      <FixSuggestionModal
+        isOpen={true}
+        onClose={() => {}}
+        fixModalState={{
+          isOpen: true,
+          status: 'ready',
+          suggestion,
+          canOpenPr: true,
+          missingWritePermissions: false,
+          error: null,
+        }}
+        onOpenFixPr={onOpenFixPr}
+        onSyncFixStatus={onSyncFixStatus}
+      />
+    );
+
+    expect(screen.getByTestId('secret-rotation-warning')).toBeInTheDocument();
+    expect(screen.getByTestId('fix-diff-preview')).toHaveTextContent('[REDACTED_SECRET]');
+    const openBtn = screen.getByTestId('confirm-open-fix-pr-btn');
+    expect(openBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('checkbox'));
+    expect(openBtn).not.toBeDisabled();
+    fireEvent.click(openBtn);
+    expect(onOpenFixPr).toHaveBeenCalledWith(suggestion);
+
+    // Opened PR status card renders GitHub link & refresh button cleanly
+    rerenderModal(
+      <FixSuggestionModal
+        isOpen={true}
+        onClose={() => {}}
+        fixModalState={{
+          isOpen: true,
+          status: 'ready',
+          suggestion: {
+            ...suggestion,
+            status: 'ci_passed',
+            prNumber: 77,
+            prUrl: 'https://github.com/acme/repo/pull/77',
+          },
+          canOpenPr: true,
+          missingWritePermissions: false,
+          error: null,
+        }}
+        onOpenFixPr={onOpenFixPr}
+        onSyncFixStatus={onSyncFixStatus}
+      />
+    );
+    expect(screen.getByTestId('fix-pr-status-card')).toHaveTextContent('Pull Request #77');
+    fireEvent.click(screen.getByRole('button', { name: /Refresh CI \/ Merge Status/i }));
+    expect(onSyncFixStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it('F: App aborts slow Fix API suggest/PR requests cleanly on repository switch, Reset, and overlapping requests', async () => {
+    const shaRepo1 = 'a'.repeat(40);
+    const shaRepo2 = 'b'.repeat(40);
+    const makeRes = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: {
+        get: (name) => (name?.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      text: () => Promise.resolve(typeof body === 'string' ? body : JSON.stringify(body)),
+      json: () => Promise.resolve(body),
+    });
+
+    let suggestCalls = 0;
+    let firstSuggestAbortSignal = null;
+    let resolveFirstSuggest;
+    let firstSuggestSettled = false;
+
+    let prCalls = 0;
+    let prAbortSignal = null;
+    let resolvePrOpen;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init = {}) => {
+      const target = typeof url === 'string' ? url : url.url;
+      if (target.startsWith('/api/auth/session')) {
+        return Promise.resolve(
+          makeRes(200, {
+            ok: true,
+            data: {
+              authenticated: true,
+              githubAppConfigured: true,
+              oauthWriteReady: true,
+              user: { id: 'u1', login: 'maintainer', aiCodeConsent: false, osvLookupConsent: true, deterministicOnly: false },
+              installations: [{ installationId: 99, accountLogin: 'acme', suspended: false, revoked: false, permissions: { contents: 'write', pull_requests: 'write' }, repositories: [{ owner: 'acme', name: 'fix-one' }, { owner: 'acme', name: 'fix-two' }] }],
+              installUrl: 'https://github.com/apps/repomedic',
+            },
+          })
+        );
+      }
+      if (target.startsWith('/api/repos/')) {
+        return Promise.resolve(makeRes(200, { ok: true, data: { snapshots: [], trends: [], latestDiff: null } }));
+      }
+      if (target.startsWith('/api/fixes/status')) {
+        return Promise.resolve(makeRes(200, { ok: true, data: { suggestions: [] } }));
+      }
+      if (target === '/api/fixes/suggest') {
+        suggestCalls += 1;
+        if (suggestCalls === 1 || suggestCalls === 3) {
+          firstSuggestAbortSignal = init?.signal || null;
+          return new Promise((resolve) => {
+            resolveFirstSuggest = resolve;
+          });
+        }
+        return Promise.resolve(
+          makeRes(200, {
+            ok: true,
+            data: {
+              canOpenPr: true,
+              missingWritePermissions: false,
+              suggestion: {
+                id: '22222222-2222-4222-8222-222222222222',
+                evidenceId: 'GHSA-fast::PyPI::requests@2.31.0',
+                findingKind: 'osv_upgrade',
+                evidenceLevel: 'VERIFIED',
+                targetBranch: 'main',
+                baseCommitSha: shaRepo1,
+                filePath: 'requirements.txt',
+                title: 'Fast fix suggestion',
+                rationale: 'Updated cleanly',
+                diffPatch: '--- a/requirements.txt\n+++ b/requirements.txt\n@@ -1,1 +1,1 @@\n-requests==2.31.0\n+requests==2.32.3',
+                metadata: {},
+                status: 'suggested',
+              },
+            },
+          })
+        );
+      }
+      if (target === '/api/fixes/pr') {
+        prCalls += 1;
+        prAbortSignal = init?.signal || null;
+        return new Promise((resolve) => {
+          resolvePrOpen = resolve;
+        });
+      }
+      if (target.startsWith('https://api.securityscorecards.dev/')) {
+        return Promise.resolve(makeRes(404, { message: 'Not Found' }));
+      }
+      if (target === 'https://api.osv.dev/v1/querybatch') {
+        return Promise.resolve(
+          makeRes(200, {
+            results: [{ vulns: [{ id: 'GHSA-slow' }] }, { vulns: [{ id: 'GHSA-fast' }] }],
+          })
+        );
+      }
+      if (target.startsWith('https://api.osv.dev/v1/vulns/GHSA-')) {
+        const id = target.endsWith('GHSA-slow') ? 'GHSA-slow' : 'GHSA-fast';
+        const pkg = id === 'GHSA-slow' ? 'flask' : 'requests';
+        return Promise.resolve(
+          makeRes(200, {
+            id,
+            summary: `${id} summary`,
+            affected: [
+              {
+                package: { ecosystem: 'PyPI', name: pkg },
+                ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '2.32.3' }] }],
+              },
+            ],
+          })
+        );
+      }
+      if (target.startsWith('https://raw.githubusercontent.com/')) {
+        return Promise.resolve(makeRes(200, 'flask==2.3.2\nrequests==2.31.0\n'));
+      }
+      if (target.endsWith('/languages')) return Promise.resolve(makeRes(200, { Python: 1000 }));
+      if (target.includes('/contributors')) return Promise.resolve(makeRes(200, [{ login: 'alice', contributions: 10 }]));
+      if (target.includes('/commits')) {
+        const isTwo = target.includes('fix-two');
+        return Promise.resolve(makeRes(200, [{ sha: isTwo ? shaRepo2 : shaRepo1, author: { login: 'alice' } }]));
+      }
+      if (target.endsWith('/stats/commit_activity')) return Promise.resolve(makeRes(200, []));
+      if (target.endsWith('/readme')) return Promise.resolve(makeRes(404, {}));
+      if (target.includes('/git/trees/')) {
+        return Promise.resolve(makeRes(200, { truncated: false, tree: [{ type: 'blob', path: 'requirements.txt', size: 60 }] }));
+      }
+      const isTwo = target.includes('/acme/fix-two');
+      return Promise.resolve(
+        makeRes(200, {
+          full_name: isTwo ? 'acme/fix-two' : 'acme/fix-one',
+          html_url: isTwo ? 'https://github.com/acme/fix-two' : 'https://github.com/acme/fix-one',
+          description: 'Repo',
+          stargazers_count: 5,
+          forks_count: 1,
+          open_issues_count: 0,
+          watchers_count: 5,
+          language: 'Python',
+          license: { spdx_id: 'MIT' },
+          private: false,
+          fork: false,
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2026-12-20T00:00:00Z',
+          pushed_at: '2026-12-20T00:00:00Z',
+          default_branch: 'main',
+          size: 100,
+          topics: [],
+          homepage: null,
+          owner: { login: 'acme', avatar_url: null, type: 'Organization' },
+        })
+      );
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/maintainer/i)).toBeInTheDocument();
+    });
+    const input = screen.getByPlaceholderText(/github\.com\/owner\/repository/i);
+    fireEvent.change(input, { target: { value: 'https://github.com/acme/fix-one' } });
+    fireEvent.submit(input.closest('form'));
+
+    const slowBtn = await screen.findByTestId('suggest-fix-dep-GHSA-slow-flask', {}, { timeout: 6000 });
+    const fastBtn = await screen.findByTestId('suggest-fix-dep-GHSA-fast-requests', {}, { timeout: 6000 });
+
+    // Start slow suggestion #1, then immediately start suggestion #2 -> aborts #1 and ignores slow late error
+    fireEvent.click(slowBtn);
+    await waitFor(() => expect(suggestCalls).toBe(1));
+    expect(firstSuggestAbortSignal).not.toBeNull();
+    expect(firstSuggestAbortSignal.aborted).toBe(false);
+
+    fireEvent.click(fastBtn);
+    expect(firstSuggestAbortSignal.aborted).toBe(true);
+
+    await waitFor(() => {
+      expect(screen.getByText('Fast fix suggestion')).toBeInTheDocument();
+    });
+
+    // Resolve #1 late with an error payload — must NOT overwrite modal with stale error or content
+    await act(async () => {
+      if (!firstSuggestSettled && resolveFirstSuggest) {
+        firstSuggestSettled = true;
+        resolveFirstSuggest(makeRes(500, { ok: false, error: { message: 'STALE_SLOW_ERROR' } }));
+      }
+    });
+    expect(screen.getByText('Fast fix suggestion')).toBeInTheDocument();
+    expect(screen.queryByText('STALE_SLOW_ERROR')).not.toBeInTheDocument();
+
+    // Start PR creation (with explicit confirmation), then Reset during in-flight PR -> aborts PR request & ignores late response
+    const prConfirmCheck = screen.getByRole('checkbox');
+    fireEvent.click(prConfirmCheck);
+    fireEvent.click(screen.getByTestId('confirm-open-fix-pr-btn'));
+    await waitFor(() => expect(prCalls).toBe(1));
+    expect(prAbortSignal).not.toBeNull();
+    expect(prAbortSignal.aborted).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+    expect(prAbortSignal.aborted).toBe(true);
+    expect(screen.queryByText('Fast fix suggestion')).not.toBeInTheDocument();
+
+    await act(async () => {
+      if (resolvePrOpen) {
+        resolvePrOpen(makeRes(500, { ok: false, error: { message: 'STALE_PR_ERROR' } }));
+      }
+    });
+    expect(screen.queryByText('STALE_PR_ERROR')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('fix-suggestion-modal')).not.toBeInTheDocument();
+
+    // Analyze fix-two, start suggest, then switch repos (via Reset + new Analyze) while suggest is pending
+    const input2 = await screen.findByPlaceholderText(/github\.com\/owner\/repository/i, {}, { timeout: 3000 });
+    fireEvent.change(input2, { target: { value: 'https://github.com/acme/fix-two' } });
+    fireEvent.submit(input2.closest('form'));
+    const slowBtn2 = await screen.findByTestId('suggest-fix-dep-GHSA-slow-flask', {}, { timeout: 6000 });
+    firstSuggestSettled = false;
+    fireEvent.click(slowBtn2);
+    await waitFor(() => expect(suggestCalls).toBe(3));
+    const repo2SuggestAbort = firstSuggestAbortSignal;
+    expect(repo2SuggestAbort.aborted).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: /New Analysis/i }));
+    expect(repo2SuggestAbort.aborted).toBe(true);
+    await act(async () => {
+      if (!firstSuggestSettled && resolveFirstSuggest) {
+        firstSuggestSettled = true;
+        resolveFirstSuggest(makeRes(500, { ok: false, error: { message: 'STALE_REPO2_ERROR' } }));
+      }
+    });
+    expect(screen.queryByText('STALE_REPO2_ERROR')).not.toBeInTheDocument();
+  }, 15000);
 });

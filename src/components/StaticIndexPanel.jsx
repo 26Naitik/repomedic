@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronUp,
   Sparkles,
+  GitPullRequest,
 } from "lucide-react";
 
 const SEVERITY_COLORS = {
@@ -42,11 +43,14 @@ export default function StaticIndexPanel({
   isPrivate = false,
   allowServerAccess = undefined,
   allowAiTriage = undefined,
+  canSuggestFixes = false,
   staticCodeIndex = null,
   indexState = { status: "idle", error: null },
   onRunStaticIndex = null,
   triageByEvidenceId = {},
   onTriageFinding = null,
+  fixByEvidenceId = {},
+  onSuggestSecretFix = null,
 }) {
   const canRunStatic = typeof allowServerAccess === "boolean" ? allowServerAccess : !isPrivate;
   const canRunAiTriage = typeof allowAiTriage === "boolean" ? allowAiTriage : canRunStatic;
@@ -378,6 +382,34 @@ export default function StaticIndexPanel({
                             )}
                           </button>
                         )}
+                        {canSuggestFixes &&
+                          f.source === "secret_scan" &&
+                          /\.(?:js|jsx|mjs|cjs|ts|tsx|mts|cts|py)$/i.test(f.filePath || "") &&
+                          typeof onSuggestSecretFix === "function" && (
+                            <button
+                              type="button"
+                              data-testid={`suggest-fix-sec-${f.id}`}
+                              onClick={() => onSuggestSecretFix(f)}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 5,
+                                padding: "3px 10px",
+                                borderRadius: 999,
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                                border: "1px solid rgba(130, 117, 143, 0.48)",
+                                background: "rgba(130, 117, 143, 0.18)",
+                                color: "#E9E3F0",
+                              }}
+                            >
+                              <GitPullRequest size={11} />
+                              {fixByEvidenceId?.[f.id]?.prNumber
+                                ? `PR #${fixByEvidenceId[f.id].prNumber} (${fixByEvidenceId[f.id].status})`
+                                : "Remediate Secret"}
+                            </button>
+                          )}
                       </div>
                       <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 4 }}>{f.title}</div>
                       {f.maskedSnippet && (

@@ -418,8 +418,157 @@ export function createWebhooksHandler(deps: WebhooksHandlerDeps = {}) {
         });
       }
 
-      // Handle pull_request opened / synchronize / reopened events
+      // Handle pull_request closed -> M7.3 Fix PR merge / close tracking
       const prAction = String(payload.action || "").toLowerCase();
+      if (eventType === "pull_request" && prAction === "closed") {
+        const repoPayload = payload.repository || {};
+        const fullName = typeof repoPayload.full_name === "string" ? repoPayload.full_name : "";
+        const parts = fullName.split("/");
+        const owner = (repoPayload.owner?.login || parts[0] || "").trim().toLowerCase();
+        const name = (repoPayload.name || parts[1] || "").trim().toLowerCase();
+        const pr = payload.pull_request || {};
+        const prNumber = typeof pr.number === "number" ? pr.number : Number(payload.number);
+        const headBranch = typeof pr.head?.ref === "string" ? pr.head.ref : null;
+        const headSha = typeof pr.head?.sha === "string" ? pr.head.sha : null;
+        const merged = Boolean(pr.merged);
+        const eventTsStr = merged ? pr.merged_at || pr.closed_at : pr.closed_at;
+        const parsedTs = typeof eventTsStr === "string" ? Date.parse(eventTsStr) : NaN;
+        const eventAtMs = Number.isFinite(parsedTs) ? parsedTs : nowMs;
+
+        if (!owner || !name || !Number.isFinite(prNumber)) {
+          await store.updateWebhookDeliveryStatus(deliveryId, "ignored");
+          return sendApiJson(res, 202, {
+            ok: true,
+            requestId,
+            data: { accepted: true, ignored: true, reason: "incomplete_pr_closed_payload" },
+          });
+        }
+
+        const repoRecord = await store.upsertRepository({
+          githubRepoId: typeof repoPayload.id === "number" ? repoPayload.id : null,
+          owner,
+          name,
+          isPrivate: Boolean(repoPayload.private),
+          defaultBranch:
+            typeof repoPayload.default_branch === "string" ? repoPayload.default_branch : null,
+        });
+        const updatedFixes = await store.updateFixOutcomeFromWebhook({
+          repositoryId: repoRecord.id,
+          prNumber,
+          headBranch,
+          headSha,
+          outcome: merged ? "merged" : "closed_unmerged",
+          eventAtMs,
+        });
+        await store.updateWebhookDeliveryStatus(deliveryId, "processed");
+        return sendApiJson(res, 202, {
+          ok: true,
+          requestId,
+          data: {
+            accepted: true,
+            duplicate: false,
+            deliveryId,
+            eventType,
+            action: "closed",
+            updatedFixes,
+          },
+        });
+      }
+
+      // Handle external CI completion (check_run / check_suite completed; exclude RepoMedic's own Check Run)
+      const rawAction = String(payload.action || "").toLowerCase();
+      if ((eventType === "check_run" || eventType === "check_suite") && rawAction === "completed") {
+        const repoPayload = payload.repository || {};
+        const fullName = typeof repoPayload.full_name === "string" ? repoPayload.full_name : "";
+        const parts = fullName.split("/");
+        const owner = (repoPayload.owner?.login || parts[0] || "").trim().toLowerCase();
+        const name = (repoPayload.name || parts[1] || "").trim().toLowerCase();
+
+        const checkObj = eventType === "check_run" ? payload.check_run || {} : payload.check_suite || {};
+        const selfAppId = Number(env.GITHUB_APP_ID || 0);
+        const eventAppId = typeof checkObj?.app?.id === "number" ? checkObj.app.id : null;
+        if (
+          (eventType === "check_run" && checkObj.name === "RepoMedic PR Review") ||
+          (selfAppId > 0 && eventAppId === selfAppId)
+        ) {
+          await store.updateWebhookDeliveryStatus(deliveryId, "ignored");
+          return sendApiJson(res, 202, {
+            ok: true,
+            requestId,
+            data: {
+              accepted: true,
+              ignored: true,
+              deliveryId,
+              reason: "self_check_run_ignored",
+            },
+          });
+        }
+
+        const headSha = typeof checkObj.head_sha === "string" ? checkObj.head_sha.trim() : "";
+        const conclusion = typeof checkObj.conclusion === "string" ? checkObj.conclusion.trim().toLowerCase() : "";
+        const outcome: "ci_passed" | "ci_failed" | null =
+          conclusion === "success" || conclusion === "neutral"
+            ? "ci_passed"
+            : ["failure", "timed_out", "action_required", "cancelled", "stale"].includes(conclusion)
+              ? "ci_failed"
+              : null;
+
+        if (!owner || !name || !headSha || !outcome) {
+          await store.updateWebhookDeliveryStatus(deliveryId, "ignored");
+          return sendApiJson(res, 202, {
+            ok: true,
+            requestId,
+            data: { accepted: true, ignored: true, reason: "unsupported_ci_conclusion" },
+          });
+        }
+
+        const completedStr = checkObj.completed_at || checkObj.updated_at;
+        const parsedTs = typeof completedStr === "string" ? Date.parse(completedStr) : NaN;
+        const eventAtMs = Number.isFinite(parsedTs) ? parsedTs : nowMs;
+        const linkedPr =
+          Array.isArray(checkObj.pull_requests) && checkObj.pull_requests.length > 0
+            ? checkObj.pull_requests[0]
+            : null;
+        const linkedPrNumber =
+          typeof linkedPr?.number === "number" && Number.isFinite(linkedPr.number)
+            ? linkedPr.number
+            : null;
+        const linkedHeadBranch =
+          typeof linkedPr?.head?.ref === "string" ? linkedPr.head.ref : null;
+
+        const repoRecord = await store.upsertRepository({
+          githubRepoId: typeof repoPayload.id === "number" ? repoPayload.id : null,
+          owner,
+          name,
+          isPrivate: Boolean(repoPayload.private),
+          defaultBranch:
+            typeof repoPayload.default_branch === "string" ? repoPayload.default_branch : null,
+        });
+        const updatedFixes = await store.updateFixOutcomeFromWebhook({
+          repositoryId: repoRecord.id,
+          prNumber: linkedPrNumber,
+          headBranch: linkedHeadBranch,
+          headSha,
+          outcome,
+          ciConclusion: conclusion,
+          isCompleteReevaluation: false,
+          eventAtMs,
+        });
+        await store.updateWebhookDeliveryStatus(deliveryId, "processed");
+        return sendApiJson(res, 202, {
+          ok: true,
+          requestId,
+          data: {
+            accepted: true,
+            duplicate: false,
+            deliveryId,
+            eventType,
+            updatedFixes,
+          },
+        });
+      }
+
+      // Handle pull_request opened / synchronize / reopened events
       if (
         eventType === "pull_request" &&
         (prAction === "opened" || prAction === "synchronize" || prAction === "reopened")
@@ -473,6 +622,21 @@ export function createWebhooksHandler(deps: WebhooksHandlerDeps = {}) {
           defaultBranch:
             typeof repoPayload.default_branch === "string" ? repoPayload.default_branch : null,
         });
+
+        // Reset tracked fix PR CI outcome when a new commit headSha is pushed onto the PR
+        if (prAction === "synchronize" || prAction === "reopened") {
+          const updatedAtStr = pr.updated_at;
+          const parsedSyncTs = typeof updatedAtStr === "string" ? Date.parse(updatedAtStr) : NaN;
+          await store.updateFixOutcomeFromWebhook({
+            repositoryId: repoRecord.id,
+            prNumber,
+            headBranch: typeof pr.head?.ref === "string" ? pr.head.ref : null,
+            headSha,
+            outcome: "ci_pending",
+            ciConclusion: null,
+            eventAtMs: Number.isFinite(parsedSyncTs) ? parsedSyncTs : nowMs,
+          });
+        }
 
         const enqueued = await store.enqueueAnalysisJob({
           deliveryId,

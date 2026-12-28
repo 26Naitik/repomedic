@@ -30,6 +30,13 @@ import { IndexApiError, requestStaticCodeIndex } from "./services/indexApi";
 import { AskApiError, requestAskRepoMedic } from "./services/askApi";
 import { TriageApiError, requestFindingTriage } from "./services/triageApi";
 import {
+  FixApiError,
+  fetchFixStatus,
+  requestFixSuggestion,
+  requestOpenFixPr,
+  syncFixStatus,
+} from "./services/fixApi";
+import {
   deleteAccountData,
   deleteServerRepoHistory,
   fetchAuthSession,
@@ -41,6 +48,7 @@ import {
 
 const Dashboard = lazy(() => import("./components/Dashboard"));
 const AuthConsentModal = lazy(() => import("./components/AuthConsentModal"));
+const FixSuggestionModal = lazy(() => import("./components/FixSuggestionModal"));
 
 // App state machine: "idle" | "loading" | "results" | "error"
 function formatRetryTiming(rateLimit) {
@@ -119,6 +127,16 @@ export default function App() {
     data: null,
     error: null,
   });
+  const [fixByEvidenceId, setFixByEvidenceId] = useState({});
+  const [fixModalState, setFixModalState] = useState({
+    isOpen: false,
+    status: "idle",
+    suggestion: null,
+    canOpenPr: false,
+    missingWritePermissions: false,
+    installUrl: null,
+    error: null,
+  });
   const scanGenerationRef = useRef(0);
   const activeScanIdRef = useRef(null);
   const historyQueueRef = useRef(Promise.resolve());
@@ -132,6 +150,9 @@ export default function App() {
   const staticIndexAbortRef = useRef(null);
   const askAbortRef = useRef(null);
   const triageAbortMapRef = useRef(new Map());
+  const fixSuggestAbortRef = useRef(null);
+  const fixPrAbortRef = useRef(null);
+  const fixStatusAbortRef = useRef(null);
   const rawDataRef = useRef(null);
 
   useEffect(() => {
@@ -161,6 +182,9 @@ export default function App() {
       explainAbortRef.current?.abort();
       staticIndexAbortRef.current?.abort();
       askAbortRef.current?.abort();
+      fixSuggestAbortRef.current?.abort();
+      fixPrAbortRef.current?.abort();
+      fixStatusAbortRef.current?.abort();
       for (const ctrl of triageAborts.values()) {
         ctrl.abort();
       }
@@ -432,24 +456,58 @@ export default function App() {
   }
 
   async function handleLogoutAuth() {
+    fixSuggestAbortRef.current?.abort();
+    fixSuggestAbortRef.current = null;
+    fixPrAbortRef.current?.abort();
+    fixPrAbortRef.current = null;
+    fixStatusAbortRef.current?.abort();
+    fixStatusAbortRef.current = null;
     await logoutAuthSession();
     setAuthState((prev) => ({
       ...prev,
       authenticated: false,
+      oauthWriteReady: false,
       user: null,
       installations: [],
     }));
+    setFixByEvidenceId({});
+    setFixModalState({
+      isOpen: false,
+      status: "idle",
+      suggestion: null,
+      canOpenPr: false,
+      missingWritePermissions: false,
+      installUrl: null,
+      error: null,
+    });
     setServerHistoryState({ status: "idle", data: null, error: null });
   }
 
   async function handleDeleteAccount() {
+    fixSuggestAbortRef.current?.abort();
+    fixSuggestAbortRef.current = null;
+    fixPrAbortRef.current?.abort();
+    fixPrAbortRef.current = null;
+    fixStatusAbortRef.current?.abort();
+    fixStatusAbortRef.current = null;
     await deleteAccountData();
     setAuthState((prev) => ({
       ...prev,
       authenticated: false,
+      oauthWriteReady: false,
       user: null,
       installations: [],
     }));
+    setFixByEvidenceId({});
+    setFixModalState({
+      isOpen: false,
+      status: "idle",
+      suggestion: null,
+      canOpenPr: false,
+      missingWritePermissions: false,
+      installUrl: null,
+      error: null,
+    });
     setServerHistoryState({ status: "idle", data: null, error: null });
     if (rawDataRef.current?.isPrivate) {
       handleReset();
@@ -485,6 +543,12 @@ export default function App() {
     explainAbortRef.current?.abort();
     staticIndexAbortRef.current?.abort();
     askAbortRef.current?.abort();
+    fixSuggestAbortRef.current?.abort();
+    fixSuggestAbortRef.current = null;
+    fixPrAbortRef.current?.abort();
+    fixPrAbortRef.current = null;
+    fixStatusAbortRef.current?.abort();
+    fixStatusAbortRef.current = null;
     for (const ctrl of triageAbortMapRef.current.values()) {
       ctrl.abort();
     }
@@ -520,6 +584,16 @@ export default function App() {
       error: null,
     });
     setTriageByEvidenceId({});
+    setFixByEvidenceId({});
+    setFixModalState({
+      isOpen: false,
+      status: "idle",
+      suggestion: null,
+      canOpenPr: false,
+      missingWritePermissions: false,
+      installUrl: null,
+      error: null,
+    });
     setServerHistoryState({ status: "idle", data: null, error: null });
     rawDataRef.current = null;
     setRawData(null);
@@ -591,6 +665,25 @@ export default function App() {
       queueHistoryUpsert(result, initialRaw, generation, scanId);
       if (authState.authenticated) {
         void refreshServerHistory(parsed.owner, parsed.repo, generation);
+        const fixStatusController =
+          typeof AbortController !== "undefined" ? new AbortController() : null;
+        fixStatusAbortRef.current = fixStatusController;
+        void fetchFixStatus(url, { signal: fixStatusController?.signal || null })
+          .then((res) => {
+            if (
+              fixStatusController?.signal?.aborted ||
+              fixStatusAbortRef.current !== fixStatusController ||
+              generation !== scanGenerationRef.current
+            ) {
+              return;
+            }
+            const nextMap = {};
+            for (const item of res?.suggestions || []) {
+              if (item?.evidenceId && !nextMap[item.evidenceId]) nextMap[item.evidenceId] = item;
+            }
+            setFixByEvidenceId(nextMap);
+          })
+          .catch(() => {});
       }
 
       if (hasScannableDeps) {
@@ -1230,6 +1323,297 @@ export default function App() {
     }
   }
 
+  async function handleSuggestDependencyFix(vuln) {
+    const snapshot = rawDataRef.current || rawData;
+    const targetUrl = snapshot?.repoUrl || repoUrl;
+    const sourceFile = Array.isArray(vuln?.sourceFiles) ? vuln.sourceFiles[0] : null;
+    if (!targetUrl || !sourceFile || !vuln?.id || !vuln?.package) return;
+
+    const evidenceId = `${vuln.id}::${vuln.ecosystem || "PyPI"}::${vuln.package}@${vuln.installedVersion || ""}`;
+    const existing = fixByEvidenceId[evidenceId];
+    if (existing?.prNumber) {
+      setFixModalState({
+        isOpen: true,
+        status: "ready",
+        suggestion: existing,
+        canOpenPr: true,
+        missingWritePermissions: false,
+        installUrl: null,
+        error: null,
+      });
+      return;
+    }
+
+    fixSuggestAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    fixSuggestAbortRef.current = controller;
+    const generation = scanGenerationRef.current;
+
+    setFixModalState({
+      isOpen: true,
+      status: "loading_suggest",
+      suggestion: null,
+      canOpenPr: false,
+      missingWritePermissions: false,
+      installUrl: null,
+      error: null,
+    });
+
+    try {
+      const res = await requestFixSuggestion(
+        {
+          repoUrl: targetUrl,
+          findingKind: "osv_upgrade",
+          evidenceId,
+          filePath: sourceFile,
+          advisoryId: vuln.id,
+          ecosystem: vuln.ecosystem,
+          packageName: vuln.package,
+          baseCommitSha: snapshot?.lastCommitSha || undefined,
+        },
+        { signal: controller?.signal || null }
+      );
+      if (
+        controller?.signal?.aborted ||
+        fixSuggestAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      setFixByEvidenceId((prev) => ({ ...prev, [res.suggestion.evidenceId]: res.suggestion }));
+      setFixModalState({
+        isOpen: true,
+        status: "ready",
+        suggestion: res.suggestion,
+        canOpenPr: res.canOpenPr,
+        missingWritePermissions: res.missingWritePermissions,
+        installUrl: res.installUrl || null,
+        error: null,
+      });
+    } catch (err) {
+      if (
+        err?.name === "AbortError" ||
+        controller?.signal?.aborted ||
+        fixSuggestAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      setFixModalState({
+        isOpen: true,
+        status: "error",
+        suggestion: null,
+        canOpenPr: false,
+        missingWritePermissions: false,
+        installUrl: null,
+        error: err instanceof FixApiError ? err.message : "Unable to generate dependency upgrade fix.",
+      });
+    } finally {
+      if (fixSuggestAbortRef.current === controller) {
+        fixSuggestAbortRef.current = null;
+      }
+    }
+  }
+
+  async function handleSuggestSecretFix(finding) {
+    const snapshot = rawDataRef.current || rawData;
+    const targetUrl = snapshot?.repoUrl || repoUrl;
+    if (!targetUrl || !finding?.id || !finding?.filePath) return;
+
+    const existing = fixByEvidenceId[finding.id];
+    if (existing?.prNumber) {
+      setFixModalState({
+        isOpen: true,
+        status: "ready",
+        suggestion: existing,
+        canOpenPr: true,
+        missingWritePermissions: false,
+        installUrl: null,
+        error: null,
+      });
+      return;
+    }
+
+    fixSuggestAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    fixSuggestAbortRef.current = controller;
+    const generation = scanGenerationRef.current;
+
+    setFixModalState({
+      isOpen: true,
+      status: "loading_suggest",
+      suggestion: null,
+      canOpenPr: false,
+      missingWritePermissions: false,
+      installUrl: null,
+      error: null,
+    });
+
+    try {
+      const res = await requestFixSuggestion(
+        {
+          repoUrl: targetUrl,
+          findingKind: "secret_env_extract",
+          evidenceId: finding.id,
+          filePath: finding.filePath,
+          ruleId: finding.ruleId,
+          startLine: finding.startLine,
+          endLine: finding.endLine,
+          baseCommitSha:
+            snapshot?.staticCodeIndex?.resolvedCommitSha || snapshot?.lastCommitSha || undefined,
+        },
+        { signal: controller?.signal || null }
+      );
+      if (
+        controller?.signal?.aborted ||
+        fixSuggestAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      setFixByEvidenceId((prev) => ({ ...prev, [res.suggestion.evidenceId]: res.suggestion }));
+      setFixModalState({
+        isOpen: true,
+        status: "ready",
+        suggestion: res.suggestion,
+        canOpenPr: res.canOpenPr,
+        missingWritePermissions: res.missingWritePermissions,
+        installUrl: res.installUrl || null,
+        error: null,
+      });
+    } catch (err) {
+      if (
+        err?.name === "AbortError" ||
+        controller?.signal?.aborted ||
+        fixSuggestAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      setFixModalState({
+        isOpen: true,
+        status: "error",
+        suggestion: null,
+        canOpenPr: false,
+        missingWritePermissions: false,
+        installUrl: null,
+        error: err instanceof FixApiError ? err.message : "Unable to generate secret remediation diff.",
+      });
+    } finally {
+      if (fixSuggestAbortRef.current === controller) {
+        fixSuggestAbortRef.current = null;
+      }
+    }
+  }
+
+  async function handleOpenFixPr(suggestion) {
+    if (!suggestion?.id) return;
+    fixPrAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    fixPrAbortRef.current = controller;
+    const generation = scanGenerationRef.current;
+
+    setFixModalState((prev) => ({ ...prev, status: "opening_pr", error: null }));
+    try {
+      const res = await requestOpenFixPr(
+        {
+          suggestionId: suggestion.id,
+          confirmCreatePr: true,
+          expectedBaseSha: suggestion.baseCommitSha,
+        },
+        { signal: controller?.signal || null }
+      );
+      if (
+        controller?.signal?.aborted ||
+        fixPrAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      setFixByEvidenceId((prev) => ({ ...prev, [res.suggestion.evidenceId]: res.suggestion }));
+      setFixModalState((prev) => ({
+        ...prev,
+        status: "ready",
+        suggestion: res.suggestion,
+        error: null,
+      }));
+    } catch (err) {
+      if (
+        err?.name === "AbortError" ||
+        controller?.signal?.aborted ||
+        fixPrAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      setFixModalState((prev) => ({
+        ...prev,
+        status: "error",
+        error: err instanceof FixApiError ? err.message : "Unable to open fix Pull Request.",
+      }));
+    } finally {
+      if (fixPrAbortRef.current === controller) {
+        fixPrAbortRef.current = null;
+      }
+    }
+  }
+
+  async function handleSyncFixStatus(suggestion) {
+    const snapshot = rawDataRef.current || rawData;
+    const targetUrl = snapshot?.repoUrl || repoUrl;
+    if (!targetUrl) return;
+    fixStatusAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    fixStatusAbortRef.current = controller;
+    const generation = scanGenerationRef.current;
+
+    setFixModalState((prev) => ({ ...prev, status: "syncing", error: null }));
+    try {
+      const res = await syncFixStatus(
+        { repoUrl: targetUrl, suggestionId: suggestion?.id },
+        { signal: controller?.signal || null }
+      );
+      if (
+        controller?.signal?.aborted ||
+        fixStatusAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      const nextMap = {};
+      for (const item of res.suggestions || []) {
+        if (!nextMap[item.evidenceId]) nextMap[item.evidenceId] = item;
+      }
+      setFixByEvidenceId((prev) => ({ ...prev, ...nextMap }));
+      const matched =
+        (res.suggestions || []).find((s) => s.id === suggestion?.id) || suggestion;
+      setFixModalState((prev) => ({
+        ...prev,
+        status: "ready",
+        suggestion: matched,
+        error: null,
+      }));
+    } catch (err) {
+      if (
+        err?.name === "AbortError" ||
+        controller?.signal?.aborted ||
+        fixStatusAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      setFixModalState((prev) => ({
+        ...prev,
+        status: "error",
+        error: err instanceof FixApiError ? err.message : "Unable to refresh PR/CI status.",
+      }));
+    } finally {
+      if (fixStatusAbortRef.current === controller) {
+        fixStatusAbortRef.current = null;
+      }
+    }
+  }
+
   function handleReset() {
     analyzeAbortRef.current?.abort();
     commitRetryAbortRef.current?.abort();
@@ -1240,6 +1624,12 @@ export default function App() {
     explainAbortRef.current?.abort();
     staticIndexAbortRef.current?.abort();
     askAbortRef.current?.abort();
+    fixSuggestAbortRef.current?.abort();
+    fixSuggestAbortRef.current = null;
+    fixPrAbortRef.current?.abort();
+    fixPrAbortRef.current = null;
+    fixStatusAbortRef.current?.abort();
+    fixStatusAbortRef.current = null;
     for (const ctrl of triageAbortMapRef.current.values()) {
       ctrl.abort();
     }
@@ -1263,6 +1653,16 @@ export default function App() {
       error: null,
     });
     setTriageByEvidenceId({});
+    setFixByEvidenceId({});
+    setFixModalState({
+      isOpen: false,
+      status: "idle",
+      suggestion: null,
+      canOpenPr: false,
+      missingWritePermissions: false,
+      installUrl: null,
+      error: null,
+    });
     setServerHistoryState({ status: "idle", data: null, error: null });
     rawDataRef.current = null;
     setState("idle");
@@ -1303,6 +1703,18 @@ export default function App() {
               onLogout={handleLogoutAuth}
               onDeleteAccount={handleDeleteAccount}
               onSelectPrivateRepo={(privateUrl) => handleAnalyze(privateUrl)}
+            />
+          </Suspense>
+        )}
+
+        {fixModalState.isOpen && (
+          <Suspense fallback={null}>
+            <FixSuggestionModal
+              isOpen={fixModalState.isOpen}
+              onClose={() => setFixModalState((prev) => ({ ...prev, isOpen: false }))}
+              fixModalState={fixModalState}
+              onOpenFixPr={handleOpenFixPr}
+              onSyncFixStatus={handleSyncFixStatus}
             />
           </Suspense>
         )}
@@ -1373,6 +1785,9 @@ export default function App() {
                     )
                   }
                     onDeleteServerHistory={handleDeleteServerHistory}
+                    fixByEvidenceId={fixByEvidenceId}
+                    onSuggestDependencyFix={handleSuggestDependencyFix}
+                    onSuggestSecretFix={handleSuggestSecretFix}
                   />
                 </Suspense>
               </motion.div>

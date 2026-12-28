@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Loader2,
   RefreshCw,
+  GitPullRequest,
 } from "lucide-react";
 
 const SEVERITY_MAP = {
@@ -49,6 +50,9 @@ export default function SecurityPanel({
   vulnerabilityScan = null,
   dependencyInventory = null,
   onRetryScan = null,
+  canSuggestFixes = false,
+  fixByEvidenceId = {},
+  onSuggestDependencyFix = null,
 }) {
   const [showAll, setShowAll] = useState(false);
 
@@ -519,6 +523,36 @@ export default function SecurityPanel({
                       {vuln.detailStatus === "partial_detail_unavailable" && (
                         <span style={{ color: "var(--neon-orange)" }}>· Partial details</span>
                       )}
+
+                      {canSuggestFixes &&
+                        fixedList.length > 0 &&
+                        (vuln.ecosystem === "PyPI" || vuln.ecosystem === "npm") &&
+                        typeof onSuggestDependencyFix === "function" && (
+                          <button
+                            type="button"
+                            data-testid={`suggest-fix-dep-${vuln.id}-${vuln.package}`}
+                            onClick={() => onSuggestDependencyFix(vuln)}
+                            style={{
+                              marginLeft: "auto",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              padding: "3px 10px",
+                              borderRadius: 999,
+                              fontSize: 11,
+                              fontWeight: 600,
+                              cursor: "pointer",
+                              border: "1px solid rgba(231, 200, 75, 0.42)",
+                              background: "rgba(231, 200, 75, 0.12)",
+                              color: "#E7C84B",
+                            }}
+                          >
+                            <GitPullRequest size={11} />
+                            {fixByEvidenceId?.[`${vuln.id}::${vuln.ecosystem}::${vuln.package}@${vuln.installedVersion}`]?.prNumber
+                              ? `PR #${fixByEvidenceId[`${vuln.id}::${vuln.ecosystem}::${vuln.package}@${vuln.installedVersion}`].prNumber} (${fixByEvidenceId[`${vuln.id}::${vuln.ecosystem}::${vuln.package}@${vuln.installedVersion}`].status})`
+                              : "Suggest Fix PR"}
+                          </button>
+                        )}
                     </div>
                   </div>
                 </motion.div>
