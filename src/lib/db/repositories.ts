@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 
 export const DEFAULT_PR_CLAIM_LEASE_MS = 75_000;
 export const MIN_PR_CLAIM_LEASE_MS = 60_000;
@@ -34,7 +34,22 @@ export const RETENTION_POLICY = {
   maxSnapshotsPerRepo: 50,
   historyRetentionDays: 90,
   chatRetentionDays: 30,
+  webhookDeliveryRetentionDays: 30,
+  analysisJobRetentionDays: 30,
+  llmUsageRetentionDays: 90,
+  defaultBatchLimit: 200,
+  maxBatchLimit: 200,
 };
+
+export function normalizeRetentionBatchLimit(batchLimit?: number): number {
+  if (typeof batchLimit !== "number" || !Number.isFinite(batchLimit)) {
+    return RETENTION_POLICY.defaultBatchLimit;
+  }
+  return Math.max(
+    1,
+    Math.min(RETENTION_POLICY.maxBatchLimit, Math.trunc(batchLimit))
+  );
+}
 
 export interface WebhookDeliveryRecord {
   deliveryId: string;
@@ -466,7 +481,13 @@ export interface Phase4Store {
   pruneExpiredRetentionData(
     nowMs?: number,
     batchLimit?: number
-  ): Promise<{ deletedRunsCount: number; deletedChatSessionsCount: number }>;
+  ): Promise<{
+    deletedRunsCount: number;
+    deletedChatSessionsCount: number;
+    deletedWebhookDeliveriesCount?: number;
+    deletedAnalysisJobsCount?: number;
+    deletedLlmUsageCount?: number;
+  }>;
 
   // Phase 6 — Webhooks, Durable Jobs, Badges & Automation Policy
   recordWebhookDeliveryIfNew(input: {
@@ -1628,10 +1649,18 @@ export function createDrizzlePhase4Store(db: DrizzleDb): Phase4Store {
       return { deletedRunsCount: deletedRuns.length };
     },
 
-    async pruneExpiredRetentionData(nowMs = Date.now(), batchLimit = 200) {
-      const cap = Math.max(1, Math.min(500, batchLimit));
+    async pruneExpiredRetentionData(
+      nowMs = Date.now(),
+      batchLimit = RETENTION_POLICY.defaultBatchLimit
+    ) {
+      const cap = normalizeRetentionBatchLimit(batchLimit);
       const chatCutoff = new Date(nowMs - RETENTION_POLICY.chatRetentionDays * 86_400_000);
       const runCutoff = new Date(nowMs - RETENTION_POLICY.historyRetentionDays * 86_400_000);
+      const jobCutoff = new Date(nowMs - RETENTION_POLICY.analysisJobRetentionDays * 86_400_000);
+      const webhookCutoff = new Date(
+        nowMs - RETENTION_POLICY.webhookDeliveryRetentionDays * 86_400_000
+      );
+      const usageCutoff = new Date(nowMs - RETENTION_POLICY.llmUsageRetentionDays * 86_400_000);
 
       const expiredChats = await db
         .select({ id: chatSessions.id })
@@ -1663,7 +1692,85 @@ export function createDrizzlePhase4Store(db: DrizzleDb): Phase4Store {
         deletedRunsCount = res.length;
       }
 
-      return { deletedRunsCount, deletedChatSessionsCount };
+      const expiredJobs = await db
+        .select({ id: analysisJobs.id })
+        .from(analysisJobs)
+        .where(
+          and(
+            inArray(analysisJobs.status, ["completed", "failed", "superseded"]),
+            lt(analysisJobs.createdAt, jobCutoff),
+            or(isNull(analysisJobs.completedAt), lt(analysisJobs.completedAt, jobCutoff))
+          )
+        )
+        .limit(cap);
+
+      let deletedAnalysisJobsCount = 0;
+      if (expiredJobs.length > 0) {
+        const res = await db
+          .delete(analysisJobs)
+          .where(inArray(analysisJobs.id, expiredJobs.map((j) => j.id)))
+          .returning({ id: analysisJobs.id });
+        deletedAnalysisJobsCount = res.length;
+      }
+
+      const expiredDeliveries = await db
+        .select({ deliveryId: webhookDeliveries.deliveryId })
+        .from(webhookDeliveries)
+        .where(
+          and(
+            inArray(webhookDeliveries.status, ["processed", "ignored", "failed"]),
+            lt(webhookDeliveries.receivedAt, webhookCutoff),
+            notExists(
+              db
+                .select({ id: analysisJobs.id })
+                .from(analysisJobs)
+                .where(
+                  and(
+                    eq(analysisJobs.deliveryId, webhookDeliveries.deliveryId),
+                    inArray(analysisJobs.status, ["queued", "running"])
+                  )
+                )
+            )
+          )
+        )
+        .limit(cap);
+
+      let deletedWebhookDeliveriesCount = 0;
+      if (expiredDeliveries.length > 0) {
+        const res = await db
+          .delete(webhookDeliveries)
+          .where(
+            inArray(
+              webhookDeliveries.deliveryId,
+              expiredDeliveries.map((d) => d.deliveryId)
+            )
+          )
+          .returning({ deliveryId: webhookDeliveries.deliveryId });
+        deletedWebhookDeliveriesCount = res.length;
+      }
+
+      const expiredUsage = await db
+        .select({ id: llmUsage.id })
+        .from(llmUsage)
+        .where(lt(llmUsage.createdAt, usageCutoff))
+        .limit(cap);
+
+      let deletedLlmUsageCount = 0;
+      if (expiredUsage.length > 0) {
+        const res = await db
+          .delete(llmUsage)
+          .where(inArray(llmUsage.id, expiredUsage.map((u) => u.id)))
+          .returning({ id: llmUsage.id });
+        deletedLlmUsageCount = res.length;
+      }
+
+      return {
+        deletedRunsCount,
+        deletedChatSessionsCount,
+        deletedWebhookDeliveriesCount,
+        deletedAnalysisJobsCount,
+        deletedLlmUsageCount,
+      };
     },
 
     async recordWebhookDeliveryIfNew(input) {
@@ -3463,10 +3570,16 @@ export class InMemoryPhase4Store implements Phase4Store {
     return { deletedRunsCount };
   }
 
-  async pruneExpiredRetentionData(nowMs = Date.now(), batchLimit = 200) {
-    const cap = Math.max(1, Math.min(500, batchLimit));
+  async pruneExpiredRetentionData(
+    nowMs = Date.now(),
+    batchLimit = RETENTION_POLICY.defaultBatchLimit
+  ) {
+    const cap = normalizeRetentionBatchLimit(batchLimit);
     const chatCutoffMs = nowMs - RETENTION_POLICY.chatRetentionDays * 86_400_000;
     const runCutoffMs = nowMs - RETENTION_POLICY.historyRetentionDays * 86_400_000;
+    const jobCutoffMs = nowMs - RETENTION_POLICY.analysisJobRetentionDays * 86_400_000;
+    const webhookCutoffMs = nowMs - RETENTION_POLICY.webhookDeliveryRetentionDays * 86_400_000;
+    const usageCutoffMs = nowMs - RETENTION_POLICY.llmUsageRetentionDays * 86_400_000;
 
     let deletedChatSessionsCount = 0;
     for (const [sessId, sess] of Array.from(this.sessions.entries())) {
@@ -3495,7 +3608,58 @@ export class InMemoryPhase4Store implements Phase4Store {
       }
     }
 
-    return { deletedRunsCount, deletedChatSessionsCount };
+    let deletedAnalysisJobsCount = 0;
+    for (const [jobId, job] of Array.from(this.jobsMap.entries())) {
+      if (deletedAnalysisJobsCount >= cap) break;
+      const isTerminal =
+        job.status === "completed" || job.status === "failed" || job.status === "superseded";
+      if (!isTerminal) continue;
+      if (job.createdAt.getTime() >= jobCutoffMs) continue;
+      if (job.completedAt && job.completedAt.getTime() >= jobCutoffMs) continue;
+      this.jobsMap.delete(jobId);
+      deletedAnalysisJobsCount += 1;
+    }
+
+    const activeDeliveryIds = new Set<string>();
+    for (const job of this.jobsMap.values()) {
+      if ((job.status === "queued" || job.status === "running") && job.deliveryId) {
+        activeDeliveryIds.add(job.deliveryId);
+      }
+    }
+
+    let deletedWebhookDeliveriesCount = 0;
+    for (const [deliveryId, rec] of Array.from(this.deliveriesMap.entries())) {
+      if (deletedWebhookDeliveriesCount >= cap) break;
+      const isTerminal =
+        rec.status === "processed" || rec.status === "ignored" || rec.status === "failed";
+      if (!isTerminal) continue;
+      if (rec.receivedAt.getTime() >= webhookCutoffMs) continue;
+      if (activeDeliveryIds.has(deliveryId)) continue;
+      this.deliveriesMap.delete(deliveryId);
+      for (const job of this.jobsMap.values()) {
+        if (job.deliveryId === deliveryId) {
+          job.deliveryId = null;
+        }
+      }
+      deletedWebhookDeliveriesCount += 1;
+    }
+
+    let deletedLlmUsageCount = 0;
+    for (const [invId, usage] of Array.from(this.usageRows.entries())) {
+      if (deletedLlmUsageCount >= cap) break;
+      if (usage.createdAt.getTime() < usageCutoffMs) {
+        this.usageRows.delete(invId);
+        deletedLlmUsageCount += 1;
+      }
+    }
+
+    return {
+      deletedRunsCount,
+      deletedChatSessionsCount,
+      deletedWebhookDeliveriesCount,
+      deletedAnalysisJobsCount,
+      deletedLlmUsageCount,
+    };
   }
 
   async recordWebhookDeliveryIfNew(input: {

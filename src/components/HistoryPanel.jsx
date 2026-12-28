@@ -325,6 +325,8 @@ export default function HistoryPanel({
               <label style={{ fontSize: 11.5, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 5 }}>
                 Baseline:
                 <select
+                  id="history-baseline-select"
+                  name="baselineSnapshotId"
                   aria-label="Baseline snapshot"
                   value={validOlder.id}
                   onChange={(e) => setSelectedIds((prev) => ({ ...prev, older: e.target.value }))}
@@ -353,6 +355,8 @@ export default function HistoryPanel({
               <label style={{ fontSize: 11.5, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 5, minWidth: 0, maxWidth: "100%" }}>
                 Target:
                 <select
+                  id="history-target-select"
+                  name="targetSnapshotId"
                   aria-label="Target snapshot"
                   value={validNewer.id}
                   onChange={(e) => setSelectedIds((prev) => ({ ...prev, newer: e.target.value }))}

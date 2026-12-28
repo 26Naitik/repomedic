@@ -46,7 +46,7 @@ export interface AuthHandlerDeps {
   env?: Record<string, string | undefined>;
   store?: Phase4Store | null;
   appAdapter?: GitHubAppAdapter;
-  ratelimit?: RateLimiterLike;
+  ratelimit?: RateLimiterLike | null;
   nowFn?: () => number;
 }
 
@@ -105,13 +105,58 @@ export function createAuthHandler(deps: AuthHandlerDeps = {}) {
       if (db) store = createDrizzlePhase4Store(db);
     }
 
-    const upstash = deps.ratelimit
-      ? { ratelimit: deps.ratelimit }
-      : createUpstashProtection(env);
+    const upstash =
+      deps.ratelimit !== undefined
+        ? deps.ratelimit
+          ? { ratelimit: deps.ratelimit }
+          : null
+        : createUpstashProtection(env);
+
+    const isUnconfiguredPublicSessionProbe =
+      req.method === "GET" &&
+      action === "session" &&
+      (!store || !isSessionSecretConfigured(env));
+
+    if (!upstash && !isUnconfiguredPublicSessionProbe) {
+      logEvent("error", "api_auth_redis_unconfigured", { requestId, action });
+      return sendApiError(
+        res,
+        503,
+        requestId,
+        "protection_unconfigured",
+        "Redis rate-limit protection must be configured for authentication endpoints."
+      );
+    }
+
     if (upstash) {
       const ipHash = hashClientIp(extractClientIp(req));
-      const rl = await upstash.ratelimit.limit(`auth:${ipHash}`).catch(() => null);
-      if (rl && !rl.success) {
+      let rl: { success?: boolean } | null = null;
+      try {
+        rl = await upstash.ratelimit.limit(`auth:${ipHash}`);
+      } catch (rlErr) {
+        logEvent("error", "api_auth_ratelimit_unavailable", {
+          requestId,
+          action,
+          errorName: rlErr instanceof Error ? rlErr.name : "RateLimitError",
+        });
+        return sendApiError(
+          res,
+          503,
+          requestId,
+          "protection_unavailable",
+          "Rate-limit protection service is temporarily unavailable."
+        );
+      }
+      if (!rl || typeof rl.success !== "boolean") {
+        return sendApiError(
+          res,
+          503,
+          requestId,
+          "protection_unavailable",
+          "Rate-limit protection service is temporarily unavailable."
+        );
+      }
+      if (!rl.success) {
         return sendApiError(
           res,
           429,

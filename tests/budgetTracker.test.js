@@ -13,6 +13,7 @@ import {
   recordLateUsageSettlement,
   releaseReservedBudgetOnError,
   reserveDailyBudget,
+  resolveActiveBudgetTargets,
 } from "../src/lib/protection/redisProtection.ts";
 
 describe("Phase 4 Clamped Vercel Deadlines & Concurrent Budget Settlement", () => {
@@ -192,5 +193,138 @@ describe("Phase 4 Clamped Vercel Deadlines & Concurrent Budget Settlement", () =
     expect(Number(await redis.get(keys.spendKey))).toBe(10_000);
     expect(Number(await redis.get(keys.inputTokensKey))).toBe(250);
     expect(Number(await redis.get(keys.outputTokensKey))).toBe(120);
+  });
+
+  it("Block 1: enforces independent Global + User + IP daily caps atomically with zero partial counter corruption", async () => {
+    const redis = new InMemoryRedisStore();
+    const dateKey = "2026-12-28";
+    const dailyBudgetUsd = 2.0; // 2_000_000 global
+    const perIpDailyBudgetUsd = 0.05; // 50_000 per IP
+    const perUserDailyBudgetUsd = 0.075; // 75_000 per user
+    const globalKey = budgetKeysForDate(dateKey).spendKey;
+    const ip1 = "iphash_alpha";
+    const ip2 = "iphash_beta";
+    const user1 = "user-uuid-1";
+    const targetsIp1User1 = resolveActiveBudgetTargets(dateKey, dailyBudgetUsd, {
+      ipHash: ip1,
+      userId: user1,
+      perIpDailyBudgetUsd,
+      perUserDailyBudgetUsd,
+    });
+    const ip1Key = targetsIp1User1.find((t) => t.scope === "ip").key;
+    const user1Key = targetsIp1User1.find((t) => t.scope === "user").key;
+
+    // 1. Authenticated user CANNOT bypass IP cap: reserve 30k twice from same (user1, ip1)
+    const r1 = await reserveDailyBudget(redis, {
+      reserveMicrodollars: 30_000,
+      dailyBudgetUsd,
+      dateKey,
+      ipHash: ip1,
+      userId: user1,
+      perIpDailyBudgetUsd,
+      perUserDailyBudgetUsd,
+    });
+    expect(r1.allowed).toBe(true);
+    expect(Number(await redis.get(globalKey))).toBe(30_000);
+    expect(Number(await redis.get(ip1Key))).toBe(30_000);
+    expect(Number(await redis.get(user1Key))).toBe(30_000);
+
+    // Second 30k pushes ip1 to 60k > 50k cap -> MUST fail BEFORE mutating global, ip1, OR user1!
+    const r2BlockedByIp = await reserveDailyBudget(redis, {
+      reserveMicrodollars: 30_000,
+      dailyBudgetUsd,
+      dateKey,
+      ipHash: ip1,
+      userId: user1,
+      perIpDailyBudgetUsd,
+      perUserDailyBudgetUsd,
+    });
+    expect(r2BlockedByIp.allowed).toBe(false);
+    expect(r2BlockedByIp.blockedScope).toBe("ip");
+    expect(Number(await redis.get(globalKey))).toBe(30_000);
+    expect(Number(await redis.get(ip1Key))).toBe(30_000);
+    expect(Number(await redis.get(user1Key))).toBe(30_000);
+
+    // 2. Switching to ip2 allows user1 up to perUser cap (80k), then blocks at user cap without polluting global/ip2
+    const r3 = await reserveDailyBudget(redis, {
+      reserveMicrodollars: 40_000,
+      dailyBudgetUsd,
+      dateKey,
+      ipHash: ip2,
+      userId: user1,
+      perIpDailyBudgetUsd,
+      perUserDailyBudgetUsd,
+    });
+    expect(r3.allowed).toBe(true);
+    expect(Number(await redis.get(globalKey))).toBe(70_000);
+    expect(Number(await redis.get(user1Key))).toBe(70_000);
+
+    const ip2Key = resolveActiveBudgetTargets(dateKey, dailyBudgetUsd, {
+      ipHash: ip2,
+      perIpDailyBudgetUsd,
+    }).find((t) => t.scope === "ip").key;
+    expect(Number(await redis.get(ip2Key))).toBe(40_000);
+
+    const r4BlockedByUser = await reserveDailyBudget(redis, {
+      reserveMicrodollars: 10_000, // 40k + 10k = 50k <= 50k ip2 cap, but 70k + 10k = 80k > 75k user cap
+      dailyBudgetUsd,
+      dateKey,
+      ipHash: ip2,
+      userId: user1,
+      perIpDailyBudgetUsd,
+      perUserDailyBudgetUsd,
+    });
+    expect(r4BlockedByUser.allowed).toBe(false);
+    expect(r4BlockedByUser.blockedScope).toBe("user");
+    expect(Number(await redis.get(globalKey))).toBe(70_000);
+    expect(Number(await redis.get(ip2Key))).toBe(40_000);
+    expect(Number(await redis.get(user1Key))).toBe(70_000);
+
+    // 3. Reconcile, Release & Late Settlement synchronize ALL active counters accurately
+    await reconcileDailyBudget(redis, {
+      reservedMicrodollars: 40_000,
+      actualMicrodollars: 25_000, // -15k delta across global, ip2, user1
+      inputTokens: 100,
+      outputTokens: 50,
+      dailyBudgetUsd,
+      dateKey,
+      ipHash: ip2,
+      userId: user1,
+      perIpDailyBudgetUsd,
+      perUserDailyBudgetUsd,
+    });
+    expect(Number(await redis.get(globalKey))).toBe(55_000);
+    expect(Number(await redis.get(ip2Key))).toBe(25_000);
+    expect(Number(await redis.get(user1Key))).toBe(55_000);
+
+    await releaseReservedBudgetOnError(redis, {
+      reservedMicrodollars: 10_000,
+      dailyBudgetUsd,
+      dateKey,
+      ipHash: ip1,
+      userId: user1,
+      perIpDailyBudgetUsd,
+      perUserDailyBudgetUsd,
+    });
+    expect(Number(await redis.get(globalKey))).toBe(45_000);
+    expect(Number(await redis.get(ip1Key))).toBe(20_000);
+    expect(Number(await redis.get(user1Key))).toBe(45_000);
+
+    const lateRes = await recordLateUsageSettlement(redis, {
+      invocationId: "tri-late-inv-1",
+      deltaMicrodollars: 12_000,
+      inputTokens: 40,
+      outputTokens: 20,
+      dailyBudgetUsd,
+      dateKey,
+      ipHash: ip1,
+      userId: user1,
+      perIpDailyBudgetUsd,
+      perUserDailyBudgetUsd,
+    });
+    expect(lateRes.applied).toBe(true);
+    expect(Number(await redis.get(globalKey))).toBe(57_000);
+    expect(Number(await redis.get(ip1Key))).toBe(32_000);
+    expect(Number(await redis.get(user1Key))).toBe(57_000);
   });
 });

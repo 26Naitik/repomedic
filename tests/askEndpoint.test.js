@@ -1,17 +1,19 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createAskHandler } from "../api/ask.ts";
 import { verifyAskCitations } from "../src/lib/ask/citationValidator.ts";
 import { InMemoryPhase4Store } from "../src/lib/db/repositories.ts";
 import { PrivateRepoForbiddenError } from "../src/lib/evidence/builder.ts";
 import { LlmProviderError } from "../src/lib/llm/adapter.ts";
+import { hashClientIp } from "../src/lib/api/http.ts";
 import {
   budgetKeysForDate,
   getUtcDateKey,
   InMemoryRedisStore,
   InMemorySlidingWindowLimiter,
+  resolveActiveBudgetTargets,
 } from "../src/lib/protection/redisProtection.ts";
 import { evaluateAskFixtures } from "./evals/runAskEval.mjs";
 
@@ -363,5 +365,150 @@ describe("POST /api/ask Endpoint Integration", () => {
     const degraded = evaluateAskFixtures(tampered);
     expect(degraded.answerableAccuracyPct).toBe(100);
     expect(degraded.adversarialRejectionPct).toBe(80);
+  });
+
+  it("Block 1: returns 429 on /api/ask when IP or authenticated-user budget is exhausted, with 0 LLM calls and no partial counter updates", async () => {
+    const fixedNow = Date.parse("2026-12-28T12:00:00Z");
+    const dateKey = getUtcDateKey(fixedNow);
+    const store = new InMemoryPhase4Store();
+    const redis = new InMemoryRedisStore(() => fixedNow);
+    const ratelimit = new InMemorySlidingWindowLimiter(20, 60_000, () => fixedNow);
+    const generateWithToolsSpy = vi.fn();
+
+    const makeAdapter = () => ({
+      config: {
+        provider: "google",
+        modelId: "gemini-2.5-flash",
+        mode: "fast",
+        temperature: 0.2,
+        maxOutputTokens: 1800,
+        timeoutMs: 8000,
+        modelConfigDigest: "d1",
+        inputCostMicrodollarsPer1MTokens: 300_000,
+        outputCostMicrodollarsPer1MTokens: 2_500_000,
+      },
+      promptCachingEnabled: false,
+      async generateStructuredExplain() {
+        throw new Error("not used");
+      },
+      async generateStructuredTriage() {
+        throw new Error("not used");
+      },
+      generateWithTools: generateWithToolsSpy,
+    });
+
+    const resolveRepoTargetFn = async () => ({
+      owner: "acme",
+      repo: "app",
+      repoKey: "acme/app",
+      repoName: "acme/app",
+      repoUrl: "https://github.com/acme/app",
+      defaultBranch: "main",
+      resolvedCommitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+
+    const userId = "user-ask-cap-1";
+    const ip1 = "203.0.113.50";
+    const ip1Hash = hashClientIp(ip1);
+
+    // 1. Authenticated caller still subject to exhausted IP budget
+    const ipCapHandler = createAskHandler({
+      env: {
+        ...makeBaseEnv(),
+        LLM_DAILY_BUDGET_USD: "2.00",
+        LLM_PER_IP_DAILY_BUDGET_USD: "0.0001",
+        LLM_PER_USER_DAILY_BUDGET_USD: "1.00",
+      },
+      redis,
+      ratelimit,
+      store,
+      nowFn: () => fixedNow,
+      authorizeRepoAccessFn: async () => ({
+        owner: "acme",
+        repo: "app",
+        repoKey: "acme/app",
+        repoName: "acme/app",
+        repoUrl: "https://github.com/acme/app",
+        defaultBranch: "main",
+        isPrivate: false,
+        githubRepoId: 101,
+        user: { id: userId, githubUserId: 1001, login: "alice", aiCodeProcessingConsentAt: null },
+        installation: null,
+        githubToken: null,
+        aiAllowed: true,
+        allowOsvLookup: true,
+        allowScorecard: true,
+        allowSharedRedisCache: true,
+        requiresDbIsolation: false,
+      }),
+      resolveRepoTargetFn,
+      createLlmAdapterFn: makeAdapter,
+    });
+
+    const ipReq = makeReqRes(
+      "POST",
+      { repoUrl: "https://github.com/acme/app", question: "How does auth work?" },
+      { "x-vercel-forwarded-for": ip1 }
+    );
+    await ipCapHandler(ipReq.req, ipReq.res);
+    expect(ipReq.res.statusCode).toBe(429);
+    expect(JSON.parse(ipReq.res.bodyText).error.code).toBe("ip_daily_budget_exceeded");
+    expect(generateWithToolsSpy).not.toHaveBeenCalled();
+
+    const targets = resolveActiveBudgetTargets(dateKey, 2.0, { ipHash: ip1Hash, userId });
+    for (const target of targets) {
+      expect(await redis.get(target.key)).toBeNull();
+    }
+
+    // 2. Authenticated caller hits per-user cap cleanly before any counter mutates
+    const ip2 = "203.0.113.51";
+    const ip2Hash = hashClientIp(ip2);
+    const userCapHandler = createAskHandler({
+      env: {
+        ...makeBaseEnv(),
+        LLM_DAILY_BUDGET_USD: "2.00",
+        LLM_PER_IP_DAILY_BUDGET_USD: "1.00",
+        LLM_PER_USER_DAILY_BUDGET_USD: "0.0001",
+      },
+      redis,
+      ratelimit,
+      store,
+      nowFn: () => fixedNow,
+      authorizeRepoAccessFn: async () => ({
+        owner: "acme",
+        repo: "app",
+        repoKey: "acme/app",
+        repoName: "acme/app",
+        repoUrl: "https://github.com/acme/app",
+        defaultBranch: "main",
+        isPrivate: false,
+        githubRepoId: 101,
+        user: { id: userId, githubUserId: 1001, login: "alice", aiCodeProcessingConsentAt: null },
+        installation: null,
+        githubToken: null,
+        aiAllowed: true,
+        allowOsvLookup: true,
+        allowScorecard: true,
+        allowSharedRedisCache: true,
+        requiresDbIsolation: false,
+      }),
+      resolveRepoTargetFn,
+      createLlmAdapterFn: makeAdapter,
+    });
+
+    const userReq = makeReqRes(
+      "POST",
+      { repoUrl: "https://github.com/acme/app", question: "How does auth work?" },
+      { "x-vercel-forwarded-for": ip2 }
+    );
+    await userCapHandler(userReq.req, userReq.res);
+    expect(userReq.res.statusCode).toBe(429);
+    expect(JSON.parse(userReq.res.bodyText).error.code).toBe("user_daily_budget_exceeded");
+    expect(generateWithToolsSpy).not.toHaveBeenCalled();
+
+    const userTargets = resolveActiveBudgetTargets(dateKey, 2.0, { ipHash: ip2Hash, userId });
+    for (const target of userTargets) {
+      expect(await redis.get(target.key)).toBeNull();
+    }
   });
 });

@@ -12,7 +12,11 @@ import {
   CRON_LOCK_KEY,
   runScheduledRescanTick,
 } from "../src/lib/cron/cronService.ts";
-import { InMemoryPhase4Store, RETENTION_POLICY } from "../src/lib/db/repositories.ts";
+import {
+  InMemoryPhase4Store,
+  normalizeRetentionBatchLimit,
+  RETENTION_POLICY,
+} from "../src/lib/db/repositories.ts";
 import { InstallationAccessError } from "../src/lib/githubApp/appAuth.ts";
 import {
   InMemoryRedisStore,
@@ -778,5 +782,363 @@ describe("M5.4–M5.5 Server History, Trends/Diffs, Tenant-Scoped Deletion & Bou
     expect(t4.res.statusCode).toBe(200);
     expect(JSON.parse(t4.res.bodyText).data.succeeded).toBe(1);
     expect(scannedRepos).toContain("org-user/bad-1");
+  });
+
+  it("Block 1: enforces fail-closed rate limiting on /api/history (503 unconfigured/error, 429 exceeded)", async () => {
+    const store = new InMemoryPhase4Store();
+    const baseAdapter = {
+      isConfigured: () => true,
+      async getInstallUrl() {
+        return "";
+      },
+      getOAuthLoginUrl() {
+        return "";
+      },
+      async exchangeOAuthCode() {
+        throw new Error("unused");
+      },
+      async listUserInstallations() {
+        return [];
+      },
+      async mintInstallationToken() {
+        return { token: "ghs_unused", expiresAt: null };
+      },
+    };
+
+    const unconfiguredHistory = createHistoryHandler({
+      env: makeEnv(),
+      store,
+      appAdapter: baseAdapter,
+      ratelimit: null,
+    });
+    for (const [m, url, body] of [
+      ["GET", "/api/history?owner=acme&repo=demo", undefined],
+      ["POST", "/api/history?action=analyze", { repoUrl: "https://github.com/acme/demo" }],
+      ["DELETE", "/api/history?owner=acme&repo=demo", undefined],
+    ]) {
+      const rr = makeReqRes(m, url, body);
+      await unconfiguredHistory(rr.req, rr.res);
+      expect(rr.res.statusCode).toBe(503);
+      expect(JSON.parse(rr.res.bodyText).error.code).toBe("protection_unconfigured");
+    }
+
+    const throwingHistory = createHistoryHandler({
+      env: makeEnv(),
+      store,
+      appAdapter: baseAdapter,
+      ratelimit: {
+        limit: async () => {
+          throw new Error("ECONNREFUSED https://secret-redis.upstash.io token=xyz");
+        },
+      },
+    });
+    const thr = makeReqRes("POST", "/api/history?action=analyze", {
+      repoUrl: "https://github.com/acme/demo",
+    });
+    await throwingHistory(thr.req, thr.res);
+    expect(thr.res.statusCode).toBe(503);
+    expect(JSON.parse(thr.res.bodyText).error.code).toBe("protection_unavailable");
+    expect(thr.res.bodyText).not.toContain("secret-redis");
+
+    const limitedHistory = createHistoryHandler({
+      env: makeEnv(),
+      store,
+      appAdapter: baseAdapter,
+      ratelimit: { limit: async () => ({ success: false }) },
+    });
+    const lim = makeReqRes("GET", "/api/history?owner=acme&repo=demo");
+    await limitedHistory(lim.req, lim.res);
+    expect(lim.res.statusCode).toBe(429);
+    expect(JSON.parse(lim.res.bodyText).error.code).toBe("rate_limit_exceeded");
+  });
+
+  it("Block 2: prunes aged terminal webhook_deliveries, analysis_jobs, and llm_usage in bounded batches while preserving active/replay records", async () => {
+    const store = new InMemoryPhase4Store();
+    const nowMs = Date.parse("2026-12-28T12:00:00Z");
+    const dayMs = 86_400_000;
+    const repo = await store.upsertRepository({ owner: "acme", name: "retain", defaultBranch: "main" });
+
+    // 1. Seed webhook deliveries (terminal >30d vs terminal <=30d vs accepted >30d vs processed >30d linked to queued/running job)
+    const oldProcessedMs = nowMs - (RETENTION_POLICY.webhookDeliveryRetentionDays + 5) * dayMs;
+    const recentProcessedMs = nowMs - 5 * dayMs;
+
+    await store.recordWebhookDeliveryIfNew({
+      deliveryId: "del-old-processed-deletable",
+      installationId: 1,
+      eventType: "pull_request",
+      status: "processed",
+      nowMs: oldProcessedMs,
+    });
+    await store.recordWebhookDeliveryIfNew({
+      deliveryId: "del-old-failed-deletable",
+      installationId: 1,
+      eventType: "pull_request",
+      status: "failed",
+      nowMs: oldProcessedMs,
+    });
+    await store.recordWebhookDeliveryIfNew({
+      deliveryId: "del-old-ignored-deletable",
+      installationId: 1,
+      eventType: "pull_request",
+      status: "ignored",
+      nowMs: oldProcessedMs,
+    });
+    await store.recordWebhookDeliveryIfNew({
+      deliveryId: "del-recent-replay-keep",
+      installationId: 1,
+      eventType: "pull_request",
+      status: "processed",
+      nowMs: recentProcessedMs,
+    });
+    await store.recordWebhookDeliveryIfNew({
+      deliveryId: "del-old-accepted-keep",
+      installationId: 1,
+      eventType: "pull_request",
+      status: "accepted",
+      nowMs: oldProcessedMs,
+    });
+    await store.recordWebhookDeliveryIfNew({
+      deliveryId: "del-old-linked-active-keep",
+      installationId: 1,
+      eventType: "pull_request",
+      status: "processed",
+      nowMs: oldProcessedMs,
+    });
+
+    // 2. Seed analysis jobs (old terminal vs old queued/running vs recent completedAt)
+    const oldJobCreatedMs = nowMs - (RETENTION_POLICY.analysisJobRetentionDays + 5) * dayMs;
+    const oldJobCompleted = await store.enqueueAnalysisJob({
+      deliveryId: "del-old-processed-deletable",
+      repositoryId: repo.id,
+      installationId: 1,
+      jobType: "pr_review",
+      commitSha: "1111111111111111111111111111111111111111",
+      baseSha: "0000000000000000000000000000000000000000",
+      prNumber: 10,
+      nowMs: oldJobCreatedMs,
+    });
+    store.jobsMap.get(oldJobCompleted.job.id).status = "completed";
+    store.jobsMap.get(oldJobCompleted.job.id).completedAt = new Date(oldJobCreatedMs + 60_000);
+
+    const oldJobSuperseded = await store.enqueueAnalysisJob({
+      deliveryId: null,
+      repositoryId: repo.id,
+      installationId: 1,
+      jobType: "pr_review",
+      commitSha: "2222222222222222222222222222222222222222",
+      baseSha: "0000000000000000000000000000000000000000",
+      prNumber: 11,
+      nowMs: oldJobCreatedMs,
+    });
+    store.jobsMap.get(oldJobSuperseded.job.id).status = "superseded";
+    store.jobsMap.get(oldJobSuperseded.job.id).completedAt = new Date(oldJobCreatedMs + 60_000);
+
+    const recentFinishedOldQueuedJob = await store.enqueueAnalysisJob({
+      deliveryId: null,
+      repositoryId: repo.id,
+      installationId: 1,
+      jobType: "pr_review",
+      commitSha: "3333333333333333333333333333333333333333",
+      baseSha: "0000000000000000000000000000000000000000",
+      prNumber: 12,
+      nowMs: oldJobCreatedMs,
+    });
+    store.jobsMap.get(recentFinishedOldQueuedJob.job.id).status = "completed";
+    store.jobsMap.get(recentFinishedOldQueuedJob.job.id).completedAt = new Date(nowMs - 2 * dayMs);
+
+    const oldQueuedKeep = await store.enqueueAnalysisJob({
+      deliveryId: "del-old-linked-active-keep",
+      repositoryId: repo.id,
+      installationId: 1,
+      jobType: "pr_review",
+      commitSha: "4444444444444444444444444444444444444444",
+      baseSha: "0000000000000000000000000000000000000000",
+      prNumber: 13,
+      nowMs: oldJobCreatedMs,
+    });
+    const oldRunningKeep = await store.enqueueAnalysisJob({
+      deliveryId: null,
+      repositoryId: repo.id,
+      installationId: 1,
+      jobType: "pr_review",
+      commitSha: "5555555555555555555555555555555555555555",
+      baseSha: "0000000000000000000000000000000000000000",
+      prNumber: 14,
+      nowMs: oldJobCreatedMs,
+    });
+    store.jobsMap.get(oldRunningKeep.job.id).status = "running";
+
+    // 3. Seed llm_usage (>90d vs <=90d)
+    for (const invId of ["inv-old-1", "inv-old-2", "inv-old-3"]) {
+      await store.upsertLlmUsage({
+        invocationId: invId,
+        feature: "ask_chat",
+        model: "gemini-2.5-flash",
+        promptVersion: "v1",
+        inputTokens: 100,
+        outputTokens: 50,
+        costMicrodollars: 500,
+        latencyMs: 25,
+      });
+      store.usageRows.get(invId).createdAt = new Date(
+        nowMs - (RETENTION_POLICY.llmUsageRetentionDays + 5) * dayMs
+      );
+    }
+    await store.upsertLlmUsage({
+      invocationId: "inv-fresh-keep",
+      feature: "ask_chat",
+      model: "gemini-2.5-flash",
+      promptVersion: "v1",
+      inputTokens: 100,
+      outputTokens: 50,
+      costMicrodollars: 500,
+      latencyMs: 25,
+    });
+    store.usageRows.get("inv-fresh-keep").createdAt = new Date(nowMs - 10 * dayMs);
+
+    // Bounded batchLimit=2 must cap per-table deletions cleanly on pass 1
+    const pass1 = await store.pruneExpiredRetentionData(nowMs, 2);
+    expect(pass1.deletedAnalysisJobsCount).toBe(2);
+    expect(pass1.deletedWebhookDeliveriesCount).toBe(2);
+    expect(pass1.deletedLlmUsageCount).toBe(2);
+
+    // Pass 2 drains the remaining single expired delivery + usage row
+    const pass2 = await store.pruneExpiredRetentionData(nowMs, 2);
+    expect(pass2.deletedAnalysisJobsCount).toBe(0);
+    expect(pass2.deletedWebhookDeliveriesCount).toBe(1);
+    expect(pass2.deletedLlmUsageCount).toBe(1);
+
+    // Verify all preserved records survived
+    expect(store.deliveriesMap.has("del-recent-replay-keep")).toBe(true);
+    expect(store.deliveriesMap.has("del-old-accepted-keep")).toBe(true);
+    expect(store.deliveriesMap.has("del-old-linked-active-keep")).toBe(true);
+    expect(store.deliveriesMap.has("del-old-processed-deletable")).toBe(false);
+
+    expect(store.jobsMap.has(oldQueuedKeep.job.id)).toBe(true);
+    expect(store.jobsMap.has(oldRunningKeep.job.id)).toBe(true);
+    expect(store.jobsMap.has(recentFinishedOldQueuedJob.job.id)).toBe(true);
+    expect(store.jobsMap.has(oldJobCompleted.job.id)).toBe(false);
+    expect(store.jobsMap.has(oldJobSuperseded.job.id)).toBe(false);
+
+    expect(store.usageRows.has("inv-fresh-keep")).toBe(true);
+    expect(store.usageRows.size).toBe(1);
+  });
+
+  it("Block 2 retention batchLimit: defaults to 200, clamps 500/201/invalid/zero/negative safely, and honors smaller limits", async () => {
+    expect(RETENTION_POLICY.defaultBatchLimit).toBe(200);
+    expect(RETENTION_POLICY.maxBatchLimit).toBe(200);
+    expect(normalizeRetentionBatchLimit()).toBe(200);
+    expect(normalizeRetentionBatchLimit(500)).toBe(200);
+    expect(normalizeRetentionBatchLimit(201)).toBe(200);
+    expect(normalizeRetentionBatchLimit(50)).toBe(50);
+    expect(normalizeRetentionBatchLimit(0)).toBe(1);
+    expect(normalizeRetentionBatchLimit(-25)).toBe(1);
+    expect(normalizeRetentionBatchLimit(Number.NaN)).toBe(200);
+    expect(normalizeRetentionBatchLimit(Number.POSITIVE_INFINITY)).toBe(200);
+
+    const store = new InMemoryPhase4Store();
+    const nowMs = Date.parse("2026-12-28T12:00:00Z");
+    const dayMs = 86_400_000;
+    const oldUsageDate = new Date(
+      nowMs - (RETENTION_POLICY.llmUsageRetentionDays + 5) * dayMs
+    );
+    const oldWebhookMs = nowMs - (RETENTION_POLICY.webhookDeliveryRetentionDays + 5) * dayMs;
+    const repo = await store.upsertRepository({ owner: "acme", name: "cap", defaultBranch: "main" });
+
+    // Seed 230 expired records across llm_usage, webhook_deliveries, and completed analysis_jobs
+    for (let i = 0; i < 230; i += 1) {
+      const invId = `cap-inv-${i}`;
+      await store.upsertLlmUsage({
+        invocationId: invId,
+        feature: "ask_chat",
+        model: "gemini-2.5-flash",
+        promptVersion: "v1",
+        inputTokens: 10,
+        outputTokens: 5,
+        costMicrodollars: 100,
+        latencyMs: 10,
+      });
+      store.usageRows.get(invId).createdAt = oldUsageDate;
+
+      await store.recordWebhookDeliveryIfNew({
+        deliveryId: `cap-del-${i}`,
+        installationId: 1,
+        eventType: "pull_request",
+        status: "processed",
+        nowMs: oldWebhookMs,
+      });
+
+      const enq = await store.enqueueAnalysisJob({
+        deliveryId: null,
+        repositoryId: repo.id,
+        installationId: 1,
+        jobType: "pr_review",
+        commitSha: `${i.toString(16).padStart(40, "a")}`,
+        baseSha: "0".repeat(40),
+        prNumber: 1000 + i,
+        nowMs: oldWebhookMs,
+      });
+      store.jobsMap.get(enq.job.id).status = "completed";
+      store.jobsMap.get(enq.job.id).completedAt = new Date(oldWebhookMs + 1000);
+    }
+
+    // Valid smaller limit (5) deletes exactly 5 per table
+    const smallPass = await store.pruneExpiredRetentionData(nowMs, 5);
+    expect(smallPass.deletedLlmUsageCount).toBe(5);
+    expect(smallPass.deletedWebhookDeliveriesCount).toBe(5);
+    expect(smallPass.deletedAnalysisJobsCount).toBe(5);
+
+    // Zero or negative limit is clamped to 1, never bypassing bounds or wiping unlimited rows
+    const zeroPass = await store.pruneExpiredRetentionData(nowMs, 0);
+    expect(zeroPass.deletedLlmUsageCount).toBe(1);
+    const negPass = await store.pruneExpiredRetentionData(nowMs, -10);
+    expect(negPass.deletedLlmUsageCount).toBe(1);
+
+    // Add 197 more to ensure > 200 remain so oversized 500 & 201 clamp at 200 cleanly
+    for (let i = 230; i < 420; i += 1) {
+      const invId = `cap-inv-${i}`;
+      await store.upsertLlmUsage({
+        invocationId: invId,
+        feature: "ask_chat",
+        model: "gemini-2.5-flash",
+        promptVersion: "v1",
+        inputTokens: 10,
+        outputTokens: 5,
+        costMicrodollars: 100,
+        latencyMs: 10,
+      });
+      store.usageRows.get(invId).createdAt = oldUsageDate;
+    }
+
+    // Requested batchLimit=500 must clamp to 200
+    const clamp500 = await store.pruneExpiredRetentionData(nowMs, 500);
+    expect(clamp500.deletedLlmUsageCount).toBe(200);
+    expect(clamp500.deletedWebhookDeliveriesCount).toBe(200);
+    expect(clamp500.deletedAnalysisJobsCount).toBe(200);
+
+    // Seed another 210 to verify 201 -> 200 and default -> 200
+    for (let i = 420; i < 630; i += 1) {
+      const invId = `cap-inv-${i}`;
+      await store.upsertLlmUsage({
+        invocationId: invId,
+        feature: "ask_chat",
+        model: "gemini-2.5-flash",
+        promptVersion: "v1",
+        inputTokens: 10,
+        outputTokens: 5,
+        costMicrodollars: 100,
+        latencyMs: 10,
+      });
+      store.usageRows.get(invId).createdAt = oldUsageDate;
+    }
+
+    // Remaining in llm_usage: (420 - 5 - 1 - 1 - 200) + 210 = 423 -> batch 201 clamps to 200 -> 223 left
+    const clamp201 = await store.pruneExpiredRetentionData(nowMs, 201);
+    expect(clamp201.deletedLlmUsageCount).toBe(200);
+
+    // Default batchLimit deletes exactly 200, leaving 23
+    const defaultPass = await store.pruneExpiredRetentionData(nowMs);
+    expect(defaultPass.deletedLlmUsageCount).toBe(200);
+    expect(store.usageRows.size).toBe(23);
   });
 });

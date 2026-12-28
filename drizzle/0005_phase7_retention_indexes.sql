@@ -1,0 +1,1 @@
+CREATE INDEX "idx_webhook_deliveries_status_received" ON "webhook_deliveries" USING btree ("status","received_at");

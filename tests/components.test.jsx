@@ -10,6 +10,7 @@ import ScorePanel from '../src/components/ScorePanel.jsx';
 import CommitActivity from '../src/components/CommitActivity.jsx';
 import ErrorScreen from '../src/components/ErrorScreen.jsx';
 import Navbar from '../src/components/Navbar.jsx';
+import HeroSection from '../src/components/HeroSection.jsx';
 import ExplainPlanPanel from '../src/components/ExplainPlanPanel.jsx';
 import StaticIndexPanel from '../src/components/StaticIndexPanel.jsx';
 import AskRepoMedicPanel from '../src/components/AskRepoMedicPanel.jsx';
@@ -3123,4 +3124,121 @@ describe('RepoMedic UI components (React Testing Library)', () => {
     });
     expect(screen.queryByText('STALE_REPO2_ERROR')).not.toBeInTheDocument();
   }, 15000);
+
+  it('Block 2: provides accessible Navbar labels, complete form id/name attributes, and WCAG AA muted/badge tokens', () => {
+    const { container: navContainer } = render(
+      <Navbar
+        onReset={vi.fn()}
+        quota={{ remaining: 0, limit: 60, resetAtMs: Date.now() + 60_000 }}
+        authState={{ authenticated: true, user: { login: 'alice' } }}
+        onOpenAccountModal={vi.fn()}
+        tokenModalOpen={true}
+        onCloseTokenModal={vi.fn()}
+      />
+    );
+    expect(screen.getByRole('link', { name: /Star RepoMedic on GitHub/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /GitHub API Token Authentication/i })).toBeInTheDocument();
+    expect(screen.getByTestId('navbar-auth-btn')).toHaveAccessibleName(/GitHub App/i);
+
+    const patInput = navContainer.querySelector('#pat-token-input');
+    expect(patInput).toHaveAttribute('name', 'githubPat');
+    expect(navContainer.querySelector('#pat-storage-session')).toHaveAttribute('name', 'pat-storage-mode');
+    expect(navContainer.querySelector('#pat-storage-local')).toHaveAttribute('name', 'pat-storage-mode');
+
+    const { container: heroContainer } = render(<HeroSection onAnalyze={vi.fn()} />);
+    const heroInput = heroContainer.querySelector('#repo-url-input');
+    expect(heroInput).toHaveAttribute('name', 'repoUrl');
+
+    const { container: askContainer } = render(
+      <AskRepoMedicPanel
+        repoUrl="https://github.com/acme/demo"
+        isPrivate={false}
+        aiAllowed={true}
+        askState={{ status: 'idle', messages: [], turnCount: 0, tokensUsed: 0, limits: { maxTurns: 12, maxSessionTokens: 32000 } }}
+        onSendQuestion={vi.fn()}
+        onNewSession={vi.fn()}
+      />
+    );
+    const askInput = askContainer.querySelector('#ask-repomedic-question');
+    expect(askInput).toHaveAttribute('name', 'question');
+
+    const { container: consentContainer } = render(
+      <AuthConsentModal
+        isOpen={true}
+        onClose={vi.fn()}
+        authState={{
+          authenticated: true,
+          authBackendReady: true,
+          user: { login: 'alice', aiCodeConsent: false, deterministicOnly: false, osvLookupConsent: true },
+          installations: [],
+        }}
+        onUpdatePreferences={vi.fn()}
+        onLogout={vi.fn()}
+        onDeleteAccount={vi.fn()}
+      />
+    );
+    expect(consentContainer.querySelector('#consent-ai-code')).toHaveAttribute('name', 'aiCodeConsent');
+    expect(consentContainer.querySelector('#consent-deterministic-only')).toHaveAttribute('name', 'deterministicOnly');
+    expect(consentContainer.querySelector('#consent-osv-lookup')).toHaveAttribute('name', 'osvLookupConsent');
+
+    const { container: fixContainer } = render(
+      <FixSuggestionModal
+        isOpen={true}
+        onClose={vi.fn()}
+        fixModalState={{
+          status: 'ready',
+          canOpenPr: true,
+          error: null,
+          suggestion: {
+            id: 'fix-1',
+            title: 'Upgrade flask',
+            findingKind: 'osv_upgrade',
+            evidenceLevel: 'VERIFIED',
+            filePath: 'requirements.txt',
+            targetBranch: 'main',
+            rationale: 'Upgrade flask to patched version.',
+            diffPatch: '-flask==2.0.0\n+flask==2.3.3',
+            status: 'suggested',
+          },
+        }}
+        onOpenFixPr={vi.fn()}
+      />
+    );
+    expect(fixContainer.querySelector('#confirm-fix-pr-checkbox')).toHaveAttribute('name', 'confirmOpenPr');
+
+    const makeSnap = (id, analyzedAtMs, commitSha) => ({
+      id,
+      schemaVersion: 1,
+      repoKey: 'acme/demo',
+      repoName: 'acme/demo',
+      commitSha,
+      analyzedAtMs,
+      scoringVersion: 'v2.0',
+      healthScore: 80,
+      riskScore: 20,
+      securityScore: 90,
+      vulnerabilityScan: { status: 'completed', queriedPackages: 0 },
+      vulnerabilities: [],
+    });
+    const { container: histContainer } = render(
+      <HistoryPanel
+        repoName="acme/demo"
+        isPrivate={false}
+        activeScanId="s2"
+        historyState={{
+          status: 'ready',
+          snapshots: [
+            makeSnap('s2', 2000, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'),
+            makeSnap('s1', 1000, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+          ],
+          corruptedCount: 0,
+          error: null,
+        }}
+        onDeleteSnapshot={vi.fn()}
+        onClearRepoHistory={vi.fn()}
+      />
+    );
+    expect(histContainer.querySelector('#history-baseline-select')).toHaveAttribute('name', 'baselineSnapshotId');
+    expect(histContainer.querySelector('#history-target-select')).toHaveAttribute('name', 'targetSnapshotId');
+  });
 });

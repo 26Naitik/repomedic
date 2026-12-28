@@ -448,6 +448,8 @@ export default function AskRepoMedicPanel({
       {canRunAi && (
         <form onSubmit={handleSubmit} style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <input
+            id="ask-repomedic-question"
+            name="question"
             type="text"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}

@@ -21,6 +21,7 @@
   /* Secondary: Dusty Purple */
   --purple-dust:    #8E7AA8;
   --purple-soft:    #A996C4;
+  --purple-light:   #A996C4;
   --purple-deep:    #5E4F73;
   --purple-bg:      rgba(142, 122, 168, 0.12);
   --purple-border:  rgba(142, 122, 168, 0.28);
@@ -49,7 +50,7 @@
   /* Typography */
   --text-primary:   #F5F5F7;
   --text-secondary: #B8BAC7;
-  --text-muted:     #85889A;
+  --text-muted:     #9A9EB2;
 
   --gradient-primary: linear-gradient(135deg, #FFD43B 0%, #E0B422 100%);
   --gradient-purple:  linear-gradient(135deg, #A996C4 0%, #7C6896 100%);
@@ -287,12 +288,12 @@ body {
   white-space: nowrap;
 }
 
-.badge-purple { background: var(--purple-bg); color: var(--purple-soft); border: 1px solid var(--purple-border); }
+.badge-purple { background: var(--purple-bg); color: #B5A3CF; border: 1px solid var(--purple-border); }
 .badge-gold   { background: var(--gold-bg);   color: var(--gold);        border: 1px solid var(--gold-border); }
 .badge-green  { background: rgba(82, 196, 138, 0.12); color: var(--status-success); border: 1px solid rgba(82, 196, 138, 0.28); }
-.badge-red    { background: rgba(229, 107, 111, 0.12); color: var(--status-danger); border: 1px solid rgba(229, 107, 111, 0.28); }
+.badge-red    { background: rgba(229, 107, 111, 0.12); color: #F28B8E; border: 1px solid rgba(229, 107, 111, 0.32); }
 .badge-orange { background: rgba(240, 168, 66, 0.12); color: var(--status-warning); border: 1px solid rgba(240, 168, 66, 0.28); }
-.badge-cyan   { background: var(--purple-bg); color: var(--purple-soft); border: 1px solid var(--purple-border); }
+.badge-cyan   { background: var(--purple-bg); color: #B5A3CF; border: 1px solid var(--purple-border); }
 .badge-blue   { background: var(--gold-bg);   color: var(--gold);        border: 1px solid var(--gold-border); }
 
 /* ── Animations ───────────────────────────────── */
@@ -439,6 +440,26 @@ code, pre, .mono { font-family: var(--font-mono); }
 }
 @media (max-width: 580px) {
   .hide-mobile { display: none !important; }
+  .navbar-inner {
+    height: 58px !important;
+    padding: 0 12px !important;
+    gap: 8px !important;
+  }
+  .navbar-actions {
+    gap: 5px !important;
+  }
+  .navbar-action-btn {
+    padding: 6px 9px !important;
+  }
+  .navbar-quota-badge {
+    padding: 4px 8px !important;
+    font-size: 11px !important;
+    gap: 5px !important;
+  }
+}
+
+@media (max-width: 440px) {
+  .hide-mobile-xs { display: none !important; }
 }
 
 /* ── Score Grid ───────────────────────────────── */

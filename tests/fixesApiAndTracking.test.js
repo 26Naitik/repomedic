@@ -118,7 +118,12 @@ async function loginTestUser(store, { githubUserId, login, installationId, permi
     },
   };
 
-  const authHandler = createAuthHandler({ env, store, appAdapter: adapter });
+  const authHandler = createAuthHandler({
+    env,
+    store,
+    appAdapter: adapter,
+    ratelimit: ALLOW_RL,
+  });
   const loginRr = makeReqRes("GET", "/api/auth?action=login&format=json");
   await authHandler(loginRr.req, loginRr.res);
   const { cookieHeader: stateCookie } = extractCookiesFromSetCookie(loginRr.res);

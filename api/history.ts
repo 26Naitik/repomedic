@@ -57,7 +57,7 @@ export interface HistoryHandlerDeps {
   env?: Record<string, string | undefined>;
   store?: Phase4Store | null;
   appAdapter?: GitHubAppAdapter;
-  ratelimit?: RateLimiterLike;
+  ratelimit?: RateLimiterLike | null;
   evidenceDeps?: BuildServerEvidenceDeps;
   authorizeRepoAccessFn?: typeof authorizeRepoAccess;
   fetchFn?: typeof globalThis.fetch;
@@ -118,21 +118,58 @@ export function createHistoryHandler(deps: HistoryHandlerDeps = {}) {
       );
     }
 
-    const upstash = deps.ratelimit
-      ? { ratelimit: deps.ratelimit }
-      : createUpstashProtection(env);
-    if (upstash) {
-      const ipHash = hashClientIp(extractClientIp(req));
-      const rl = await upstash.ratelimit.limit(`history:${ipHash}`).catch(() => null);
-      if (rl && !rl.success) {
-        return sendApiError(
-          res,
-          429,
-          requestId,
-          "rate_limit_exceeded",
-          "Too many history requests. Please retry shortly."
-        );
-      }
+    const upstash =
+      deps.ratelimit !== undefined
+        ? deps.ratelimit
+          ? { ratelimit: deps.ratelimit }
+          : null
+        : createUpstashProtection(env);
+
+    if (!upstash) {
+      logEvent("error", "api_history_redis_unconfigured", { requestId });
+      return sendApiError(
+        res,
+        503,
+        requestId,
+        "protection_unconfigured",
+        "Redis rate-limit protection must be configured for repository history and server scans."
+      );
+    }
+
+    const ipHash = hashClientIp(extractClientIp(req));
+    let rl: { success?: boolean } | null = null;
+    try {
+      rl = await upstash.ratelimit.limit(`history:${ipHash}`);
+    } catch (rlErr) {
+      logEvent("error", "api_history_ratelimit_unavailable", {
+        requestId,
+        errorName: rlErr instanceof Error ? rlErr.name : "RateLimitError",
+      });
+      return sendApiError(
+        res,
+        503,
+        requestId,
+        "protection_unavailable",
+        "Rate-limit protection service is temporarily unavailable."
+      );
+    }
+    if (!rl || typeof rl.success !== "boolean") {
+      return sendApiError(
+        res,
+        503,
+        requestId,
+        "protection_unavailable",
+        "Rate-limit protection service is temporarily unavailable."
+      );
+    }
+    if (!rl.success) {
+      return sendApiError(
+        res,
+        429,
+        requestId,
+        "rate_limit_exceeded",
+        "Too many history requests. Please retry shortly."
+      );
     }
 
     const params = getQueryParams(req);

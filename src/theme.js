@@ -17,7 +17,7 @@ export const theme = {
     accentBorder: "rgba(255, 212, 59, 0.34)",
     textPrimary: "#F5F5F7",
     textSecondary: "#B8BAC7",
-    textMuted: "#85889A",
+    textMuted: "#9A9EB2",
     border: "rgba(255, 255, 255, 0.08)",
     borderStrong: "rgba(142, 122, 168, 0.32)",
     success: "#52C48A",

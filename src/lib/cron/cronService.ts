@@ -118,6 +118,9 @@ export interface CronTickSummary {
   retentionPruned: {
     deletedRunsCount: number;
     deletedChatSessionsCount: number;
+    deletedWebhookDeliveriesCount?: number;
+    deletedAnalysisJobsCount?: number;
+    deletedLlmUsageCount?: number;
   } | null;
   deadlineMs: number;
   results: Array<{

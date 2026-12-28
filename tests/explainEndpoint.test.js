@@ -3,11 +3,14 @@ import { EventEmitter } from "node:events";
 import { createExplainHandler } from "../api/explain.ts";
 import { GHError } from "../src/services/githubApi.js";
 import { createGoogleGeminiAdapter } from "../src/lib/llm/adapter.ts";
+import { hashClientIp } from "../src/lib/api/http.ts";
 import {
+  getUtcDateKey,
   InMemoryRedisStore,
   InMemorySlidingWindowLimiter,
   getDailyUsageReport,
   reserveDailyBudget,
+  resolveActiveBudgetTargets,
 } from "../src/lib/protection/redisProtection.ts";
 
 function makeReq(body, headers = {}) {
@@ -321,6 +324,121 @@ describe("POST /api/explain end-to-end protection and grounding", () => {
     await failingHandler(makeReq({ repoUrl: "https://github.com/acme/demo" }), budgetRes);
     expect(budgetRes.statusCode).toBe(429);
     expect(budgetRes.jsonBody().error.code).toBe("daily_budget_exceeded");
+  });
+
+  it("Block 1: enforces per-IP LLM spend cap on /api/explain cleanly without exhausting global budget for another IP", async () => {
+    const redis = new InMemoryRedisStore(() => new Date("2026-12-28T12:00:00Z").getTime());
+    const perIpEnv = {
+      ...baseEnv,
+      LLM_DAILY_BUDGET_USD: "2.00",
+      LLM_PER_IP_DAILY_BUDGET_USD: "0.0001", // 100 microdollars: smaller than reservation!
+    };
+    const handler = createExplainHandler({
+      env: perIpEnv,
+      redis,
+      ratelimit: { limit: async () => ({ success: true, limit: 10, remaining: 9, reset: 0 }) },
+      nowFn: () => new Date("2026-12-28T12:00:00Z").getTime(),
+      createLlmAdapterFn: (mode) =>
+        createGoogleGeminiAdapter(mode, {
+          env: perIpEnv,
+          generateContentFn: vi.fn().mockResolvedValue({
+            text: validLlmJsonText(),
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 },
+          }),
+        }),
+      evidenceDeps: {
+        analyzeRepoFn: vi.fn().mockResolvedValue(makeRawRepo()),
+        scanOsvFn: vi.fn().mockResolvedValue({
+          vulnerabilityScan: { status: "completed", queriedPackages: 0, unpinnedPackages: 0, advisoryCount: 0 },
+          vulnerabilities: [],
+        }),
+        fetchScorecardFn: vi.fn().mockResolvedValue({ status: "not_scored", checks: [] }),
+        fetchMaintenanceFn: vi.fn().mockResolvedValue({ detailsStatus: "completed", endpoints: {} }),
+      },
+    });
+
+    const resIp = makeRes();
+    const reqIp = makeReq({ repoUrl: "https://github.com/acme/demo" });
+    reqIp.headers["x-vercel-forwarded-for"] = "203.0.113.42";
+    await handler(reqIp, resIp);
+    expect(resIp.statusCode).toBe(429);
+    expect(resIp.jsonBody().error.code).toBe("ip_daily_budget_exceeded");
+
+    const usage = await getDailyUsageReport(redis, {
+      dateKey: "2026-12-28",
+      dailyBudgetUsd: 2.0,
+    });
+    expect(usage.spentMicrodollars).toBe(0);
+  });
+
+  it("Block 1: enforces per-user LLM spend cap on /api/explain without partial counter mutation", async () => {
+    const fixedNow = new Date("2026-12-28T12:00:00Z").getTime();
+    const dateKey = getUtcDateKey(fixedNow);
+    const redis = new InMemoryRedisStore(() => fixedNow);
+    const generateSpy = vi.fn();
+    const userId = "user-explain-cap-1";
+    const ip = "203.0.113.43";
+    const perUserEnv = {
+      ...baseEnv,
+      LLM_DAILY_BUDGET_USD: "2.00",
+      LLM_PER_IP_DAILY_BUDGET_USD: "1.00",
+      LLM_PER_USER_DAILY_BUDGET_USD: "0.0001",
+    };
+
+    const handler = createExplainHandler({
+      env: perUserEnv,
+      redis,
+      ratelimit: { limit: async () => ({ success: true, limit: 10, remaining: 9, reset: 0 }) },
+      nowFn: () => fixedNow,
+      authorizeRepoAccessFn: async () => ({
+        owner: "acme",
+        repo: "demo",
+        repoKey: "acme/demo",
+        repoName: "acme/demo",
+        repoUrl: "https://github.com/acme/demo",
+        defaultBranch: "main",
+        isPrivate: false,
+        githubRepoId: 100,
+        user: { id: userId, githubUserId: 1000, login: "carol", aiCodeProcessingConsentAt: null },
+        installation: null,
+        githubToken: null,
+        aiAllowed: true,
+        allowOsvLookup: true,
+        allowScorecard: true,
+        allowSharedRedisCache: true,
+        requiresDbIsolation: false,
+      }),
+      createLlmAdapterFn: (mode) =>
+        createGoogleGeminiAdapter(mode, {
+          env: perUserEnv,
+          generateContentFn: generateSpy,
+        }),
+      evidenceDeps: {
+        analyzeRepoFn: vi.fn().mockResolvedValue(makeRawRepo()),
+        scanOsvFn: vi.fn().mockResolvedValue({
+          vulnerabilityScan: { status: "completed", queriedPackages: 0, unpinnedPackages: 0, advisoryCount: 0 },
+          vulnerabilities: [],
+        }),
+        fetchScorecardFn: vi.fn().mockResolvedValue({ status: "not_scored", checks: [] }),
+        fetchMaintenanceFn: vi.fn().mockResolvedValue({ detailsStatus: "completed", endpoints: {} }),
+      },
+    });
+
+    const resUser = makeRes();
+    const reqUser = makeReq({ repoUrl: "https://github.com/acme/demo" });
+    reqUser.headers["x-vercel-forwarded-for"] = ip;
+    await handler(reqUser, resUser);
+    expect(resUser.statusCode).toBe(429);
+    expect(resUser.jsonBody().error.code).toBe("user_daily_budget_exceeded");
+    expect(generateSpy).not.toHaveBeenCalled();
+
+    const targets = resolveActiveBudgetTargets(dateKey, 2.0, {
+      ipHash: hashClientIp(ip),
+      userId,
+    });
+    for (const target of targets) {
+      expect(await redis.get(target.key)).toBeNull();
+    }
   });
 });
 

@@ -4,7 +4,6 @@ import Navbar from "./components/Navbar";
 import HeroSection from "./components/HeroSection";
 import LoadingScreen from "./components/LoadingScreen";
 import OnboardingGuide from "./components/OnboardingGuide";
-import ErrorScreen from "./components/ErrorScreen";
 import {
   parseGitHubUrl,
   analyzeRepo,
@@ -25,17 +24,6 @@ import {
   listRepoSnapshots,
   saveHistorySnapshot,
 } from "./services/historyDb";
-import { ExplainApiError, requestRepoExplain } from "./services/explainApi";
-import { IndexApiError, requestStaticCodeIndex } from "./services/indexApi";
-import { AskApiError, requestAskRepoMedic } from "./services/askApi";
-import { TriageApiError, requestFindingTriage } from "./services/triageApi";
-import {
-  FixApiError,
-  fetchFixStatus,
-  requestFixSuggestion,
-  requestOpenFixPr,
-  syncFixStatus,
-} from "./services/fixApi";
 import {
   deleteAccountData,
   deleteServerRepoHistory,
@@ -47,6 +35,7 @@ import {
 } from "./services/authApi";
 
 const Dashboard = lazy(() => import("./components/Dashboard"));
+const ErrorScreen = lazy(() => import("./components/ErrorScreen"));
 const AuthConsentModal = lazy(() => import("./components/AuthConsentModal"));
 const FixSuggestionModal = lazy(() => import("./components/FixSuggestionModal"));
 
@@ -668,9 +657,20 @@ export default function App() {
         const fixStatusController =
           typeof AbortController !== "undefined" ? new AbortController() : null;
         fixStatusAbortRef.current = fixStatusController;
-        void fetchFixStatus(url, { signal: fixStatusController?.signal || null })
+        void import("./services/fixApi")
+          .then(({ fetchFixStatus }) => {
+            if (
+              fixStatusController?.signal?.aborted ||
+              fixStatusAbortRef.current !== fixStatusController ||
+              generation !== scanGenerationRef.current
+            ) {
+              return null;
+            }
+            return fetchFixStatus(url, { signal: fixStatusController?.signal || null });
+          })
           .then((res) => {
             if (
+              !res ||
               fixStatusController?.signal?.aborted ||
               fixStatusAbortRef.current !== fixStatusController ||
               generation !== scanGenerationRef.current
@@ -1050,8 +1050,14 @@ export default function App() {
       error: null,
     }));
 
+    let ExplainApiErrorClass = null;
     try {
-      const result = await requestRepoExplain({
+      const explainMod = await import("./services/explainApi");
+      ExplainApiErrorClass = explainMod.ExplainApiError;
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
+      const result = await explainMod.requestRepoExplain({
         repoUrl: targetUrl,
         mode,
         bypassCache,
@@ -1075,7 +1081,7 @@ export default function App() {
         return;
       }
       const message =
-        err instanceof ExplainApiError
+        ExplainApiErrorClass && err instanceof ExplainApiErrorClass
           ? err.message
           : "Unable to generate AI explanation right now.";
       setExplainState((prev) => ({
@@ -1100,8 +1106,14 @@ export default function App() {
 
     setStaticIndexState({ status: "loading", error: null });
 
+    let IndexApiErrorClass = null;
     try {
-      const staticIndex = await requestStaticCodeIndex({
+      const indexMod = await import("./services/indexApi");
+      IndexApiErrorClass = indexMod.IndexApiError;
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
+      const staticIndex = await indexMod.requestStaticCodeIndex({
         repoUrl: targetUrl,
         commitSha: snapshot?.lastCommitSha || undefined,
         bypassCache,
@@ -1136,7 +1148,7 @@ export default function App() {
         return;
       }
       const message =
-        err instanceof IndexApiError
+        IndexApiErrorClass && err instanceof IndexApiErrorClass
           ? err.message
           : "Unable to run AST code indexing right now.";
       setStaticIndexState({ status: "error", error: message });
@@ -1192,8 +1204,14 @@ export default function App() {
         }
       : undefined;
 
+    let AskApiErrorClass = null;
     try {
-      const result = await requestAskRepoMedic({
+      const askMod = await import("./services/askApi");
+      AskApiErrorClass = askMod.AskApiError;
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
+      const result = await askMod.requestAskRepoMedic({
         repoUrl: targetUrl,
         question: questionText,
         commitSha: snapshot?.staticCodeIndex?.resolvedCommitSha || snapshot?.lastCommitSha || undefined,
@@ -1243,7 +1261,7 @@ export default function App() {
         return;
       }
       const message =
-        err instanceof AskApiError
+        AskApiErrorClass && err instanceof AskApiErrorClass
           ? err.message
           : "Unable to get a cited response right now.";
       setAskState((prev) => ({
@@ -1274,8 +1292,14 @@ export default function App() {
       },
     }));
 
+    let TriageApiErrorClass = null;
     try {
-      const result = await requestFindingTriage({
+      const triageMod = await import("./services/triageApi");
+      TriageApiErrorClass = triageMod.TriageApiError;
+      if (controller?.signal?.aborted || generation !== scanGenerationRef.current) {
+        return;
+      }
+      const result = await triageMod.requestFindingTriage({
         repoUrl: targetUrl,
         evidenceId: finding.id,
         commitSha: snapshot?.staticCodeIndex?.resolvedCommitSha || snapshot?.lastCommitSha || undefined,
@@ -1305,7 +1329,7 @@ export default function App() {
         return;
       }
       const message =
-        err instanceof TriageApiError
+        TriageApiErrorClass && err instanceof TriageApiErrorClass
           ? err.message
           : "Unable to run AI triage right now.";
       setTriageByEvidenceId((prev) => ({
@@ -1359,8 +1383,18 @@ export default function App() {
       error: null,
     });
 
+    let FixApiErrorClass = null;
     try {
-      const res = await requestFixSuggestion(
+      const fixMod = await import("./services/fixApi");
+      FixApiErrorClass = fixMod.FixApiError;
+      if (
+        controller?.signal?.aborted ||
+        fixSuggestAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      const res = await fixMod.requestFixSuggestion(
         {
           repoUrl: targetUrl,
           findingKind: "osv_upgrade",
@@ -1406,7 +1440,10 @@ export default function App() {
         canOpenPr: false,
         missingWritePermissions: false,
         installUrl: null,
-        error: err instanceof FixApiError ? err.message : "Unable to generate dependency upgrade fix.",
+        error:
+          FixApiErrorClass && err instanceof FixApiErrorClass
+            ? err.message
+            : "Unable to generate dependency upgrade fix.",
       });
     } finally {
       if (fixSuggestAbortRef.current === controller) {
@@ -1449,8 +1486,18 @@ export default function App() {
       error: null,
     });
 
+    let FixApiErrorClass = null;
     try {
-      const res = await requestFixSuggestion(
+      const fixMod = await import("./services/fixApi");
+      FixApiErrorClass = fixMod.FixApiError;
+      if (
+        controller?.signal?.aborted ||
+        fixSuggestAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      const res = await fixMod.requestFixSuggestion(
         {
           repoUrl: targetUrl,
           findingKind: "secret_env_extract",
@@ -1497,7 +1544,10 @@ export default function App() {
         canOpenPr: false,
         missingWritePermissions: false,
         installUrl: null,
-        error: err instanceof FixApiError ? err.message : "Unable to generate secret remediation diff.",
+        error:
+          FixApiErrorClass && err instanceof FixApiErrorClass
+            ? err.message
+            : "Unable to generate secret remediation diff.",
       });
     } finally {
       if (fixSuggestAbortRef.current === controller) {
@@ -1514,8 +1564,18 @@ export default function App() {
     const generation = scanGenerationRef.current;
 
     setFixModalState((prev) => ({ ...prev, status: "opening_pr", error: null }));
+    let FixApiErrorClass = null;
     try {
-      const res = await requestOpenFixPr(
+      const fixMod = await import("./services/fixApi");
+      FixApiErrorClass = fixMod.FixApiError;
+      if (
+        controller?.signal?.aborted ||
+        fixPrAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      const res = await fixMod.requestOpenFixPr(
         {
           suggestionId: suggestion.id,
           confirmCreatePr: true,
@@ -1549,7 +1609,10 @@ export default function App() {
       setFixModalState((prev) => ({
         ...prev,
         status: "error",
-        error: err instanceof FixApiError ? err.message : "Unable to open fix Pull Request.",
+        error:
+          FixApiErrorClass && err instanceof FixApiErrorClass
+            ? err.message
+            : "Unable to open fix Pull Request.",
       }));
     } finally {
       if (fixPrAbortRef.current === controller) {
@@ -1568,8 +1631,18 @@ export default function App() {
     const generation = scanGenerationRef.current;
 
     setFixModalState((prev) => ({ ...prev, status: "syncing", error: null }));
+    let FixApiErrorClass = null;
     try {
-      const res = await syncFixStatus(
+      const fixMod = await import("./services/fixApi");
+      FixApiErrorClass = fixMod.FixApiError;
+      if (
+        controller?.signal?.aborted ||
+        fixStatusAbortRef.current !== controller ||
+        generation !== scanGenerationRef.current
+      ) {
+        return;
+      }
+      const res = await fixMod.syncFixStatus(
         { repoUrl: targetUrl, suggestionId: suggestion?.id },
         { signal: controller?.signal || null }
       );
@@ -1605,7 +1678,10 @@ export default function App() {
       setFixModalState((prev) => ({
         ...prev,
         status: "error",
-        error: err instanceof FixApiError ? err.message : "Unable to refresh PR/CI status.",
+        error:
+          FixApiErrorClass && err instanceof FixApiErrorClass
+            ? err.message
+            : "Unable to refresh PR/CI status.",
       }));
     } finally {
       if (fixStatusAbortRef.current === controller) {
@@ -1798,12 +1874,14 @@ export default function App() {
                 initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0 }} transition={{ duration: 0.25 }}
               >
-                <ErrorScreen
-                  error={error}
-                  onReset={handleReset}
-                  lastUrl={repoUrl}
-                  onOpenTokenSettings={() => setIsTokenModalOpen(true)}
-                />
+                <Suspense fallback={null}>
+                  <ErrorScreen
+                    error={error}
+                    onReset={handleReset}
+                    lastUrl={repoUrl}
+                    onOpenTokenSettings={() => setIsTokenModalOpen(true)}
+                  />
+                </Suspense>
               </motion.div>
             )}
           </AnimatePresence>

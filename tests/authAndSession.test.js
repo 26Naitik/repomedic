@@ -9,6 +9,7 @@ import {
   SESSION_COOKIE_NAME,
 } from "../src/lib/auth/session.ts";
 import { InMemoryPhase4Store } from "../src/lib/db/repositories.ts";
+import { InMemorySlidingWindowLimiter } from "../src/lib/protection/redisProtection.ts";
 
 const TEST_SESSION_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -134,6 +135,7 @@ describe("M5.1–M5.2 GitHub App Auth, Encrypted Sessions & CSRF", () => {
       env: makeBaseEnv(),
       store,
       appAdapter: makeMockAppAdapter(),
+      ratelimit: new InMemorySlidingWindowLimiter(20, 60_000),
     });
 
     // 1. Initiate OAuth login -> sets HTTP-only repomedic_oauth_state cookie
@@ -274,5 +276,69 @@ describe("M5.1–M5.2 GitHub App Auth, Encrypted Sessions & CSRF", () => {
     await store.deleteAllUserAccountData(alice.id);
     expect(await store.getAuthorizedInstallationForRepo(alice.id, "acme-org", "core")).toBeNull();
     expect(await store.getAuthorizedInstallationForRepo(bob.id, "acme-org", "core")).not.toBeNull();
+  });
+
+  it("Block 1: enforces fail-closed rate limiting on /api/auth while keeping unconfigured public GET session probes clean", async () => {
+    const store = new InMemoryPhase4Store();
+
+    // Unconfigured public GET /api/auth?action=session degrades cleanly without Upstash so Phase 0-1 works
+    const publicOnlyHandler = createAuthHandler({
+      env: {},
+      store: null,
+      appAdapter: makeMockAppAdapter(),
+      ratelimit: null,
+    });
+    const pubSess = makeReqRes("GET", "/api/auth?action=session");
+    await publicOnlyHandler(pubSess.req, pubSess.res);
+    expect(pubSess.res.statusCode).toBe(200);
+    expect(JSON.parse(pubSess.res.bodyText).data).toMatchObject({
+      authenticated: false,
+      authBackendReady: false,
+    });
+
+    // Configured auth endpoints & login/callback FAIL CLOSED (503) when Upstash is unconfigured or throws
+    const unconfiguredAuth = createAuthHandler({
+      env: makeBaseEnv(),
+      store,
+      appAdapter: makeMockAppAdapter(),
+      ratelimit: null,
+    });
+    for (const [m, url] of [
+      ["GET", "/api/auth?action=login&format=json"],
+      ["GET", "/api/auth?action=session"],
+      ["POST", "/api/auth?action=logout"],
+    ]) {
+      const rr = makeReqRes(m, url);
+      await unconfiguredAuth(rr.req, rr.res);
+      expect(rr.res.statusCode).toBe(503);
+      expect(JSON.parse(rr.res.bodyText).error.code).toBe("protection_unconfigured");
+    }
+
+    const throwingAuth = createAuthHandler({
+      env: makeBaseEnv(),
+      store,
+      appAdapter: makeMockAppAdapter(),
+      ratelimit: {
+        limit: async () => {
+          throw new Error("ECONNREFUSED https://redis-internal.upstash.io token=abc");
+        },
+      },
+    });
+    const throwRr = makeReqRes("GET", "/api/auth?action=login&format=json");
+    await throwingAuth(throwRr.req, throwRr.res);
+    expect(throwRr.res.statusCode).toBe(503);
+    expect(JSON.parse(throwRr.res.bodyText).error.code).toBe("protection_unavailable");
+    expect(throwRr.res.bodyText).not.toContain("redis-internal");
+
+    const limitedAuth = createAuthHandler({
+      env: makeBaseEnv(),
+      store,
+      appAdapter: makeMockAppAdapter(),
+      ratelimit: { limit: async () => ({ success: false }) },
+    });
+    const limRr = makeReqRes("GET", "/api/auth?action=login&format=json");
+    await limitedAuth(limRr.req, limRr.res);
+    expect(limRr.res.statusCode).toBe(429);
+    expect(JSON.parse(limRr.res.bodyText).error.code).toBe("rate_limit_exceeded");
   });
 });

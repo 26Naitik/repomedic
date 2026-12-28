@@ -210,6 +210,7 @@ export function createAskHandler(deps: AskHandlerDeps = {}) {
         redis: upstash.redis,
         store,
         accessDecision,
+        ipHash,
         resolveRepoTargetFn: deps.resolveRepoTargetFn,
         fetchFn: deps.fetchFn,
         createLlmAdapterFn: deps.createLlmAdapterFn,

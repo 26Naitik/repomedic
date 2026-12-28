@@ -320,6 +320,7 @@ export const webhookDeliveries = pgTable(
       "chk_webhook_deliveries_status",
       sql`${t.status} IN ('accepted','processed','ignored','failed')`
     ),
+    index("idx_webhook_deliveries_status_received").on(t.status, t.receivedAt),
   ]
 );
 

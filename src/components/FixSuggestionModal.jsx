@@ -370,6 +370,8 @@ export default function FixSuggestionModal({
               >
                 <label style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12.5, color: "var(--text-secondary)", cursor: "pointer" }}>
                   <input
+                    id="confirm-fix-pr-checkbox"
+                    name="confirmOpenPr"
                     type="checkbox"
                     checked={confirmed}
                     onChange={(e) => setConfirmedForKey(e.target.checked ? currentConfirmKey : null)}

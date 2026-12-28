@@ -243,6 +243,8 @@ export default function AuthConsentModal({
                 }}
               >
                 <input
+                  id="consent-ai-code"
+                  name="aiCodeConsent"
                   type="checkbox"
                   checked={Boolean(user.aiCodeConsent)}
                   disabled={busyAction !== null}
@@ -274,6 +276,8 @@ export default function AuthConsentModal({
                 }}
               >
                 <input
+                  id="consent-deterministic-only"
+                  name="deterministicOnly"
                   type="checkbox"
                   checked={Boolean(user.deterministicOnly)}
                   disabled={busyAction !== null}
@@ -304,6 +308,8 @@ export default function AuthConsentModal({
                 }}
               >
                 <input
+                  id="consent-osv-lookup"
+                  name="osvLookupConsent"
                   type="checkbox"
                   checked={Boolean(user.osvLookupConsent)}
                   disabled={busyAction !== null}

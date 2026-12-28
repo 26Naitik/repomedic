@@ -121,12 +121,12 @@ export default function Navbar({
           borderBottom: "1px solid var(--purple-border)",
         }}
       >
-        <div className="container" style={{ height: 64, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+        <div className="container navbar-inner" style={{ height: 64, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           {/* Logo */}
           <button
             type="button"
             onClick={onReset}
-            style={{ background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", gap: 12 }}
+            style={{ background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", gap: 10, minWidth: 0, flexShrink: 1 }}
           >
             <div style={{
               width: 36, height: 36,
@@ -148,7 +148,7 @@ export default function Navbar({
           </button>
 
           {/* Nav Items */}
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+          <div className="navbar-actions" style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
             <div className="flex items-center hide-tablet">
               <NavPill icon={<Shield size={13} />} label="Security" />
               <NavPill icon={<Zap size={13} />} label="Performance" />
@@ -160,6 +160,7 @@ export default function Navbar({
             {/* Remaining GitHub API quota badge (shown once live headers are observed) */}
             {hasQuotaNumbers && (
               <div
+                className="navbar-quota-badge"
                 aria-label="GitHub API remaining quota"
                 title={
                   quotaLimit !== null
@@ -215,7 +216,7 @@ export default function Navbar({
                   {quotaLimit !== null ? `${activeQuota.remaining}/${quotaLimit}` : activeQuota.remaining}
                 </span>
                 {quotaTone === "danger" && resetTimeText ? (
-                  <span style={{ color: "var(--status-danger)", fontFamily: "var(--font-sans)", fontSize: 10.5 }}>
+                  <span className="hide-mobile-xs" style={{ color: "var(--status-danger)", fontFamily: "var(--font-sans)", fontSize: 10.5 }}>
                     · resets {resetTimeText}
                   </span>
                 ) : (
@@ -232,7 +233,12 @@ export default function Navbar({
                 type="button"
                 onClick={onOpenAccountModal}
                 data-testid="navbar-auth-btn"
-                className="btn-ghost"
+                className="btn-ghost navbar-action-btn"
+                aria-label={
+                  authState?.authenticated && authState?.user?.login
+                    ? `GitHub App account (@${authState.user.login})`
+                    : "GitHub App Sign-In and Privacy Consent Settings"
+                }
                 style={{
                   fontSize: 13,
                   padding: "7px 12px",
@@ -255,7 +261,8 @@ export default function Navbar({
             <button
               type="button"
               onClick={handleOpenModal}
-              className="btn-ghost"
+              className="btn-ghost navbar-action-btn"
+              aria-label="GitHub API Token Authentication"
               style={{
                 fontSize: 13,
                 padding: "7px 12px",
@@ -273,7 +280,9 @@ export default function Navbar({
               href="https://github.com/26Naitik/repomedic-ai"
               target="_blank"
               rel="noopener noreferrer"
-              className="btn-ghost"
+              className="btn-ghost navbar-action-btn"
+              aria-label="Star RepoMedic on GitHub"
+              title="Star RepoMedic on GitHub"
               style={{ fontSize: 13, padding: "7px 14px" }}
             >
               <Star size={13} />
@@ -387,7 +396,9 @@ export default function Navbar({
                   </label>
                   <input
                     id="pat-token-input"
+                    name="githubPat"
                     type="password"
+                    autoComplete="off"
                     placeholder="github_pat_..."
                     value={tokenInput}
                     onChange={(e) => setTokenInput(e.target.value)}
@@ -429,6 +440,7 @@ export default function Navbar({
                         >
                           <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, color: active ? "var(--gold)" : "var(--text-primary)" }}>
                             <input
+                              id={`pat-storage-${opt.id}`}
                               type="radio"
                               name="pat-storage-mode"
                               value={opt.id}

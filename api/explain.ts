@@ -52,6 +52,8 @@ import {
   getUtcDateKey,
   isKillSwitchEnabled,
   parseDailyBudgetUsd,
+  parsePerIpDailyBudgetUsd,
+  parsePerUserDailyBudgetUsd,
   reconcileDailyBudget,
   recordCacheHit,
   releaseReservedBudgetOnError,
@@ -377,12 +379,20 @@ export function createExplainHandler(deps: ExplainHandlerDeps = {}) {
       llmAdapter.config
     );
 
+    const perIpDailyBudgetUsd = parsePerIpDailyBudgetUsd(env, dailyBudgetUsd);
+    const perUserDailyBudgetUsd = parsePerUserDailyBudgetUsd(env, dailyBudgetUsd);
+    const authenticatedUserId = accessDecision?.user?.id ?? null;
+
     let reservation;
     try {
       reservation = await reserveDailyBudget(upstash.redis, {
         reserveMicrodollars,
         dailyBudgetUsd,
         dateKey,
+        ipHash,
+        userId: authenticatedUserId,
+        perIpDailyBudgetUsd,
+        perUserDailyBudgetUsd,
       });
     } catch (reserveErr) {
       logEvent("error", "api_explain_budget_unavailable", {
@@ -399,9 +409,23 @@ export function createExplainHandler(deps: ExplainHandlerDeps = {}) {
     }
 
     if (!reservation.allowed) {
+      const blockedScope = reservation.blockedScope || "global";
+      const errCode =
+        blockedScope === "ip"
+          ? "ip_daily_budget_exceeded"
+          : blockedScope === "user"
+            ? "user_daily_budget_exceeded"
+            : "daily_budget_exceeded";
+      const errMessage =
+        blockedScope === "ip"
+          ? "Your network IP has reached its daily AI explanation spending limit. Try again tomorrow UTC."
+          : blockedScope === "user"
+            ? "Your account has reached its daily AI explanation spending limit. Try again tomorrow UTC."
+            : "Daily AI explanation spending budget has been reached. Try again tomorrow UTC or use cached analyses.";
       logEvent("warn", "api_explain_daily_budget_exceeded", {
         requestId,
         dateKey,
+        blockedScope,
         currentMicrodollars: reservation.resultingMicrodollars,
         capMicrodollars: reservation.capMicrodollars,
       });
@@ -409,8 +433,8 @@ export function createExplainHandler(deps: ExplainHandlerDeps = {}) {
         res,
         429,
         requestId,
-        "daily_budget_exceeded",
-        "Daily AI explanation spending budget has been reached. Try again tomorrow UTC or use cached analyses."
+        errCode,
+        errMessage
       );
     }
 
@@ -427,6 +451,10 @@ export function createExplainHandler(deps: ExplainHandlerDeps = {}) {
         reservedMicrodollars: reserveMicrodollars,
         dateKey,
         dailyBudgetUsd,
+        ipHash,
+        userId: authenticatedUserId,
+        perIpDailyBudgetUsd,
+        perUserDailyBudgetUsd,
       }).catch((releaseErr) => {
         logEvent("error", "api_explain_budget_release_failed", {
           requestId,
@@ -466,6 +494,10 @@ export function createExplainHandler(deps: ExplainHandlerDeps = {}) {
         outputTokens: llmResult.telemetry.outputTokens,
         dailyBudgetUsd,
         dateKey,
+        ipHash,
+        userId: authenticatedUserId,
+        perIpDailyBudgetUsd,
+        perUserDailyBudgetUsd,
       });
 
       if (reconciliation.alertTriggered80Pct) {

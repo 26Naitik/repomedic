@@ -101,6 +101,7 @@ export default function HeroSection({ onAnalyze }) {
                   }}
                   aria-label="GitHub repository URL"
                   id="repo-url-input"
+                  name="repoUrl"
                 />
               </div>
               <button type="submit" className="btn-primary" style={{ flexShrink: 0, padding: "11px 22px" }}>

@@ -39,6 +39,8 @@ import {
   getCachedIndex,
   getUtcDateKey,
   parseDailyBudgetUsd,
+  parsePerIpDailyBudgetUsd,
+  parsePerUserDailyBudgetUsd,
   reconcileDailyBudget,
   recordCacheHit,
   recordLateUsageSettlement,
@@ -74,6 +76,7 @@ export interface TriageServiceDeps {
   redis: RedisLike;
   store?: Phase4Store | null;
   accessDecision?: RepoAccessDecision | null;
+  ipHash?: string | null;
   resolveRepoTargetFn?: (
     owner: string,
     repo: string,
@@ -310,6 +313,14 @@ export async function runFindingTriage(
   );
 
   const dailyBudgetUsd = parseDailyBudgetUsd(env);
+  const perIpDailyBudgetUsd = parsePerIpDailyBudgetUsd(env, dailyBudgetUsd);
+  const perUserDailyBudgetUsd = parsePerUserDailyBudgetUsd(env, dailyBudgetUsd);
+  const actorBudgetOpts = {
+    ipHash: deps.ipHash ?? null,
+    userId: authenticatedUserId,
+    perIpDailyBudgetUsd,
+    perUserDailyBudgetUsd,
+  };
   const dateKey = getUtcDateKey(nowMs);
   const reserveMicrodollars = estimateReservationMicrodollars(userPrompt.length + 800, adapter.config);
 
@@ -317,8 +328,22 @@ export async function runFindingTriage(
     reserveMicrodollars,
     dailyBudgetUsd,
     dateKey,
+    ...actorBudgetOpts,
   });
   if (!reservation.allowed) {
+    const blockedScope = reservation.blockedScope || "global";
+    if (blockedScope === "ip") {
+      throw new DailyBudgetExceededError(
+        "Your network IP has reached its daily AI spending allowance. Please try again tomorrow UTC.",
+        "ip_daily_budget_exceeded"
+      );
+    }
+    if (blockedScope === "user") {
+      throw new DailyBudgetExceededError(
+        "Your account has reached its daily AI spending allowance. Please try again tomorrow UTC.",
+        "user_daily_budget_exceeded"
+      );
+    }
     throw new DailyBudgetExceededError();
   }
 
@@ -328,6 +353,7 @@ export async function runFindingTriage(
         reservedMicrodollars: amt,
         dateKey,
         dailyBudgetUsd,
+        ...actorBudgetOpts,
       });
     },
     onReconcile: async (summary) => {
@@ -338,6 +364,7 @@ export async function runFindingTriage(
         outputTokens: summary.outputTokens,
         dailyBudgetUsd,
         dateKey,
+        ...actorBudgetOpts,
       });
     },
     onLateSettle: async (settlement) => {
@@ -349,6 +376,7 @@ export async function runFindingTriage(
         incrementRequests: settlement.incrementRequests,
         dailyBudgetUsd,
         dateKey,
+        ...actorBudgetOpts,
       });
       if (store && runId) {
         await store.upsertLlmUsage({

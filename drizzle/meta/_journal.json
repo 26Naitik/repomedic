@@ -36,6 +36,13 @@
       "when": 1798394695631,
       "tag": "0004_phase7_fix_suggestions",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798478600787,
+      "tag": "0005_phase7_retention_indexes",
+      "breakpoints": true
     }
   ]
 }

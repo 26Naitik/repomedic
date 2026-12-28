@@ -42,6 +42,8 @@ import {
   getCachedIndex,
   getUtcDateKey,
   parseDailyBudgetUsd,
+  parsePerIpDailyBudgetUsd,
+  parsePerUserDailyBudgetUsd,
   reconcileDailyBudget,
   recordLateUsageSettlement,
   releaseReservedBudgetOnError,
@@ -79,10 +81,14 @@ export class AskSessionCapError extends Error {
 
 export class DailyBudgetExceededError extends Error {
   readonly status = 429;
-  readonly code = "daily_budget_exceeded";
-  constructor(message = "Daily AI spend budget reached. Please try again tomorrow UTC.") {
+  readonly code: string;
+  constructor(
+    message = "Daily AI spend budget reached. Please try again tomorrow UTC.",
+    code = "daily_budget_exceeded"
+  ) {
     super(message);
     this.name = "DailyBudgetExceededError";
+    this.code = code;
   }
 }
 
@@ -170,6 +176,7 @@ export interface AskServiceDeps {
   redis: RedisLike;
   store?: Phase4Store | null;
   accessDecision?: RepoAccessDecision | null;
+  ipHash?: string | null;
   resolveRepoTargetFn?: (
     owner: string,
     repo: string,
@@ -400,6 +407,14 @@ export async function runAskRepoMedic(
       : createGoogleGeminiAdapter(request.mode, { env });
 
     const dailyBudgetUsd = parseDailyBudgetUsd(env);
+    const perIpDailyBudgetUsd = parsePerIpDailyBudgetUsd(env, dailyBudgetUsd);
+    const perUserDailyBudgetUsd = parsePerUserDailyBudgetUsd(env, dailyBudgetUsd);
+    const actorBudgetOpts = {
+      ipHash: deps.ipHash ?? null,
+      userId: authenticatedUserId,
+      perIpDailyBudgetUsd,
+      perUserDailyBudgetUsd,
+    };
     const dateKey = getUtcDateKey(nowMs);
     const estimatedPromptChars =
       sanitizedQuestion.length +
@@ -415,8 +430,22 @@ export async function runAskRepoMedic(
       reserveMicrodollars,
       dailyBudgetUsd,
       dateKey,
+      ...actorBudgetOpts,
     });
     if (!reservation.allowed) {
+      const blockedScope = reservation.blockedScope || "global";
+      if (blockedScope === "ip") {
+        throw new DailyBudgetExceededError(
+          "Your network IP has reached its daily AI spending allowance. Please try again tomorrow UTC.",
+          "ip_daily_budget_exceeded"
+        );
+      }
+      if (blockedScope === "user") {
+        throw new DailyBudgetExceededError(
+          "Your account has reached its daily AI spending allowance. Please try again tomorrow UTC.",
+          "user_daily_budget_exceeded"
+        );
+      }
       throw new DailyBudgetExceededError();
     }
 
@@ -456,6 +485,7 @@ export async function runAskRepoMedic(
           reservedMicrodollars: amt,
           dateKey,
           dailyBudgetUsd,
+          ...actorBudgetOpts,
         });
       },
       onReconcile: async (summary) => {
@@ -466,6 +496,7 @@ export async function runAskRepoMedic(
           outputTokens: summary.outputTokens,
           dailyBudgetUsd,
           dateKey,
+          ...actorBudgetOpts,
         });
       },
       onLateSettle: async (settlement) => {
@@ -477,6 +508,7 @@ export async function runAskRepoMedic(
           incrementRequests: settlement.incrementRequests,
           dailyBudgetUsd,
           dateKey,
+          ...actorBudgetOpts,
         });
         if (store) {
             await store.upsertLlmUsage({
